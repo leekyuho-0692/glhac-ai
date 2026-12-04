@@ -2157,7 +2157,12 @@ const App = {
       .then(b64=>{ if(S.bizDocFile===f){ S.bizDocB64=b64; S.bizDocName=f.name; } return b64; },
             ()=>{ if(S.bizDocFile===f) toast(t('signup.biz_failed')); return null; });
     try{ const dt = new DataTransfer(); dt.items.add(f); $('#biz-up').files = dt.files; }catch(err){}
-    const nm = $('#biz-name'); nm.textContent = `✓ ${f.name}`; nm.closest('.dropzone').style.borderStyle='solid';
+    const nm = $('#biz-name');
+    if(nm){
+      nm.textContent = `✓ ${f.name}`;
+      const dz = nm.closest && nm.closest('.dropzone');
+      if(dz && dz.style) dz.style.borderStyle='solid';
+    }
     toast(t('signup.biz_selected')); },
   async bizAutofill(){
     const f = S.bizDocFile || $('#biz-up').files[0]; const msg = $('#biz-msg');

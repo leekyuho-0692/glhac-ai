@@ -22,7 +22,15 @@
 #   GLHAC_SSH_KEY  GLHAC_SSH_HOST  GLHAC_HOME_SRC  GLHAC_DEPLOY_KEEP
 set -euo pipefail
 
-KEY="${GLHAC_SSH_KEY:-$HOME/Downloads/SSH_KeyPair-260908134815.pem}"
+if [ -n "${GLHAC_SSH_KEY:-}" ]; then
+  KEY="$GLHAC_SSH_KEY"
+elif [ -f "$HOME/.ssh/glhac_prod.pem" ]; then
+  KEY="$HOME/.ssh/glhac_prod.pem"
+elif [ -f "$HOME/.ssh/glhac_prod_backup.pem" ]; then
+  KEY="$HOME/.ssh/glhac_prod_backup.pem"
+else
+  KEY="$HOME/Downloads/SSH_KeyPair-260908134815.pem"
+fi
 HOST="${GLHAC_SSH_HOST:-rocky@1.201.116.174}"
 HOME_SRC="${GLHAC_HOME_SRC:-$HOME/Downloads/GLHAC_홈페이지_인트로적용}"
 APP_SRC="$(cd "$(dirname "$0")/.." && pwd)"
@@ -46,10 +54,14 @@ for a in "$@"; do
   esac
 done
 
-SSH=(ssh -i "$KEY" -o StrictHostKeyChecking=no "$HOST")
-RSYNC_SSH="ssh -i $KEY -o StrictHostKeyChecking=no"
+HOST_CHECK="${GLHAC_SSH_HOST_CHECK:-accept-new}"
+SSH=(ssh -i "$KEY" -o "StrictHostKeyChecking=$HOST_CHECK" "$HOST")
+RSYNC_SSH="ssh -i $KEY -o StrictHostKeyChecking=$HOST_CHECK"
 TS="$(date +%Y%m%d%H%M%S)"
 say() { printf '  %s\n' "$*"; }
+case "$KEY" in
+  "$HOME/Downloads/"*) say "경고: SSH 키가 Downloads 폴더에 있습니다 (~/.ssh/glhac_prod.pem 이전 권장)" ;;
+esac
 
 # ── (선택) 의존성 점검 — 경고만, 배포 흐름·종료코드에 영향 없음 ──────────────────
 if [ "$CHECK_DEPS" = 1 ]; then

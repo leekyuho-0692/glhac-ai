@@ -239,9 +239,6 @@ def test_a4_exact_amount_paid_and_advances_case():
 import pytest  # noqa: E402
 
 
-_A4_DEFECT = pytest.mark.xfail(strict=True, reason="제품 결함: main.py pg_webhook 의 paid 역행 가드가 매핑 전 이름(pending/failed)을 비교 — 실제 매핑값(payment_processing/rejected)·paid 재전송 강등 미차단. 수정되면 XPASS 로 실패하니 마커를 제거할 것")
-
-
 @pytest.mark.parametrize("st", [
     "pending", "expire",
     "failed", "deny",

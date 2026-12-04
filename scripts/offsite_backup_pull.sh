@@ -269,8 +269,10 @@ if [[ "$downloaded" == 0 && -f "$destination.sha256" ]]; then
 fi
 printf '%s\n' "$checksum" > "$work_dir/checksum"
 if [[ "$downloaded" == 1 ]]; then
+    chmod 600 "$compressed"
     mv -f -- "$compressed" "$destination"
 fi
+chmod 600 "$work_dir/checksum"
 mv -f -- "$work_dir/checksum" "$destination.sha256"
 
 file_has_checksum_failure() {
@@ -324,6 +326,7 @@ copy_archive() {
     fi
     cp -- "$source" "$work_dir/archive.db.gz"
     cp -- "$source.sha256" "$work_dir/archive.sha256"
+    chmod 600 "$work_dir/archive.db.gz" "$work_dir/archive.sha256"
     mv -f -- "$work_dir/archive.db.gz" "$target"
     mv -f -- "$work_dir/archive.sha256" "$target.sha256"
 }
@@ -468,6 +471,7 @@ mirror_backups() {
             fi
             verify_checksum "$mirror_work/$name" || fail "미러 복사본 SHA-256 검증 실패: $tier/$name"
             mirror_device_matches "$physical/$tier" || return 0
+            chmod 600 "$mirror_work/$name" "$mirror_work/$name.sha256"
             mv -f -- "$mirror_work/$name" "$target"
             mv -f -- "$mirror_work/$name.sha256" "$target.sha256"
         done

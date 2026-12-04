@@ -37,15 +37,18 @@ def _clear_smtp(monkeypatch):
 
 
 def test_every_sms_notification_also_requests_email():
-    """main.py 의 channels=[...] 리터럴 중 "sms" 가 있는 것은 전부 "email" 도 있어야 한다."""
-    tree = ast.parse(open(MAIN, encoding="utf-8").read())
+    """main.py 및 app/routers/*.py 의 channels=[...] 리터럴 중 "sms" 가 있는 것은 전부 "email" 도 있어야 한다."""
+    import glob
+    files = [MAIN] + sorted(glob.glob(os.path.join(os.path.dirname(MAIN), "routers", "*.py")))
     found = 0
-    for node in ast.walk(tree):
-        if isinstance(node, ast.keyword) and node.arg == "channels" and isinstance(node.value, ast.List):
-            vals = [e.value for e in node.value.elts if isinstance(e, ast.Constant)]
-            if "sms" in vals:
-                found += 1
-                assert "email" in vals, "line %d: %r" % (node.value.lineno, vals)
+    for path in files:
+        tree = ast.parse(open(path, encoding="utf-8").read())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.keyword) and node.arg == "channels" and isinstance(node.value, ast.List):
+                vals = [e.value for e in node.value.elts if isinstance(e, ast.Constant)]
+                if "sms" in vals:
+                    found += 1
+                    assert "email" in vals, "%s line %d: %r" % (path, node.value.lineno, vals)
     assert found >= 10
 
 
