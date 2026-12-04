@@ -715,7 +715,7 @@ class RegisterReq(BaseModel):
     email_consent: bool
     extraction_receipt: Optional[str] = Field(default=None, max_length=65536)
     biz_doc_b64: Optional[str] = None
-    biz_doc_filename: Optional[str] = None
+    biz_doc_filename: Optional[str] = Field(default=None, max_length=255)
 
     @field_validator("company_email", mode="before")
     @classmethod

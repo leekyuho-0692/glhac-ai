@@ -700,6 +700,7 @@ def test_logout_revokes_old_access_and_refresh(client):
     ('username', 80), ('password', 256), ('company_name', 200), ('company_name_en', 200),
     ('company_email', 200), ('consultant_id', 64), ('invite_code', 64), ('nib', 40),
     ('responsible_person', 100), ('address', 2000), ('factory_address', 2000), ('business_type', 100),
+    ('biz_doc_filename', 255),
 ])
 def test_register_string_limits(client, field, limit):
     body = {'username': 'bound_' + uuid4().hex[:12], 'password': PW,
@@ -707,6 +708,15 @@ def test_register_string_limits(client, field, limit):
     body[field] = 'A' * limit + 'b'
     expect(client.post('/auth/register', json=body), 422)
     assert not rows(models.User, username=body['username'])
+
+
+def test_register_biz_doc_filename_at_limit_without_document(client, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail('filename-only registration must not call document processing or AI/OCR')
+
+    monkeypatch.setattr(m, '_save_signup_document', forbidden)
+    actor = register(client, biz_doc_filename='a' * 255)
+    assert rows(models.User, username=actor['username'])
 
 
 @pytest.mark.parametrize('extra', [
@@ -738,19 +748,75 @@ def test_public_body_bytes_even_without_truthful_length(client, monkeypatch, end
 
 
 @pytest.mark.parametrize('delta', [0, 1])
-def test_register_body_exact_byte_boundary(client, delta):
+def test_register_body_exact_byte_boundary(client, monkeypatch, delta):
+    limit = 80 * 1024
+    monkeypatch.setattr(m, '_PUBLIC_UPLOAD_BODY_MAX_BYTES', limit)
     body = {'username': 'exact_' + uuid4().hex[:12], 'password': PW,
             'company_email': 's1@example.invalid', 'email_consent': True}
     raw = json.dumps(body).encode()
-    raw += b' ' * (64 * 1024 + delta - len(raw))
-    expect(client.post('/auth/register', content=raw, headers={'Content-Type': 'application/json'}),
-           413 if delta else 200)
+    raw += b' ' * (limit + delta - len(raw))
+    r = expect(client.post('/auth/register', content=raw, headers={'Content-Type': 'application/json'}),
+               413 if delta else 200)
+    if delta:
+        assert code(r) == 'REQUEST_TOO_LARGE'
+        assert r.json()['detail']['max_bytes'] == limit
     assert bool(rows(models.User, username=body['username'])) == (delta == 0)
+
+
+def test_login_body_keeps_general_byte_limit(client):
+    limit = 64 * 1024
+    raw = json.dumps({'username': 'operator1', 'password': 'pw'}).encode()
+    raw += b' ' * (limit + 1 - len(raw))
+    r = expect(client.post('/auth/login', content=raw, headers={'Content-Type': 'application/json'}), 413)
+    assert code(r) == 'REQUEST_TOO_LARGE'
+    assert r.json()['detail']['max_bytes'] == limit
+
+
+def test_register_with_large_business_document(client, monkeypatch, pdf_bytes):
+    import fitz
+    from unittest.mock import Mock
+    from app import ai_local
+
+    with fitz.open(stream=pdf_bytes, filetype='pdf') as doc:
+        text = doc[0].get_text()
+        page_text = '\n'.join(f'Local registration evidence {i:02d}: ' + '0123456789 ' * 6 for i in range(60))
+        for _ in range(20):
+            page = doc.new_page()
+            page.insert_text((50, 50), page_text, fontsize=8)
+            # Keep real page text uncompressed so this PDF exceeds the old body limit.
+            for xref in page.get_contents():
+                doc.update_stream(xref, doc.xref_stream(xref), compress=False)
+        raw = doc.tobytes(deflate=False)
+    assert len(raw) > 200 * 1024
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('registration body-limit regression must not call real AI/OCR')
+
+    parser = Mock(return_value=text)
+    ai = Mock(return_value={'doc_type': 'nib_business_license', 'confidence': .95,
+                            'fields': {'company_name': 'LOCAL AUDIT COMPANY'},
+                            'evidence': {'company_name': 'Nama Perusahaan: LOCAL AUDIT COMPANY'}})
+    monkeypatch.setattr(intake, 'parse_file', parser)
+    monkeypatch.setattr(ai_local, 'provider', lambda: 'openai')
+    monkeypatch.setattr(ai_local, 'llm_json', ai)
+    monkeypatch.setattr(ai_local, '_openai_chat', forbidden)
+    monkeypatch.setattr(intake, '_ZIP_LOOKUP', False)
+    monkeypatch.setattr(m, 'verify_enqueue', lambda *a, **kw: False)
+    monkeypatch.setattr(m, '_OCR_EXTRACT_CACHE', m.OrderedDict())
+
+    encoded = b64(raw)
+    actor = register(client, biz_doc_b64=encoded, biz_doc_filename='business-license.pdf')
+    case = rows(models.CaseApplication, org_id=actor['org_id'])[0]
+    documents = rows(models.DocumentAsset, case_id=case.case_id)
+    assert len(documents) == 1
+    assert documents[0].content_b64 == encoded
+    parser.assert_called_once_with('business-license.pdf', raw)
+    ai.assert_called_once()
 
 
 def test_chunked_body_stops_receiving_at_limit(monkeypatch):
     import asyncio
-    monkeypatch.setattr(m, '_PUBLIC_BODY_MAX_BYTES', 4)
+    monkeypatch.setattr(m, '_PUBLIC_UPLOAD_BODY_MAX_BYTES', 4)
     chunks = iter([b'123', b'45'])
     sent = []
     async def receive():

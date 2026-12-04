@@ -261,10 +261,11 @@ _RL_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _RL_WRITE_HITS = {}   # actor_key -> [timestamps] (인메모리·단일프로세스)
 _RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract"}
 
-# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR은 20MiB 원본의
+# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 20MiB 원본의
 # base64 팽창과 JSON/data-URL 여유를 허용하고, 일반 공개 인증 요청은 64KiB로 제한한다.
 _PUBLIC_BODY_MAX_BYTES = 64 * 1024
 _PUBLIC_UPLOAD_BODY_MAX_BYTES = (intake.UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
+_PUBLIC_UPLOAD_PATHS = {"/auth/ocr-extract", "/auth/register"}
 
 
 class _PublicBodyLimitMiddleware:
@@ -276,7 +277,7 @@ class _PublicBodyLimitMiddleware:
         if (scope["type"] != "http" or scope.get("method") not in _RL_WRITE_METHODS
                 or not path.startswith("/auth/")):
             return await self.app(scope, receive, send)
-        limit = _PUBLIC_UPLOAD_BODY_MAX_BYTES if path == "/auth/ocr-extract" else _PUBLIC_BODY_MAX_BYTES
+        limit = _PUBLIC_UPLOAD_BODY_MAX_BYTES if path in _PUBLIC_UPLOAD_PATHS else _PUBLIC_BODY_MAX_BYTES
 
         async def reject():
             await JSONResponse(status_code=413, content={"detail": {
