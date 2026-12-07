@@ -1,5 +1,28 @@
 """사업자등록증의 규칙 후보 추출. AI 결과 검산 및 AI 불가 시에만 사용."""
 
+def _korean_registration_numbers(text):
+    """가입 복원과 사후 검산이 공유하는 신청인 한국 사업자번호 후보."""
+    import re
+    from .intake import _applicant_owned_label
+
+    text = text or ""
+    pattern = (r"(?:사\s*업\s*자\s*(?:등\s*록\s*)?|등\s*록\s*)번\s*호\s*[:：]?\s*"
+               r"(\d+(?:[ .\-‐‑‒–—―－−]+\d+)*)(?![\w-])")
+    for match in re.finditer(pattern, text):
+        # 일반 번호·법인등록번호는 한국 사업자번호가 아니다(OCR 자릿수 오류 포함).
+        if len(re.sub(r"\D", "", match[1])) != 10:
+            continue
+        if re.search(r"법\s*인\s*$", text[:match.start()]):
+            continue
+        if _applicant_owned_label(text, match.start()):
+            yield match[1]
+
+
+def _korean_registration_number(text):
+    """등록번호 라벨과 신청인 소유가 함께 확인된 첫 한국 사업자번호."""
+    return next(_korean_registration_numbers(text), None)
+
+
 def _parse_biz_doc(text):
     """사업자/공장 등록증 텍스트 → 프로필 필드 추출 (Rizky #1).
 
@@ -34,9 +57,10 @@ def _parse_biz_doc(text):
             if v and not out.get(key):
                 out[key] = v
     # ── 한국 양식 ──────────────────────────────────────────────────────
-    m = re.search(r"\d{3}-\d{2}-\d{5}", t)                       # 사업자등록번호
-    if m and not out.get("nib"):
-        out["nib"] = m.group(0)
+    # 공급사 번호가 앞서도 모든 라벨을 확인하며, 무라벨 숫자는 추측하지 않는다.
+    korean_nib = _korean_registration_number(t)
+    if korean_nib and not out.get("nib"):
+        out["nib"] = korean_nib
     # 항목명은 글자 사이 공백을 허용하고, 값은 다음 한글·영문 라벨 앞에서 끊는다.
     labels = {
         "company_name": (r"(?:상\s*호|법\s*인\s*명)"

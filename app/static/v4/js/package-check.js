@@ -144,13 +144,13 @@ function PKG_pendingTable(s, kind){
   const edit=PKG_canEdit() && canCall('POST',product?'/cases/{}/products':'/cases/{}/materials') && canCall('POST','/cases/{}/pending-extractions/apply');
   const reviewer=PKG_pendingReviewer(), pending=s.pending||[];
   return `<h4>${t(product?'intake.pending_product':'intake.pending_material')}</h4>
-    ${!reviewer?`<p class="note">${t('intake.reviewer_notice')} <button class="btn btn-sm" onclick="App.intakeMemo('${jsq(s.cid)}')">${t('intake.memo')}</button></p>`:''}
+    ${!reviewer?`<p class="note">${t(product?'intake.reviewer_notice':'intake.material_select_notice')} <button class="btn btn-sm" onclick="App.intakeMemo('${jsq(s.cid)}')">${t('intake.memo')}</button></p>`:''}
     ${s.loading?`<p class="muted">${t('members.loading')}</p>`:s.error?`<p class="note attn">${esc(s.error)}</p>`:!pending.length?`<p class="muted">${t('intake.empty')}</p>`:`
       <div class="tbl-wrap"><table><thead><tr><th>${t('intake.select')}</th><th>${t('intake.field.name')}</th><th>${t('intake.field.filename')}</th>${reviewer?`<th>${t('intake.dismiss')}</th>`:''}<th>${t('intake.field.status')}</th></tr></thead><tbody>
       ${pending.map((it,i)=>`<tr><td><input type="checkbox" aria-label="${t('intake.select')} ${i+1}" ${it.selected?'checked':''} ${!edit||s.busy||it.saved?'disabled':''} onchange="App.pkgPendingToggle('${kind}',${i},'selected',this.checked)"></td>
         <td>${reviewer?`<input class="in" aria-label="${t('intake.field.name')} ${i+1}" value="${esc(it.name)}" ${!edit||s.busy||it.saved?'disabled':''} oninput="S.${key}.pending[${i}].name=this.value">`:esc(it.value)}</td>
         <td>${esc(it.filename||t('intake.empty'))}</td>${reviewer?`<td><input type="checkbox" aria-label="${t('intake.dismiss')} ${i+1}" ${it.dismiss?'checked':''} ${!edit||s.busy||it.saved?'disabled':''} onchange="App.pkgPendingToggle('${kind}',${i},'dismiss',this.checked)"></td>`:''}
-        <td>${esc(it.result||(it.reason==='possible_same_product'?t('intake.reason.possible_same_product'):''))}</td></tr>`).join('')}</tbody></table></div>`}
+        <td>${it.suspect?UIV4_materialSuspectBadge(it):''}${esc(it.result||(it.reason==='possible_same_product'?t('intake.reason.possible_same_product'):''))}</td></tr>`).join('')}</tbody></table></div>`}
     ${INTAKE_conflicts(s.conflicts)}
     ${edit&&reviewer?`<label class="field">${t('intake.reason')}<textarea class="in" required oninput="S.${key}.reason=this.value">${esc(s.reason||'')}</textarea></label>`:''}
     <div class="row-act"><button class="btn btn-sm" ${s.busy?'disabled':''} onclick="App.${product?'pkgProductRefresh':'pkgMaterialRefresh'}()">${t('intake.reload')}</button>
@@ -176,7 +176,8 @@ async function PKG_pendingLoad(s, kind){
     const d=await r.json(), prev=s.pending||[];
     s.pending=(d.items||[]).filter(it=>it.kind===(kind==='product'?'product_names':'material_names')).map(it=>{
       const old=prev.find(p=>p.document_id===it.document_id && p.value===it.value);
-      return old || {...it,name:it.value,selected:false,dismiss:false,result:''};
+      return old ? {...old,...it,selected:it.suspect&&!old.suspect?false:old.selected} :
+        {...it,name:it.value,selected:false,dismiss:false,result:''};
     });
     s.failed=d.failed||[];
     s.conflicts=d.conflicts||[];

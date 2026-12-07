@@ -472,7 +472,7 @@ def list_invoices(case_id: str, user=Depends(auth.get_current_user), db: Session
     _m._get_case(db, case_id, user)
     rows = db.query(models.Invoice).filter_by(case_id=case_id).all()
     return [{"invoice_id": i.invoice_id, "invoice_no": i.invoice_no, "service_type": i.service_type,
-             "amount": i.amount, "ppn": i.ppn, "total": i.total,
+             "amount": i.amount, "ppn": i.ppn, "total": i.total, "currency": _m._invoice_currency(db, i),
              "status": ("waiting_payment" if i.status == "unpaid" else i.status),
              "payment_ref": i.payment_ref, "due_date": str(i.due_date) if i.due_date else None,
              "line_items": _m._invoice_line_items(db, case_id, i.invoice_id)}
@@ -511,7 +511,7 @@ def add_invoice(case_id: str, body: schemas.InvoiceReq,
                     {"service_type": body.service_type, "total": total})
     db.commit()
     return {"invoice_id": inv.invoice_id, "invoice_no": inv.invoice_no, "ppn": ppn, "total": total,
-            "status": inv.status, "payment_ref": inv.payment_ref,
+            "status": inv.status, "payment_ref": inv.payment_ref, "currency": _m._invoice_currency(db, inv),
             "due_date": str(inv.due_date), "line_items": items}
 
 
@@ -855,8 +855,15 @@ def admin_org_overview(org_id: str, user=Depends(auth.require_roles()), db: Sess
              .filter(models.HalalCertificate.case_id.in_(case_ids), models.HalalCertificate.status == "active").count()
              if case_ids else 0)
     invs = (db.query(models.Invoice).filter(models.Invoice.case_id.in_(case_ids)).all() if case_ids else [])
+    paid_by_currency = {}
+    for inv in invs:
+        if inv.status == "paid":
+            cur = _m._invoice_currency(db, inv)
+            paid_by_currency[cur] = paid_by_currency.get(cur, 0) + (inv.total or 0)
     return {"org_id": org_id, "cases": len(cases), "users": users, "certificates": certs,
             "by_status": by_status,
+            "by_currency": [{"currency": cur, "revenue_paid": round(amount, 2)}
+                            for cur, amount in sorted(paid_by_currency.items())],
             "revenue_paid": round(sum(i.total or 0 for i in invs if i.status == "paid"), 2)}
 
 

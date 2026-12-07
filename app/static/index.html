@@ -8369,7 +8369,18 @@ async function applyPending(id,sel){
     applyView();
   }catch(e){toast(T("반영 실패")+" · "+EMSG(e));}
 }
-async function reviewDoc(docId,st){if(!st)return;try{await API(`/documents/${docId}/review`,{method:"PATCH",body:JSON.stringify({review_status:st})});toast("검수 · "+st);applyView();}catch(e){toast("검수 실패 · "+EMSG(e));}}
+async function reviewDoc(docId,st){
+  if(!st)return;
+  let reason="";
+  if(st==='rejected'||st==='rework'){
+    const r=await dialog(T(st==='rejected'?'반려':'보완 요청'),[
+      {key:'reason',label:T('사유'),type:'textarea',required:st==='rejected'}]);
+    if(!r)return;
+    reason=(r.reason||'').trim();
+    if(st==='rejected'&&!reason){toast(T('사유를 입력해야 합니다'));return;}
+  }
+  try{await API(`/documents/${docId}/review`,{method:"PATCH",body:JSON.stringify({review_status:st,reason})});toast("검수 · "+st);applyView();}catch(e){toast("검수 실패 · "+EMSG(e));}
+}
 async function bulkReclassify(id){
   try{
     const r=await API(`/cases/${id}/documents/re-classify`,{method:"POST",body:"{}"});

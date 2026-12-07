@@ -113,11 +113,11 @@ function OPST_settleView(){
   const s = RS.opstSettle;
   if(s.error) return `<p class="empty">${s.status===403?'권한이 없습니다.':'정산 정보를 불러오지 못했습니다.'}</p>`;
   const rows = [
-    ['청구 합계', s.invoiced_idr || _money(s.invoiced, 'IDR')],
-    ['결제 완료', s.paid_idr || _money(s.paid, 'IDR')],
-    ['환불 합계', s.refunded_idr || _money(s.refunded, 'IDR')],
-    ['실 순정산', s.net_settled_idr || _money(s.net_settled, 'IDR')],
-    ['미결제(대기)', s.outstanding_idr || _money(s.outstanding, 'IDR')],
+    ['청구 합계', IV_totals(s,'invoiced')],
+    ['결제 완료', IV_totals(s,'paid')],
+    ['환불 합계', IV_totals(s,'refunded')],
+    ['실 순정산', IV_totals(s,'net_settled')],
+    ['미결제(대기)', IV_totals(s,'outstanding')],
   ];
   const summary = `<div class="summary">${rows.map(([k,v])=>`<div><span class="k">${k}</span><span class="v mono">${OPST_esc(v)}</span></div>`).join('')}</div>`;
   const tbl = `<div class="tbl-wrap"><table><thead><tr><th>항목</th><th class="num">건수/금액</th></tr></thead><tbody>

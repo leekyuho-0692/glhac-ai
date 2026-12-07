@@ -301,12 +301,13 @@ def _contract_rich_pdf(db, c, ct, products):
 def get_contract(case_id: str, user=Depends(auth.get_current_user), db: Session = Depends(get_db)):
     """계약 진행 상태 조회 — 계약 단계 화면(진행 표시)용. 계약+서명 상태."""
     _m._get_case(db, case_id, user)
-    ct = db.query(models.Contract).filter_by(case_id=case_id).first()
+    ct = (db.query(models.Contract).filter_by(case_id=case_id)
+          .order_by(models.Contract.created_at.desc()).first())
     if not ct:
         return {"exists": False}
     sigs = ct.signatures or []
     return {"exists": True, "contract_id": ct.contract_id, "contract_no": ct.contract_no,
-            "status": ct.status, "fee": ct.fee, "currency": ct.currency,
+            "status": ct.status, "fee": ct.fee, "currency": _m._case_currency(db, case_id),
             "effective_date": ct.effective_date,
             "signed_a": any(s.get("party") == "A" for s in sigs),
             "signed_b": any(s.get("party") == "B" for s in sigs),
@@ -670,7 +671,7 @@ def record_payment(invoice_id: str, body: PaymentInput, request: Request,
     sm.record_event(db, c, c.status, c.status, "invoice.payment", user["role"], user["uid"],
                     {"invoice_id": invoice_id, "method": body.method, "amount": float(amount)})
     op.response = {"payment_id": pmt.id, "invoice_id": invoice_id, "amount": pmt.amount,
-                   "method": pmt.method, "status": pmt.status, "invoice_status": inv.status}
+                   "currency": pmt.currency, "method": pmt.method, "status": pmt.status, "invoice_status": inv.status}
     receipt.response = op.response
     db.commit()
     return op.response
@@ -682,6 +683,7 @@ def list_payments(case_id: str, user=Depends(auth.get_current_user), db: Session
     rows = (db.query(models.Payment).filter_by(case_id=case_id)
             .order_by(models.Payment.paid_at.desc()).all())
     return [{"id": p.id, "invoice_id": p.invoice_id, "amount": p.amount, "method": p.method,
+             "currency": _m._payment_currency(db, p),
              "reference": p.reference, "status": p.status, "paid_at": str(p.paid_at)} for p in rows]
 
 
@@ -690,7 +692,7 @@ def _case_currency(db, case_id):
     통화를 코드에 박지 않는다(과거 하드코딩 "IDR" 제거, 사용자 결정: KRW 통일)."""
     ct = (db.query(models.Contract).filter_by(case_id=case_id)
           .order_by(models.Contract.created_at.desc()).first()) if case_id else None
-    return (ct.currency if ct and ct.currency else "KRW")
+    return ((ct.currency or "").strip() if ct else "").upper() or "KRW"
 
 
 _INVOICE_STATES = {"draft", "invoice_created", "waiting_payment", "payment_processing",
@@ -753,7 +755,15 @@ def _money(value, *, positive=False):
 
 
 def _invoice_currency(db, inv):
-    return (inv.currency or _m._case_currency(db, inv.case_id)).upper()
+    return ((inv.currency or "").strip() or _m._case_currency(db, inv.case_id)).upper()
+
+
+def _payment_currency(db, payment):
+    currency = (payment.currency or "").strip().upper()
+    if currency:
+        return currency
+    inv = db.get(models.Invoice, payment.invoice_id) if payment.invoice_id else None
+    return _m._invoice_currency(db, inv) if inv else _m._case_currency(db, payment.case_id)
 
 
 def _invoice_receipts(db, inv):
@@ -1008,7 +1018,7 @@ def admin_payments(status: str = None, user=Depends(auth.require_roles("fatwa_li
         st = "waiting_payment" if i.status == "unpaid" else i.status
         items.append({"invoice_id": i.invoice_id, "invoice_no": i.invoice_no,
                       "case_id": i.case_id, "company": c.company_name if c else None,
-                      "total": i.total, "status": st, "payment_ref": i.payment_ref,
+                      "total": i.total, "currency": _m._invoice_currency(db, i), "status": st, "payment_ref": i.payment_ref,
                       "due_date": str(i.due_date) if i.due_date else None,
                       "payments": len(pay.get(i.invoice_id, []))})
     return {"total": len(items), "items": items}
@@ -1104,30 +1114,45 @@ def list_refunds(status: str = None, user=Depends(auth.require_roles("fatwa_liai
         inv = invs.get(r.invoice_id); c = cases.get(r.case_id)
         items.append({"id": r.id, "invoice_id": r.invoice_id, "invoice_no": inv.invoice_no if inv else None,
                       "company": c.company_name if c else None, "amount": r.amount,
+                      "currency": _m._invoice_currency(db, inv) if inv else _m._case_currency(db, r.case_id),
                       "amount_idr": _m._idr(r.amount or 0), "reason": r.reason, "status": r.status,
                       "requested_by": r.requested_by, "decided_by": r.decided_by,
                       "decide_note": r.decide_note, "created_at": str(r.created_at)})
     return {"total": len(items), "items": items}
 
 
-def _settlement(db, org_id=None):
-    """정산 집계 — 실제 현금흐름(Payment +결제/-환불) netting (org 선택)."""
-    cases = {c.case_id: c for c in db.query(models.CaseApplication).all()}
-    invs = db.query(models.Invoice).all()
-    if org_id:
-        invs = [i for i in invs if cases.get(i.case_id) and cases[i.case_id].org_id == org_id]
-    inv_ids = {i.invoice_id for i in invs}
+def _settlement_amounts(invs, pays):
     invoiced = sum(i.total or 0 for i in invs)
     waiting = sum(i.total or 0 for i in invs if i.status in ("waiting_payment", "unpaid",
                                                              "need_verification", "payment_processing"))
-    pays = [p for p in db.query(models.Payment).all()
-            if p.invoice_id in inv_ids and p.status == "confirmed"]
     gross_paid = sum(p.amount for p in pays if (p.amount or 0) > 0)
     refunded = sum(-(p.amount or 0) for p in pays if (p.amount or 0) < 0)
     net = sum(p.amount or 0 for p in pays)   # +결제 -환불 = 실 순정산
     return {"invoiced": round(invoiced, 2), "paid": round(gross_paid, 2),
             "refunded": round(refunded, 2), "net_settled": round(net, 2),
             "outstanding": round(waiting, 2), "invoice_count": len(invs)}
+
+
+def _settlement(db, org_id=None):
+    """기존 수치 필드는 보존하고 화면용 금액은 통화별로 분리한다(환산하지 않음)."""
+    cases = {c.case_id: c for c in db.query(models.CaseApplication).all()}
+    invs = db.query(models.Invoice).all()
+    if org_id:
+        invs = [i for i in invs if cases.get(i.case_id) and cases[i.case_id].org_id == org_id]
+    inv_ids = {i.invoice_id for i in invs}
+    pays = [p for p in db.query(models.Payment).all()
+            if p.invoice_id in inv_ids and p.status == "confirmed"]
+    invoices_by_cur, payments_by_cur = {}, {}
+    for i in invs:
+        invoices_by_cur.setdefault(_m._invoice_currency(db, i), []).append(i)
+    for p in pays:
+        currency = _m._payment_currency(db, p)
+        payments_by_cur.setdefault(currency, []).append(p)
+    totals = _m._settlement_amounts(invs, pays)
+    totals["by_currency"] = [dict(currency=cur, **_m._settlement_amounts(
+        invoices_by_cur.get(cur, []), payments_by_cur.get(cur, [])))
+        for cur in sorted(invoices_by_cur.keys() | payments_by_cur.keys())]
+    return totals
 
 
 @router.get("/admin/settlement")
@@ -1151,23 +1176,26 @@ def payments_report(group: str = "month", user=Depends(auth.require_roles("opera
     rows = {}
     for i in db.query(models.Invoice).all():
         c = cases.get(i.case_id)
-        key = (c.org_id if c else "unknown") if group == "org" else (
+        key = ((c.org_id or "unknown") if c else "unknown") if group == "org" else (
             i.created_at.strftime("%Y-%m") if i.created_at else "unknown")
         inv_group[i.invoice_id] = key
-        b = rows.setdefault(key, {"key": key, "invoiced": 0.0, "paid": 0.0, "refunded": 0.0, "count": 0})
+        currency = _m._invoice_currency(db, i)
+        b = rows.setdefault((key, currency), {"key": key, "currency": currency, "invoiced": 0.0, "paid": 0.0, "refunded": 0.0, "count": 0})
         b["count"] += 1; b["invoiced"] += i.total or 0
     # 실 현금흐름(Payment) 기준 결제·환불 그룹 집계
     for p in db.query(models.Payment).all():
         if p.status != "confirmed":
             continue
         key = inv_group.get(p.invoice_id)
-        if key is None or key not in rows:
+        if key is None:
             continue
+        currency = _m._payment_currency(db, p)
+        b = rows.setdefault((key, currency), {"key": key, "currency": currency, "invoiced": 0.0, "paid": 0.0, "refunded": 0.0, "count": 0})
         amt = p.amount or 0
         if amt >= 0:
-            rows[key]["paid"] += amt
+            b["paid"] += amt
         else:
-            rows[key]["refunded"] += -amt
+            b["refunded"] += -amt
     out = []
     for b in sorted(rows.values(), key=lambda x: x["key"], reverse=(group != "org")):
         b["net"] = round(b["paid"] - b["refunded"], 2)
@@ -1186,15 +1214,22 @@ def payments_report_pdf(group: str = "month", user=Depends(auth.require_roles("o
     from urllib.parse import quote
     rep = _m.payments_report(group=group, user=user, db=db)
     t = rep["totals"]
-    L = ["[정산 총계]",
-         "청구 %s · 결제 %s · 환불 %s" % (_m._idr(t["invoiced"]), _m._idr(t["paid"]), _m._idr(t["refunded"])),
-         "순정산 %s · 미수 %s · 청구건수 %d" % (_m._idr(t["net_settled"]), _m._idr(t["outstanding"]),
-                                            t["invoice_count"]), "",
-         "[%s별 집계]" % ("기관" if group == "org" else "월")]
+    def money(value, currency):
+        cur = (currency or "KRW").strip().upper()
+        return "%s %s" % (cur, format(value or 0, ",.0f" if cur in ("KRW", "IDR") else ",.2f"))
+
+    L = ["[정산 총계]"]
+    for bucket in t["by_currency"]:
+        cur = bucket["currency"]
+        L.extend([
+            "청구 %s · 결제 %s · 환불 %s" % tuple(money(bucket[k], cur) for k in ("invoiced", "paid", "refunded")),
+            "순정산 %s · 미수 %s · 청구건수 %d" % (money(bucket["net_settled"], cur),
+                                                 money(bucket["outstanding"], cur), bucket["invoice_count"])])
+    L.extend(["", "[%s별 집계]" % ("기관" if group == "org" else "월")])
     for b in rep["rows"]:
         L.append("• %s — 청구 %d건 %s · 결제 %s · 환불 %s · 순 %s"
-                 % (b["key"], b["count"], _m._idr(b["invoiced"]), _m._idr(b["paid"]),
-                    _m._idr(b["refunded"]), _m._idr(b["net"])))
+                 % (b["key"], b["count"], money(b["invoiced"], b["currency"]), money(b["paid"], b["currency"]),
+                    money(b["refunded"], b["currency"]), money(b["net"], b["currency"])))
     L.append("")
     L.append("※ 준비용 정산 리포트 · GL-HAC AI")
     pdf = _m._render_pdf("결제·정산 리포트 · Payment Report",

@@ -1,5 +1,26 @@
 /* Translations for fixed messages identified in the v4 audit. */
 const UIV4_AUDIT_I18N = {
+  "intake.suspect.country": ["원산지로 보임", "Looks like a country of origin", "Tampak seperti negara asal"],
+  "intake.suspect.company": ["공급사·법인명으로 보임", "Looks like a supplier or company name", "Tampak seperti nama pemasok atau perusahaan"],
+  "intake.suspect.category": ["분류명으로 보임", "Looks like a category", "Tampak seperti kategori"],
+  "intake.suspect.header": ["표 머리글로 보임", "Looks like a table header", "Tampak seperti judul kolom"],
+  "intake.suspect.non_name_column": ["원재료명 이외의 열에서 추출됨", "Extracted from a column other than material name", "Diekstrak dari kolom selain nama bahan"],
+  "billing.payment_amount": ["입금액({currency})", "Payment amount ({currency})", "Jumlah pembayaran ({currency})"],
+  "billing.currency_error": ["계약 통화를 불러오지 못했습니다.", "Could not load the contract currency.", "Mata uang kontrak tidak dapat dimuat."],
+  "mock.passed": ["통과", "Passed", "Lulus"],
+  "mock.failed": ["반려", "Rejected", "Ditolak"],
+  "mock.requested": ["요청", "Requested", "Diminta"],
+  "mock.report_created": ["AI 보고서 생성", "AI report created", "Laporan AI dibuat"],
+  "mock.manual_review": ["매뉴얼 검토", "Manual review", "Tinjauan manual"],
+  "mock.evidence_review": ["증빙 평가", "Evidence review", "Penilaian bukti"],
+  "mock.event": ["활동", "Activity", "Aktivitas"],
+  "mock.latest_decision": ["최근 결정: {result}", "Latest decision: {result}", "Keputusan terakhir: {result}"],
+  "mock.history": ["모의심사 이력", "Mock audit history", "Riwayat audit simulasi"],
+  "prep.education_title": ["교육·매뉴얼 서류 동의", "Training and manual consent", "Persetujuan dokumen pelatihan dan manual"],
+  "prep.education_consented": ["서명·동의 완료", "Signed and consented", "Ditandatangani dan disetujui"],
+  "prep.education_distribute": ["D-10~14 배포", "Distribute D-10–14", "Bagikan D-10–14"],
+  "prep.education_forbidden": ["권한이 없습니다.", "You do not have permission.", "Anda tidak memiliki izin."],
+  "prep.education_error": ["교육 동의 정보를 불러오지 못했습니다.", "Could not load training consent.", "Persetujuan pelatihan tidak dapat dimuat."],
   "audit.page": ["페이지", "Page", "Halaman"],
   "audit.processed": ["작성·보완 중 또는 접수 처리된 신청", "Draft, correction or processed applications", "Draf, pelengkapan, atau permohonan yang telah diproses"],
   "audit.no_companies": ["해당 업체가 없습니다.", "No matching companies.", "Tidak ada perusahaan yang sesuai."],
@@ -52,6 +73,7 @@ const UIV4_AUDIT_I18N = {
   "audit.lph_yes": ["LPH 인정번호 보유(GLHAC_LPH_ACCRED)", "LPH accreditation number available (GLHAC_LPH_ACCRED).", "Nomor akreditasi LPH tersedia (GLHAC_LPH_ACCRED)."],
   "audit.lph_no": ["LPH 인정번호(GLHAC_LPH_ACCRED) 미설정 — BPJPH/KAN 인정 필요", "LPH accreditation number (GLHAC_LPH_ACCRED) not configured; BPJPH/KAN accreditation is required.", "Nomor akreditasi LPH (GLHAC_LPH_ACCRED) belum diatur; akreditasi BPJPH/KAN diperlukan."]
 };
+UIV4_AUDIT_I18N['preassess.pathway_wait'] = UIV4_I18N['preassess.pathway_wait'];
 for(const [key,values] of Object.entries(UIV4_AUDIT_I18N)){
   ['ko','en','id'].forEach((lang,i)=>{ I18N[lang][key]=values[i]; });
   for(const [i,lang] of ['en','id'].entries()) I18N_DOM[lang][values[0]]=values[i+1];
@@ -68,5 +90,11 @@ function UIV4_systemText(value){
   m=text.match(/^로그인 전용 제한 \+ write 엔드포인트 per-actor 분당 (\d+)회/);
   if(m) return tf('audit.rate_limit',{count:m[1]});
   return typeof I18D_trUI==='function'?I18D_trUI(text):text;
+}
+function UIV4_materialSuspectBadge(item){
+  if(!item.suspect) return '';
+  const key='intake.suspect.'+item.suspect;
+  const reason=Object.hasOwn(UIV4_AUDIT_I18N,key)?t(key):(item.suspect_reason||item.suspect);
+  return `<span class="badge material-suspect">${esc(reason)}</span>`;
 }
 delete I18D_RE_CACHE.en; delete I18D_RE_CACHE.id;

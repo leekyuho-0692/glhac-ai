@@ -17,12 +17,21 @@ const US_opts = (list, cur) => list.map(([v,l])=>`<option value="${v}" ${v===cur
   consSignup = function(){
     const html = f();
     const sel = `<fieldset class="fieldset"><legend><span class="eyebrow">00</span>${t('signup.requested_role')}</legend>
-      <div class="field"><label for="cs-role">${t('members.role')}<span class="req">${t('signup.required')}</span></label><select class="in" id="cs-role" onchange="S.staffRole=this.value">${US_opts(US_STAFF_ROLES, S.staffRole||'consultant')}</select>
+      <div class="field"><label for="cs-role">${t('members.role')}<span class="req">${t('signup.required')}</span></label><select class="in" id="cs-role" onchange="App.staffSignupRole(this.value)">${US_opts(US_STAFF_ROLES, S.staffRole||'consultant')}</select>
       <span class="muted" style="font-size:12.5px">${t('signup.role_approval')}</span></div></fieldset>`;
     const at = html.indexOf('<fieldset');
     return at<0 ? html : html.slice(0,at) + sel + html.slice(at);
   };
 }
+
+App.staffSignupRole = function(role){
+  S.staffRole = role;
+  const label = t('role.'+role);
+  const set = (id,text) => { const el=$('#'+id); if(el) el.textContent=text; };
+  set('cs-signup-role', label);
+  set('cs-signup-title', tf('signup.staff_title', {role:label}));
+  set('cs-signup-submit', tf('signup.staff_submit', {role:label}));
+};
 
 // ── 가입 승인: 역할 지정 ──
 App.admApproveSignup = function(id){

@@ -4,7 +4,7 @@ const BLE_SECTOR = {food:'식품', cosmetics:'화장품', household:'생활용�
 const BLE_NOTICE_KIND = {signature_request:'서명 요청', contract_signed:'계약 체결', payment_due:'입금 안내', payment_reminder:'입금 독촉', payment_confirmed:'입금 확인'};
 RS.bleCt = RS.bleCt || {};
 
-const BLE_money = (n) => (Number(n)||0).toLocaleString()+' 원';
+const BLE_money = (n, currency) => _money(Number(n)||0, currency||'KRW');
 const BLE_signedOk = (contract, party) => !!(contract && contract.signatures && contract.signatures.some(s=>s && s.party===party && s.signed_at));
 
 async function BLE_load(cid){
@@ -28,7 +28,7 @@ function BLE_quotePanel(cid, d){
   const q = d.quote && d.quote.quote;
   if(!q) return `<section class="panel"><div class="panel-head"><h2>견적서 (D-07)</h2></div><p class="empty">견적서가 아직 발송되지 않았습니다.</p></section>`;
   const lines = q.lines || [];
-  const rows = lines.map(l=>`<tr><td>${esc(l.label||'')}</td><td class="num">${Number(l.qty)||0}</td><td class="num mono">${BLE_money(l.unit)}</td><td class="num mono">${BLE_money(l.amount)}</td></tr>`).join('');
+  const rows = lines.map(l=>`<tr><td>${esc(l.label||'')}</td><td class="num">${Number(l.qty)||0}</td><td class="num mono">${BLE_money(l.unit,q.currency)}</td><td class="num mono">${BLE_money(l.amount,q.currency)}</td></tr>`).join('');
   return `<section class="panel">
     <div class="panel-head"><h2>견적서 (D-07)</h2><span class="badge">v${Number(q.version)||1}</span></div>
     <div class="tbl-wrap"><table>
@@ -36,9 +36,9 @@ function BLE_quotePanel(cid, d){
       <tbody>${rows || '<tr><td colspan="4" class="empty">항목이 없습니다.</td></tr>'}</tbody>
     </table></div>
     <dl class="dl">
-      <div><dt>소계</dt><dd class="mono">${BLE_money(q.subtotal)}</dd></div>
-      <div><dt>부가세</dt><dd class="mono">${BLE_money(q.ppn)}</dd></div>
-      <div><dt>총액</dt><dd class="mono"><strong>${BLE_money(q.total)}</strong></dd></div>
+      <div><dt>소계</dt><dd class="mono">${BLE_money(q.subtotal,q.currency)}</dd></div>
+      <div><dt>부가세</dt><dd class="mono">${BLE_money(q.ppn,q.currency)}</dd></div>
+      <div><dt>총액</dt><dd class="mono"><strong>${BLE_money(q.total,q.currency)}</strong></dd></div>
     </dl>
     ${q.gen_doc_id?`<div class="row-act"><button class="btn btn-sm" onclick="App.genPdf('${jsq(q.gen_doc_id)}','견적서.pdf')">PDF</button></div>`:''}
   </section>`;
@@ -51,7 +51,7 @@ function BLE_contractPanel(cid, d){
   const done = aOk && bOk;
   return `<section class="panel">
     <div class="panel-head"><h2>계약서 서명 (갑: 인증기업)</h2><span class="badge ${done?'strong':''}">${esc(ct.status||'')}</span></div>
-    <dl class="dl"><div><dt>계약 금액</dt><dd class="mono">${BLE_money(ct.fee)}</dd></div></dl>
+    <dl class="dl"><div><dt>계약 금액</dt><dd class="mono">${BLE_money(ct.fee,ct.currency)}</dd></div></dl>
     <div class="chipbar">
       <span class="chip ${aOk?'on':''}">갑 ${aOk?'✔':'대기'}</span>
       <span class="chip ${bOk?'on':''}">을 ${bOk?'✔':'대기'}</span>
@@ -69,7 +69,7 @@ function BLE_payPanel(cid, d){
     const od = iv.status==='waiting_payment' && iv.due_date && new Date(iv.due_date).getTime() < Date.now();
     return `<tr>
       <td class="mono">${esc(iv.invoice_no||'')}</td>
-      <td class="num mono">${BLE_money(iv.total)}</td>
+      <td class="num mono">${BLE_money(iv.total,iv.currency)}</td>
       <td>${od?`<span class="badge attn">기한 경과</span>`:`<span class="badge">${esc(BLE_ST[iv.status]||iv.status||'')}</span>`}</td>
       <td class="mono">${esc(iv.due_date||'')}</td>
       <td class="row-act">${iv.status==='waiting_payment'?`<button class="btn btn-sm" onclick="App.blePaidNotice('${jsq(cid)}','${jsq(iv.invoice_id)}')">입금 완료 알림</button>`:''}</td>
@@ -127,7 +127,7 @@ function BLE_consPanel(){
     <section class="panel">
       <div class="panel-head"><h2>견적서</h2>${quote?`<span class="badge">v${Number(quote.version)||1}</span>`:''}</div>
       ${quote?
-        `<dl class="dl"><div><dt>총액</dt><dd class="mono">${BLE_money(quote.total)}</dd></div></dl>`:
+        `<dl class="dl"><div><dt>총액</dt><dd class="mono">${BLE_money(quote.total,quote.currency)}</dd></div></dl>`:
         '<p class="empty">견적서가 발급되지 않았습니다.</p>'}
       ${pending?'<p class="note attn">견적 변경 요청 대기 중입니다.</p>':''}
       <div class="row-act"><button class="btn" onclick="App.bleChangeReq('${jsq(cid)}')">견적 변경 요청</button></div>
@@ -161,7 +161,7 @@ App.bleSignASubmit = async function(cid, contractId){
       return toast('서명에 실패했습니다.'+(code?` (${code})`:''));
     }
   }catch(e){ return toast('서명에 실패했습니다.'); }
-  App.closeModal(); RS.bleCt={}; await BLE_load(cid); render(); toast('서명이 완료되었습니다.');
+  App.closeModal(); IV_drop(cid); await BLE_load(cid); render(); toast('서명이 완료되었습니다.');
 };
 
 App.blePaidNotice = function(cid, invoiceId){
@@ -179,7 +179,7 @@ App.blePaidNoticeSubmit = async function(cid, invoiceId){
       return toast('입금 완료 알림에 실패했습니다.'+(code?` (${code})`:''));
     }
   }catch(e){ return toast('입금 완료 알림에 실패했습니다.'); }
-  App.closeModal(); RS.bleCt={}; await BLE_load(cid); render(); toast('입금 완료를 알렸습니다. 관리자가 확인합니다.');
+  App.closeModal(); IV_drop(cid); await BLE_load(cid); render(); toast('입금 완료를 알렸습니다. 관리자가 확인합니다.');
 };
 
 App.bleChangeReq = function(cid){
@@ -198,5 +198,5 @@ App.bleChangeReqSubmit = async function(cid){
       return toast('변경 요청에 실패했습니다.'+(code?` (${code})`:''));
     }
   }catch(e){ return toast('변경 요청에 실패했습니다.'); }
-  App.closeModal(); RS.bleCt={}; await BLE_load(cid); render(); toast('견적 변경을 요청했습니다.');
+  App.closeModal(); IV_drop(cid); await BLE_load(cid); render(); toast('견적 변경을 요청했습니다.');
 };

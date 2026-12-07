@@ -81,8 +81,14 @@ if doc_ids:
         ok("review_status=approved 반환", r_appr.json().get("review_status") == "approved",
            r_appr.json().get("review_status"))
 
+    r_no_reason = httpx.patch(f"{B}/documents/{doc_ids[2]}/review", headers=HC,
+                             json={"review_status": "rejected"})
+    ok("문서 검수 → 사유 없는 rejected 422 REASON_REQUIRED",
+       r_no_reason.status_code == 422 and r_no_reason.json().get("detail") == {"code": "REASON_REQUIRED"},
+       r_no_reason.text)
+
     r_rej = httpx.patch(f"{B}/documents/{doc_ids[2]}/review", headers=HC,
-                        json={"review_status": "rejected"})
+                        json={"review_status": "rejected", "reason": "S13 검수: 증빙 보완 필요"})
     ok("문서 검수 → rejected 200", r_rej.status_code == 200, r_rej.status_code)
 
     r_rw = httpx.patch(f"{B}/documents/{doc_ids[0]}/review", headers=HC,

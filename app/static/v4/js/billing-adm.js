@@ -13,7 +13,7 @@ function BLA_row(item, idx){
   const i = item;  // 기존 코드 호환성을 위해 i 변수명 유지
   const inv = (arr, st) => (i.rounds||[]).find(x => x.status === st);
   const done = i.rounds && i.rounds.length && i.rounds.every(x => x.status === 'paid');
-  const rounds = (i.rounds||[]).map(x => `R${esc(x.round)} ${esc(Number(x.total||0).toLocaleString())} ${esc(BLA_ISTAT[x.status]||x.status)} ${x.due_date?'기한 '+esc(String(x.due_date).slice(0,10)):''} ${x.overdue?'<span class="badge attn">기한 경과</span>':''}`).join('<br>');
+  const rounds = (i.rounds||[]).map(x => `R${esc(x.round)} ${esc(_money(x.total||0,x.currency))} ${esc(BLA_ISTAT[x.status]||x.status)} ${x.due_date?'기한 '+esc(String(x.due_date).slice(0,10)):''} ${x.overdue?'<span class="badge attn">기한 경과</span>':''}`).join('<br>');
   const na = i.next_action;
   let act = '';
   if(na==='accept_formal') act = '<span class="muted">위 접수 보드에서 접수 확인</span>';
@@ -28,7 +28,7 @@ function BLA_row(item, idx){
   else if(na==='next_round'){ const d = inv(i.rounds,'draft'); act = `<button class="btn btn-sm" onclick="once(this, ()=>App.blaBillNow(${idx},'${d?esc(d.invoice_id):''}'))">미리 청구</button>`; }
   else if(na==='wait_payment') act = '<span class="muted">입금 대기</span>';
   else if(na==='settled') act = '<span class="badge strong">완납</span>';
-  return `<tr><td>${esc(i.company_name)}</td><td class="num mono">${esc(Number(i.fee||i.quote_total||0).toLocaleString())}</td><td>${i.signed_a?'✔':'—'} / ${i.signed_b?'✔':'—'}</td><td>${i.signed_notice_sent?'✔':'—'}</td><td style="font-size:12px">${rounds||'—'}</td><td>${i.next_action_label?'<span class="badge attn">'+esc(i.next_action_label)+'</span>':''}</td><td><div class="row-act">${act}<button class="btn btn-sm btn-ghost" onclick="App.blaNotices(${idx})">알림 이력</button></div></td></tr>`;
+  return `<tr><td>${esc(i.company_name)}</td><td class="num mono">${esc(_money(i.fee||i.quote_total||0,i.currency))}</td><td>${i.signed_a?'✔':'—'} / ${i.signed_b?'✔':'—'}</td><td>${i.signed_notice_sent?'✔':'—'}</td><td style="font-size:12px">${rounds||'—'}</td><td>${i.next_action_label?'<span class="badge attn">'+esc(i.next_action_label)+'</span>':''}</td><td><div class="row-act">${act}<button class="btn btn-sm btn-ghost" onclick="App.blaNotices(${idx})">알림 이력</button></div></td></tr>`;
 }
 function BLA_board(){
   if(S.role!=='adm') return '';
@@ -62,13 +62,14 @@ App.blaQuoteCalc = async function(i){
   const r = await apiFetch('/cases/'+cid+'/quote', {method:'POST', body:JSON.stringify(body)});
   if(!r.ok){ const e = await r.json().catch(()=>({})); return toast('견적 산출에 실패했습니다.'+(e.detail&&e.detail.code?' ('+e.detail.code+')':'')); }
   const q = await r.json();
-  const el = $('#bla-quote-result'); if(el) el.innerHTML = `<div class="tbl-wrap"><table><thead><tr><th>항목</th><th class="num">수량</th><th class="num">단가</th><th class="num">금액</th></tr></thead><tbody>${(q.lines||[]).map(l=>`<tr><td>${esc(l.label)}</td><td class="num">${esc(l.qty)}</td><td class="num mono">${esc(Number(l.unit||0).toLocaleString())}</td><td class="num mono">${esc(Number(l.amount||0).toLocaleString())}</td></tr>`).join('')}</tbody></table></div><div class="summary"><div><span class="k">소계</span><span class="v mono">${esc(Number(q.subtotal||0).toLocaleString())} 원</span></div><div><span class="k">PPN</span><span class="v mono">${esc(Number(q.ppn||0).toLocaleString())} 원</span></div><div><span class="k">합계</span><span class="v mono">${esc(Number(q.total||0).toLocaleString())} 원</span></div></div>`;
+  const currency = (String(it.currency||'').trim() || String(q.currency||'').trim() || 'KRW').toUpperCase();
+  const el = $('#bla-quote-result'); if(el) el.innerHTML = `<div class="tbl-wrap"><table><thead><tr><th>항목</th><th class="num">수량</th><th class="num">단가</th><th class="num">금액</th></tr></thead><tbody>${(q.lines||[]).map(l=>`<tr><td>${esc(l.label)}</td><td class="num">${esc(l.qty)}</td><td class="num mono">${esc(_money(l.unit||0,currency))}</td><td class="num mono">${esc(_money(l.amount||0,currency))}</td></tr>`).join('')}</tbody></table></div><div class="summary"><div><span class="k">소계</span><span class="v mono">${esc(_money(q.subtotal||0,currency))}</span></div><div><span class="k">PPN</span><span class="v mono">${esc(_money(q.ppn||0,currency))}</span></div><div><span class="k">합계</span><span class="v mono">${esc(_money(q.total||0,currency))}</span></div></div>`;
 };
 App.blaSendContract = async function(i){
   const it = BLA_it(i); if(!it) return toast('항목을 찾을 수 없습니다.'); const cid = it.case_id;
   const r = await apiFetch('/cases/'+cid+'/contract/approve', {method:'POST', body:JSON.stringify({})});
   if(!r.ok){ const e = await r.json().catch(()=>({})); const c = e.detail&&e.detail.code; if(r.status===409 && c==='FORMAL_NOT_ACCEPTED') return toast('정식 신청 접수 확인 후 발송할 수 있습니다'); return toast('계약서 발송에 실패했습니다.'+(c?' ('+c+')':'')); }
-  delete RS.blaBoard; await loadAdm(); render(); toast('계약서를 발송했습니다'); closeModal();
+  IV_drop(cid); await loadAdm(); render(); toast('계약서를 발송했습니다'); closeModal();
 };
 App.blaNotice = function(i, kind, invoiceId){
   const it = BLA_it(i); if(!it) return toast('항목을 찾을 수 없습니다.'); const cid = it.case_id;
@@ -91,7 +92,7 @@ App.blaNoticeDo = async function(i, kind, invoiceId){
   const dEl = $('#bla-due'); if(dEl) body.due_days = Number(dEl.value||7);
   const r = await apiFetch('/cases/'+cid+'/billing/notice', {method:'POST', body:JSON.stringify(body)});
   if(!r.ok){ const e = await r.json().catch(()=>({})); return toast('발송에 실패했습니다.'+(e.detail&&e.detail.code?' ('+e.detail.code+')':'')); }
-  delete RS.blaBoard; render(); toast('발송했습니다'); closeModal();
+  IV_drop(cid); render(); toast('발송했습니다'); closeModal();
 };
 App.blaNotices = async function(i){
   const it = BLA_it(i); if(!it) return toast('항목을 찾을 수 없습니다.'); const cid = it.case_id;
@@ -114,7 +115,7 @@ App.blaSignBDo = async function(i){
   if(!ct || !ct.contract_id) return toast('계약 정보를 찾을 수 없습니다.');
   const r = await apiFetch('/contracts/'+ct.contract_id+'/sign?party=B&name='+encodeURIComponent(name), {method:'POST'});
   if(!r.ok){ const e = await r.json().catch(()=>({})); const c = e.detail&&e.detail.code; if(r.status===403) return toast('권한이 없습니다.'+(c?' ('+c+')':'')); return toast('서명에 실패했습니다.'+(c?' ('+c+')':'')); }
-  delete RS.blaBoard; render(); toast('GL HAC 서명을 기록했습니다 — 계약이 체결되었습니다'); closeModal();
+  IV_drop(cid); render(); toast('GL HAC 서명을 기록했습니다 — 계약이 체결되었습니다'); closeModal();
 };
 App.blaConfirmPaid = async function(i, invoiceId){
   const it = BLA_it(i); if(!it) return toast('항목을 찾을 수 없습니다.'); const cid = it.case_id;
@@ -123,13 +124,13 @@ App.blaConfirmPaid = async function(i, invoiceId){
     if(c==='REASON_REQUIRED') return toast('사유가 필요합니다.');
     if(c==='INVALID_INVOICE_TRANSITION') return toast('현재 상태에서는 입금 확인을 할 수 없습니다.');
     return toast('입금 확인에 실패했습니다.'+(c?' ('+c+')':'')); }
-  delete RS.blaBoard; render(); toast('입금을 확인했습니다');
+  IV_drop(cid); render(); toast('입금을 확인했습니다');
 };
 App.blaBillNow = async function(i, invoiceId){
   const it = BLA_it(i); if(!it) return toast('항목을 찾을 수 없습니다.'); const cid = it.case_id;
   const r = await apiFetch('/invoices/'+invoiceId+'/bill-now', {method:'POST', body:JSON.stringify({})});
   if(!r.ok){ const e = await r.json().catch(()=>({})); return toast('청구에 실패했습니다.'+(e.detail&&e.detail.code?' ('+e.detail.code+')':'')); }
-  delete RS.blaBoard; render(); toast('청구했습니다');
+  IV_drop(cid); render(); toast('청구했습니다');
 };
 async function BLA_loadSettings(){
   try{ const r = await apiFetch('/billing/settings'); RS.blaSettings = r.ok ? (await r.json()) : {error:true, status:r.status}; }

@@ -455,7 +455,7 @@ def test_certificate_review_downgrade_invalidates_cached_promotion(client, world
         content_b64=b64(('HALAL CERTIFICATE\nCertificate No: ' + number).encode()))).document_id
     r = expect(request(client, 'PATCH', f'/materials/{mid}', a['owner'], json={'cert_no': number}), 200)
     assert r.json()['screen']['cert_promoted']
-    expect(request(client, 'PATCH', f'/documents/{did}/review', a['auditor'], json={'review_status': review}), 200)
+    expect(request(client, 'PATCH', f'/documents/{did}/review', a['auditor'], json={'review_status': review, 'reason': 'Certificate evidence needs review'}), 200)
     material = next(x for x in expect(request(client, 'GET', f'/cases/{cid}/materials', a['owner']), 200).json() if x['material_id'] == mid)
     with SessionLocal() as db:
         issue_blockers = m.sm.material_safety_blockers(db, db.get(models.CaseApplication, cid))
@@ -614,7 +614,7 @@ def test_every_reference_invalidated_for_document_changes(client, world, cause):
         with SessionLocal() as db:
             db.query(models.MaterialEvidenceLink).filter_by(case_id=cid).delete()
             db.commit()
-        expect(request(client, 'PATCH', f'/documents/{did}/review', actors['auditor'], json={'review_status': 'rejected'}), 200)
+        expect(request(client, 'PATCH', f'/documents/{did}/review', actors['auditor'], json={'review_status': 'rejected', 'reason': 'Certificate evidence rejected'}), 200)
     elif cause == 'reprocess':
         expect(request(client, 'POST', f'/documents/{did}/reprocess?apply=false', actors['consultant']), 200)
     elif cause == 'replacement':

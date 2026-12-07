@@ -999,7 +999,7 @@ def _preassess_dossier(db, c, lang="ko"):
                      "doc_type": d.doc_type, "doc_type_ko": DOC_KO.get(d.doc_type, d.doc_type),
                      "confidence": d.confidence, "fields": d.fields or {},
                      "excerpt": (d.text_excerpt or "")[:1200],
-                     "review_status": d.review_status, "has_file": bool(d.content_b64),
+                     "review_status": d.review_status, "review_note": d.review_note, "has_file": bool(d.content_b64),
                      "material_id": d.material_id, "file_hash": d.file_hash,
                      "uploaded_by": d.uploaded_by, "uploader_role": d.uploader_role,
                      "captured_at": d.captured_at,
@@ -2102,6 +2102,7 @@ def doc_checklist(case_id: str, lang: str = Query("ko"),
     for d in docs:
         by_type.setdefault(d.doc_type, []).append(
             {"document_id": d.document_id, "filename": d.filename, "review_status": d.review_status,
+             "review_note": d.review_note,
              "readable": _m._document_content_ok(d),
              "error": (d.fields or {}).get("_ocr_error") or (d.fields or {}).get("_llm_error")})
     # 시스템이 생성한 산출물도 제출물로 인정한다. SJPH 매뉴얼은 이 플랫폼이 만들어 내는

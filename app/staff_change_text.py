@@ -69,6 +69,7 @@ FIELDS = {
     "filename": ("파일명", "Filename", "Nama berkas"), "filename_en": ("영문 파일명", "English filename", "Nama berkas Inggris"),
     "doc_type": ("서류 종류", "Document type", "Jenis dokumen"),
     "review_status": ("검토 상태", "Review status", "Status peninjauan"),
+    "review_note": ("반려·재요청 사유", "Review note", "Catatan tinjauan"),
     "content_type": ("파일 형식", "File type", "Jenis berkas"),
     "material_id": ("연결 원재료", "Linked material", "Bahan terkait"),
     "product_id": ("연결 제품", "Linked product", "Produk terkait"),

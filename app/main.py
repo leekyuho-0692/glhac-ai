@@ -3080,7 +3080,7 @@ def logout(user=Depends(auth.get_current_user), db: Session = Depends(get_db)):
     return {"ok": True, "revoked": True}
 
 
-from .biz_doc import _parse_biz_doc
+from .biz_doc import _parse_biz_doc, _korean_registration_number
 
 
 # 캐시는 워커 메모리에만 둔다. 가입 서류 저장용 본문·판독 결과도 짧게 재사용하되
@@ -3172,9 +3172,24 @@ def _auth_ocr_extract_file(raw, allow_ai, filename=None):
     if not text.strip():
         return {"ocr_available": False, "fields": {}, "missing": list(wanted), "filled": [],
                 "error": "문서에서 읽어낼 글자가 없습니다 (빈 파일이거나 해상도가 너무 낮습니다)"}
+    rules = _parse_biz_doc(text)
     extracted = intake._extract_ai_document(name, text, doc_type="nib_business_license", stage="signup",
-                                            rules=_parse_biz_doc(text), allow_ai=allow_ai)
+                                            rules=rules, allow_ai=allow_ai)
     data = extracted["fields"]
+    # 신청인 서류의 한국 등록번호만 복원하고 AI가 정한 문서 유형은 유지한다.
+    # 인니 13자리 NIB의 추출/검산 경로는 그대로 둔다.
+    rule_nib = rules.get("nib")
+    if ((extracted["doc_type"] == "nib_business_license"
+         or (extracted["doc_type"] in intake._APPLICANT_DOCS
+             and re.search(r"사\s*업\s*자\s*등\s*록\s*증", text))) and rule_nib
+            and rule_nib == _korean_registration_number(text)):
+        data["nib"] = rule_nib
+        data.setdefault("_field_meta", {})["nib"] = {
+            "source": "rule", "evidence": rule_nib, "accepted": True, "review": False,
+            "checks": {"in_source": True, "evidence": True, "format": True, "role": True,
+                       "rule_match": True, "suspect": False, "rule_suspect": False}, "reasons": []}
+        data.setdefault("_sources", {})["nib"] = "rule"
+        data.get("_rule_omissions", {}).pop("nib", None)
     fields = {k: v for k, v in data.items() if not k.startswith("_")}
     # 가입에는 사업자·공장 서류의 업체 정보만 사용한다.
     if extracted["doc_type"] not in intake._APPLICANT_DOCS:
@@ -4600,7 +4615,7 @@ def list_cases(user=Depends(auth.get_current_user), db: Session = Depends(get_db
                       "main_auditor": a.get("auditor_name"),
                       "co_auditors": co_map.get(c.case_id, []),
                       "last_event_at": _last_ev.get(c.case_id),
-                      "next_action": _STATE_KO.get(next_state, next_state) if next_state else None})
+                      "next_action": s8.get("next_action") or (_STATE_KO.get(next_state, next_state) if next_state else None)})
     if step8 is not None:
         items = [it for it in items if it.get("step8") == step8]
         total = len(items)
@@ -5553,7 +5568,7 @@ def _commission_base(db, consultant_id, date_from=None, date_to=None):
         rows.append({"invoice_id": iv.invoice_id, "invoice_no": iv.invoice_no,
                      "case_id": iv.case_id,
                      "company_name": c.company_name if c else None,
-                     "service_type": iv.service_type, "amount": amt,
+                     "service_type": iv.service_type, "amount": amt, "currency": _invoice_currency(db, iv),
                      "created_at": str(iv.created_at or "")})
     return rows, total
 
@@ -5867,12 +5882,20 @@ def mock_audit_get(case_id: str, user=Depends(auth.get_current_user), db: Sessio
     evs = (db.query(models.WorkflowEvent)
            .filter(models.WorkflowEvent.case_id == case_id,
                    models.WorkflowEvent.action.like("mock_audit.%"))
-           .order_by(models.WorkflowEvent.created_at.desc()).all())
+           .order_by(models.WorkflowEvent.created_at.desc(), models.WorkflowEvent.event_id.desc()).all())
+    history = []
+    for e in evs:
+        # 기존 result는 저장값 그대로 보존하고 UI 판정만 별도 필드로 제공한다.
+        result = (e.payload or {}).get("result")
+        event_kind = e.action.removeprefix("mock_audit.")
+        normalized = {"pass": "pass", "reject": "fail", "fail": "fail"}.get(result) if event_kind == "decision" else None
+        history.append({"action": e.action, "event_kind": event_kind, "result": result,
+                        "normalized_result": normalized,
+                        "reason": (e.payload or {}).get("reason"), "actor": e.actor_id,
+                        "at": e.created_at.isoformat() if e.created_at else None})
     return {"case_id": case_id, "status": c.status, "scheme": c.scheme or "product",
-            "decisions": [{"result": (e.payload or {}).get("result"),
-                           "reason": (e.payload or {}).get("reason"),
-                           "actor": e.actor_id,
-                           "at": e.created_at.isoformat() if e.created_at else None} for e in evs]}
+            "decisions": history,
+            "latest_decision": next((e for e in history if e["normalized_result"] in ("pass", "fail")), None)}
 
 
 @app.post("/cases/{case_id}/mock-audit/decision")
@@ -6006,6 +6029,7 @@ def _mock_ai_report_build(db, c):
     case_id = c.case_id
     latest_ev = _mock_evidence_latest(db, case_id)
     _secs = mock_evidence_sections(c.scheme)
+    doc_types = [dt for (dt,) in db.query(models.DocumentAsset.doc_type).filter_by(case_id=case_id).all()]
     sections, comply, nonconf = [], 0, 0
     for k, ko in _secs:
         v = latest_ev.get(k, {})
@@ -6015,21 +6039,27 @@ def _mock_ai_report_build(db, c):
         elif vd == "nonconformity":
             nonconf += 1
         sections.append({"section": k, "label": ko, "verdict": vd,
+                         "evidence_count": doc_types.count("mock_evidence_" + k),
                          "corrective_action": v.get("corrective_action", "")})
+    unassessed = len(sections) - comply - nonconf
+    evidence_missing = [s["section"] for s in sections if not s["evidence_count"]]
     have = _ensure_hpas(db, case_id)
     hpas_ok = sum(1 for el in HPAS_ELEMENTS if have[el].status == "ok")
     sjph_completion = round(hpas_ok / len(HPAS_ELEMENTS) * 100)
-    evidence_docs = db.query(models.DocumentAsset).filter_by(case_id=case_id).count()
+    evidence_docs = len(doc_types)
     manual = _mock_manual_latest(db, case_id)
     manual_status = manual.get("decision") if manual else None
     manual_round = manual.get("round") if manual else 0
     manual_ko = {"approve": "승인", "reject": "반려"}.get(manual_status, "미검토")
-    overall = "적합" if (nonconf == 0 and comply > 0) else ("부적합" if nonconf > 0 else "미판정")
+    overall = "부적합" if nonconf else ("적합" if comply and not unassessed and not evidence_missing
+                                      and sjph_completion == 100 and manual_status == "approve" else "미판정")
     summary = ("모의심사 준비자료 종합평가 — 증거 섹션 적합 %d · 부적합 %d(총 %d), "
                "SJPH/HPAS 완성도 %d%%, 제출 증거 %d건, 할랄매뉴얼 검토 %s. 종합 %s." % (
                    comply, nonconf, len(_secs), sjph_completion,
                    evidence_docs, manual_ko, overall))
     recs = []
+    if unassessed or evidence_missing:
+        recs.append("· 증빙 %d개 섹션 미평가 · %d개 섹션 미제출 — 심사원 확인 필요" % (unassessed, len(evidence_missing)))
     for s in sections:
         if s["verdict"] == "nonconformity":
             recs.append("· %s 부적합 — 시정조치 필요%s" % (
@@ -6042,8 +6072,28 @@ def _mock_ai_report_build(db, c):
         recs.append("· 준비자료 양호 — 현장심사 단계 진행 권고")
     return {"summary": summary, "recommendations": "\n".join(recs), "verdict_overall": overall,
             "comply": comply, "nonconformity": nonconf, "scheme": c.scheme or "product", "sections": sections,
+            "unassessed": unassessed, "evidence_missing": evidence_missing,
             "sjph_completion": sjph_completion, "evidence_docs": evidence_docs,
             "manual_status": manual_status, "manual_round": manual_round}
+
+
+def _mock_ai_note_checked(report, note):
+    """미완료 상태에서는 언어·표현과 무관하게 결정적 집계 문장만 채택한다."""
+    incomplete = (report["unassessed"] or report["evidence_missing"] or report["nonconformity"]
+                  or report["sjph_completion"] < 100 or report.get("manual_status") != "approve")
+    if incomplete:
+        return ("현재 모의심사 미완료 — 증빙 미평가 %d개 섹션 · 미제출 %d개 섹션 · 부적합 %d개 섹션, "
+                "SJPH/HPAS 완성도 %d%% · 할랄매뉴얼 %s — 심사원 확인 필요."
+                % (report["unassessed"], len(report["evidence_missing"]), report["nonconformity"],
+                   report["sjph_completion"], "승인" if report.get("manual_status") == "approve" else "미승인"), "incomplete_state")
+    # 완료 상태의 부정 서술·집계 인용 등은 기존 동작대로 보존한다.
+    return note, None
+
+
+def _mock_report_for_user(report, user):
+    if report is None or user.get("role") in ("auditor", "admin"):
+        return report
+    return {k: v for k, v in report.items() if k != "llm_note_raw"}
 
 
 @app.post("/cases/{case_id}/mock-audit/ai-report/run")
@@ -6055,20 +6105,26 @@ def mock_audit_ai_report_run(case_id: str,
     report = _mock_ai_report_build(db, c)
     # LLM 보강은 옵션 — 미가용/실패/타임아웃 시 결정적 요약으로 폴백.
     llm_note = ""
+    llm_note_raw = ""
     try:
-        prompt = ("다음 모의심사 집계로 심사관용 3~4문장 총평을 한국어로 작성.\n[요약]\n%s\n[권고]\n%s"
-                  % (report["summary"], report["recommendations"]))
+        prompt = ("다음 모의심사 집계로 심사관용 3~4문장 총평을 한국어로 작성. "
+                  "미평가/미제출/부적합이 있으면 적합·준비 완료·충분하다고 단정하지 마세요.\n"
+                  "[확정 집계] 적합 %d · 부적합 %d · 미평가 %d · 미제출 %d\n[요약]\n%s\n[권고]\n%s"
+                  % (report["comply"], report["nonconformity"], report["unassessed"],
+                     len(report["evidence_missing"]), report["summary"], report["recommendations"]))
         out = ai_local.llm_text("당신은 인도네시아 할랄 인증 모의심사관입니다. 간결한 총평만 작성.",
                                  prompt, timeout=30)
-        if out and out.strip():
+        if isinstance(out, str):
+            llm_note_raw = out
             llm_note = out.strip()
     except Exception:  # noqa: BLE001
         llm_note = ""
-    report["llm_note"] = llm_note
+    report["llm_note_raw"] = llm_note_raw
+    report["llm_note"], report["note_rejected_reason"] = _mock_ai_note_checked(report, llm_note)
     report["generated_at"] = datetime.utcnow().isoformat()
     sm.record_event(db, c, c.status, c.status, "mock_audit.ai_report", user["role"], user["uid"], report)
     db.commit()
-    return {"ok": True, "report": report}
+    return {"ok": True, "report": _mock_report_for_user(report, user)}
 
 
 @app.get("/cases/{case_id}/mock-audit/detail")
@@ -6090,7 +6146,7 @@ def mock_audit_detail(case_id: str, user=Depends(auth.get_current_user), db: Ses
                  "corrective_action": latest_ev.get(k, {}).get("corrective_action", ""),
                  "at": latest_ev.get(k, {}).get("at")} for k, ko in mock_evidence_sections(c.scheme)]
     docs = [{"document_id": d.document_id, "filename": d.filename, "doc_type": d.doc_type,
-             "review_status": d.review_status, "has_file": bool(d.content_b64),
+             "review_status": d.review_status, "review_note": d.review_note, "has_file": bool(d.content_b64),
              "content_type": d.content_type,
              "lat": d.lat, "lng": d.lng, "geo_source": d.geo_source,
              "uploaded_by": d.uploaded_by, "uploader_role": d.uploader_role,
@@ -6108,7 +6164,7 @@ def mock_audit_detail(case_id: str, user=Depends(auth.get_current_user), db: Ses
             "sections": sections, "documents": docs,
             "evidence_total": sum(s["evidence_count"] for s in sections),
             "evidence_missing": [s["section"] for s in sections if not s["evidence_count"]],
-            "ai_report": _mock_report_latest(db, case_id)}
+            "ai_report": _mock_report_for_user(_mock_report_latest(db, case_id), user)}
 
 
 @app.get("/cases/{case_id}/mock-audit/ai-report.pdf")
@@ -6411,7 +6467,7 @@ def list_materials(case_id: str, lang: str = Query("ko"),
                       models.DocumentAsset.material_id.isnot(None)).all()):
         ev.setdefault(d.material_id, []).append(
             {"document_id": d.document_id, "filename": d.filename,
-             "evidence_type": d.doc_type, "review_status": d.review_status,
+             "evidence_type": d.doc_type, "review_status": d.review_status, "review_note": d.review_note,
              "has_file": bool(d.content_b64)})
     return [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
              "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
@@ -7890,6 +7946,7 @@ def _material_source_names(fields):
     """현재 추출·규칙 누락·동결 보류 모두 원료의 문서 출처로 보존한다."""
     return (intake._normalise_names(fields.get("material_names")) +
             intake._normalise_names((fields.get("_rule_omissions") or {}).get("material_names")) +
+            [item["value"] for item in intake._material_pending_items(fields)] +
             [item["value"] for item in fields.get("_scope_pending") or []
              if item["kind"] == "material_names"])
 
@@ -7934,7 +7991,7 @@ def _apply_agg_to_case(db, c, agg, documents=(), *, material_sources=None, base_
             # 동결 보류에는 목록만 필요하다. 잠금 안에서 주소 조회를 다시 하지 않는다.
             list_fields = {k: v for k, v in fields.items() if k in (
                 "product_names", "product_name_ko", "product_name_en", "material_names",
-                "_sources", "_rule_omissions")}
+                "_sources", "_rule_omissions", "_material_pending")}
             extracted = intake.aggregate_fields([{"doc_type": doc.doc_type, "fields": list_fields,
                                                   "text_full": doc.text_full}],
                                                  rejected_product_names=rejected_products)
@@ -8560,7 +8617,7 @@ def apply_pending_extractions(case_id: str, body: dict = None,
                               user=Depends(auth.require_roles("applicant", "consultant", "penyelia_halal",
                                                               "auditor", "operator", "fatwa_liaison")),
                               db: Session = Depends(get_db)):
-    """확인한 항목을 등록·이름 수정·제외한다. 기존 values 생략/빈 목록의 전량 반영은 유지한다.
+    """확인한 항목을 등록·이름 수정·제외한다. 의심 후보는 명시적으로 선택해야 반영한다.
 
     누가 무엇을 넣었는지 남긴다 — AI 가 뽑은 값을 사람이 승인한 것이므로
     나중에 '이 원재료가 어디서 왔나'를 되짚을 수 있어야 한다."""
@@ -8593,7 +8650,8 @@ def apply_pending_extractions(case_id: str, body: dict = None,
             key = _norm_material(name)
             original_sources.setdefault(key, {})[did] = source_products[did]
     items = [x for x in _pending_extractions(db, case_id)
-             if apply_all or x["value"] in want or x["value"] in renames or x["value"] in dismiss]
+             if (apply_all and not x.get("suspect")) or x["value"] in want
+             or x["value"] in renames or x["value"] in dismiss]
     agg = {bucket: [renames.get(x["value"], x["value"]).strip() for x in items
                     if x["kind"] == kind and x["value"] not in dismiss]
            for bucket, kind in (("products", "product_names"), ("materials", "material_names"))}
@@ -9966,7 +10024,7 @@ def list_documents(case_id: str, lang: str = Query("ko"),
              "confidence": d.confidence, "fields": _document_visible_fields(d.fields, user["role"]), "excerpt": d.text_excerpt,
              "warnings": _document_parse_warnings(d) if user["role"] in STAFF_ROLES else [],
              "verify": (_document_visible_fields(d.fields, user["role"]) or {}).get("_verify"),
-             "review_status": d.review_status, "has_file": bool(d.content_b64),
+             "review_status": d.review_status, "review_note": d.review_note, "has_file": bool(d.content_b64),
              "created_at": d.created_at.isoformat() if d.created_at else None,
              "lat": d.lat, "lng": d.lng, "geo_source": d.geo_source,
              "uploaded_by": d.uploaded_by, "uploader_role": d.uploader_role,
@@ -10007,7 +10065,11 @@ def review_document(document_id: str, body: schemas.DocReviewReq,
     d = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
     if d is None:
         raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
+    reason = (body.reason or "").strip() or None
+    if body.review_status == "rejected" and not reason:
+        raise HTTPException(422, {"code": "REASON_REQUIRED"})
     d.review_status = body.review_status
+    d.review_note = reason if body.review_status in ("rejected", "rework") else None
     if body.review_status == "approved" and (d.fields or {}).get("_autofill"):
         fields = dict(d.fields)
         meta = dict(fields["_autofill"])
@@ -10021,11 +10083,12 @@ def review_document(document_id: str, body: schemas.DocReviewReq,
                                             models.Material.material_id.in_(linked_ids)).all()
     sm.record_event(db, c, c.status, c.status, "documents.review", user["role"], user["uid"],
                     {"document_id": document_id, "review_status": body.review_status,
+                     "reason": d.review_note,
                      "material_scope": [sm.material_identity(v) for v in mats]})
     for material in mats:
         _screen_reviewed_material(db, material)
     db.commit()
-    return {"document_id": document_id, "review_status": d.review_status}
+    return {"document_id": document_id, "review_status": d.review_status, "review_note": d.review_note}
 
 
 HPAS_ELEMENTS = ["commitment", "materials", "process", "product", "monitoring"]
@@ -15184,6 +15247,7 @@ def admin_billing_board(filter: str = "all", user=Depends(auth.require_roles("op
             od = bool(inv.due_date and inv.due_date < now and inv.status in ("waiting_payment",))
             overdue = overdue or od
             rounds.append({"invoice_id": inv.invoice_id, "invoice_no": inv.invoice_no, "round": inst.get(inv.invoice_id, {}).get("round"),
+                           "currency": _invoice_currency(db, inv),
                            "stage": inst.get(inv.invoice_id, {}).get("stage"), "total": inv.total, "status": inv.status,
                            "due_date": inv.due_date.isoformat() if inv.due_date else None, "overdue": od,
                            "due_notice_at": notices_by_inv.get((inv.invoice_id, "payment_due")),
@@ -15194,6 +15258,8 @@ def admin_billing_board(filter: str = "all", user=Depends(auth.require_roles("op
                       "formal": formal, "quote_total": (quote or {}).get("total"),
                       "contract_id": contract.contract_id if contract else None, "contract_no": contract.contract_no if contract else None,
                       "contract_status": contract.status if contract else None, "fee": contract.fee if contract else None,
+                      "currency": (_case_currency(db, c.case_id) if contract else
+                                   (((quote or {}).get("currency") or "").strip().upper() or _case_currency(db, c.case_id))),
                       "signed_a": bool(sigs.get("A")), "signed_b": bool(sigs.get("B")), "signed_notice_sent": signed_notice_sent,
                       "rounds": rounds, "overdue": overdue, "settled": paid_all,
                       "next_action": code, "next_action_label": label})
@@ -15902,7 +15968,9 @@ def list_penyelia(org_id: str, user=Depends(auth.get_current_user), db: Session 
     _assert_org_access(db, user, org_id)
     rows = db.query(models.PenyeliaHalal).filter_by(org_id=org_id).all()
     return {"active_count": sum(1 for r in rows if r.status == "active"),
-            "items": [{"penyelia_id": r.penyelia_id, "name": r.name, "status": r.status} for r in rows]}
+            "items": [{"penyelia_id": r.penyelia_id, "name": r.name, "status": r.status,
+                       "training_cert": r.training_cert,
+                       "cert_expiry": r.cert_expiry.isoformat() if r.cert_expiry else None} for r in rows]}
 
 
 @app.patch("/orgs/{org_id}/penyelia/{penyelia_id}")

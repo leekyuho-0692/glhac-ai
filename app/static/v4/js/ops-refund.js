@@ -149,7 +149,7 @@
       return `<tr>
         <td><div>${esc(it.invoice_no||'')}</div><div class="muted mono" style="font-size:11px">${esc(it.invoice_id||'')}</div></td>
         <td>${esc(it.company||'')}</td>
-        <td class="num mono">${esc(it.amount_idr||'')}</td>
+        <td class="num mono">${esc(_money(it.amount,it.currency))}</td>
         <td><span class="${stBadge}">${esc(it.status||'')}</span></td>
         <td class="muted">${esc(it.reason||'')}</td>
         <td class="muted mono" style="font-size:11px">${esc(it.requested_by||'')}</td>
@@ -182,19 +182,19 @@
       .map(([k,l])=>`<button class="chip ${S.opsdReportGroup===k?'on':''}" onclick="App.opsdReportGroup('${k}')">${l}</button>`).join('');
     const t = d.totals || {};
     const sum = `<div class="summary">
-      <div><span class="k">청구 합계</span><span class="v mono">${esc(_money(t.invoiced||0,'IDR'))}</span></div>
-      <div><span class="k">결제 합계</span><span class="v mono">${esc(_money(t.paid||0,'IDR'))}</span></div>
-      <div><span class="k">환불 합계</span><span class="v mono">${esc(_money(t.refunded||0,'IDR'))}</span></div>
-      <div><span class="k">순정산</span><span class="v mono">${esc(_money(t.net_settled||0,'IDR'))}</span></div>
-      <div><span class="k">미수</span><span class="v mono">${esc(_money(t.outstanding||0,'IDR'))}</span></div>
+      <div><span class="k">청구 합계</span><span class="v mono">${esc(IV_totals(t,'invoiced'))}</span></div>
+      <div><span class="k">결제 합계</span><span class="v mono">${esc(IV_totals(t,'paid'))}</span></div>
+      <div><span class="k">환불 합계</span><span class="v mono">${esc(IV_totals(t,'refunded'))}</span></div>
+      <div><span class="k">순정산</span><span class="v mono">${esc(IV_totals(t,'net_settled'))}</span></div>
+      <div><span class="k">미수</span><span class="v mono">${esc(IV_totals(t,'outstanding'))}</span></div>
       <div><span class="k">인보이스 수</span><span class="v mono">${esc(String(t.invoice_count||0))}</span></div>
     </div>`;
     const rows = (d.rows||[]).map(r=>`<tr>
       <td class="mono">${esc(String(r.key||''))}</td>
-      <td class="num mono">${esc(String(r.invoiced||0))}</td>
-      <td class="num mono">${esc(String(r.paid||0))}</td>
-      <td class="num mono">${esc(String(r.refunded||0))}</td>
-      <td class="num mono">${esc(String(r.net||0))}</td>
+      <td class="num mono">${esc(_money(r.invoiced||0,r.currency))}</td>
+      <td class="num mono">${esc(_money(r.paid||0,r.currency))}</td>
+      <td class="num mono">${esc(_money(r.refunded||0,r.currency))}</td>
+      <td class="num mono">${esc(_money(r.net||0,r.currency))}</td>
       <td class="num">${r.count||0}</td>
     </tr>`).join('');
     const table = (d.rows||[]).length

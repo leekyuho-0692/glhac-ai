@@ -209,7 +209,7 @@ function ENTA_refundPanel(){
   const rows = (Array.isArray(d)?d:[]).filter(i=>i.status==='paid');
   const body = rows.length ? `<ul class="rows">${rows.map(i=>`<li class="row">
       <span>${esc(i.invoice_no||i.invoice_id)} <span class="tag">${esc(i.service_type||'')}</span></span>
-      <span class="num mono">${esc(_money(i.total, 'IDR'))}</span>
+      <span class="num mono">${esc(_money(i.total,i.currency))}</span>
       <span class="row-act"><button class="btn btn-sm" onclick="App.entaRefund('${i.invoice_id}')">${ENTA_t('upload.text_015')}</button></span>
     </li>`).join('')}</ul>` : `<p class="empty">${ENTA_t('upload.text_016')}</p>`;
   return `<section class="panel"><div class="panel-head"><h2>${ENTA_t('upload.text_015')}</h2></div>${body}</section>`;

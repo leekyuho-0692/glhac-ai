@@ -416,7 +416,7 @@ def pending_extractions(db, case_id):
     for doc in documents:
         fields = intake._prune_product_pending(doc.fields or {})
         scope_fields = {k: fields[k] for k in ("product_names", "product_name_ko", "product_name_en",
-                                               "material_names", "_sources", "_rule_omissions") if k in fields}
+                                               "material_names", "_sources", "_rule_omissions", "_material_pending") if k in fields}
         agg = intake.aggregate_fields([{"doc_type": doc.doc_type, "fields": scope_fields,
                                          "text_full": getattr(doc, "text_full", None)}],
                                       rejected_product_names=rejected_products)
@@ -481,7 +481,8 @@ def material_safety_blockers(db, case):
     pending = []
     for item in pending_extractions(db, case.case_id):
         # 자동등록과 같은 사전 확정 기준을 쓴다. 미확인·응답 누락·장애도 확인 전에는 차단한다.
-        if item["kind"] == "material_names" and not intake._material_autofill_allowed(item["value"]):
+        if item["kind"] == "material_names" and (item.get("suspect") or item.get("reason") == "incomplete_table"
+                                                or not intake._material_autofill_allowed(item["value"])):
             pending.append(item["value"])
     return ([{"code": "HARAM_MATERIAL", "materials": haram}] if haram else []) + (
         [{"code": "CRITICAL_MATERIAL_NO_EVIDENCE", "materials": unresolved}] if unresolved else []) + (

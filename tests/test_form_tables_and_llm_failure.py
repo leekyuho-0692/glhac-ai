@@ -16,14 +16,17 @@
 
 실행: <venv>/bin/python -m pytest tests/test_form_tables_and_llm_failure.py -q
 """
+import ast
 import io
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 os.environ.setdefault("GLHAC_DB_URL", "sqlite:///./glhac_formtbl_test.db")
 
 import openpyxl  # noqa: E402
+import pytest  # noqa: E402
 
 from app import intake  # noqa: E402
 
@@ -83,6 +86,49 @@ def test_form5_material_list_is_locked_against_llm(monkeypatch):
     assert r["doc_type"] == "material_list"
     assert len(r["fields"]["material_names"]) == 45
     assert r["field_sources"]["material_names"] == "structural"
+
+
+@pytest.mark.parametrize("english_only", [False, True])
+def test_form5_materials_match_origin_main_without_duplicate_aliases(monkeypatch, english_only):
+    """45행은 45개 원재료다. 국문이 빈 행만 영문명으로 대체한다."""
+    wb = openpyxl.load_workbook(io.BytesIO(_form5(45)))
+    try:
+        rows = [list(row) for row in wb.active.iter_rows(values_only=True)]
+    finally:
+        wb.close()
+    if english_only:
+        for index in (0, 22, 44):
+            rows[len(FORM5_HEAD) + index][2] = None
+    source = subprocess.check_output(["git", "show", "origin/main:app/intake.py"], text=True)
+    original = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "_id_material_rows")
+    namespace = dict(vars(intake))
+    exec(compile(ast.Module(body=[original], type_ignores=[]), "origin/main:app/intake.py", "exec"), namespace)
+    expected = namespace["_id_material_rows"](rows)
+    assert len(expected) == 45
+    assert expected == [row[2] or row[3] for row in rows[len(FORM5_HEAD):]]
+
+    def boom(*a, **k):
+        raise AssertionError("Form.5 must not call the LLM")
+
+    monkeypatch.setattr(intake.ai_local, "llm_json", boom)
+    text = intake.parse_file("Form 5.xlsx", _xlsx({"Form.5 사용재료 목록표": rows}))
+    result = intake.classify("Form 5.xlsx", text)
+    assert result["fields"]["material_names"] == expected
+    assert result["field_sources"]["material_names"] == "structural"
+    aggregated = intake.aggregate_fields([{**result, "text_full": text}])
+    assert aggregated["materials"] == expected
+    paired_english = {row[3] for row in rows[len(FORM5_HEAD):] if row[2]}
+    assert not paired_english & {item["value"] for item in aggregated["pending"]}
+
+
+def test_independent_material_name_columns_keep_separate_materials():
+    rows = [["No", "원재료명", "", "공급사", "원재료명", "", "원산지"],
+            ["", "KOR", "ENG", "", "KOR", "ENG", ""],
+            ["1", "정제수", "Water", "Acme Foods", "소금", "Salt", "Korea"],
+            ["2", "", "Sugar", "Acme Foods", "쌀가루", "Rice Flour", "Korea"]]
+    text = intake.parse_file("materials.xlsx", _xlsx({"Materials": rows}))
+    assert intake._parse_ingredient_markers(text) == ([], ["정제수", "소금", "Sugar", "쌀가루"])
 
 
 def test_storage_record_recognised_by_sheet_title_without_llm(monkeypatch):

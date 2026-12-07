@@ -355,7 +355,7 @@ td.num,th.num{text-align:right;font-family:var(--mono);font-variant-numeric:tabu
 .badge.strong{border-color:var(--brand);color:var(--brand-text)}
 .badge.ntf-sent{background:#ecfdf5;border-color:#86efac;color:#166534}
 .badge.ntf-partial{background:#fffbeb;border-color:#fcd34d;color:#92400e}
-.badge.ntf-skipped,.badge.ntf-unknown{background:#f1f5f9;border-color:#cbd5e1;color:#475569}
+.badge.ntf-skipped,.badge.ntf-unknown,.badge.material-suspect{background:#f1f5f9;border-color:#cbd5e1;color:#475569}
 .badge.ntf-failed{background:#fef2f2;border-color:#fca5a5;color:#b91c1c}
 .ntf-channel-result{margin:4px 0}
 .note{border-radius:0 var(--r) var(--r) 0;background:var(--brand-soft);border-left-color:var(--brand-line)}
@@ -665,6 +665,15 @@ const UIV4_I18N = {
   "docs.ai_unknown": ["AI 검증 결과가 없습니다. 원문과 직접 대조해 주세요.", "No AI verification result. Compare against the original document.", "Belum ada hasil verifikasi AI. Cocokkan dengan dokumen asli."],
   "docs.ai_match": ["일치", "Matches", "Sesuai"],
   "docs.ai_review": ["확인 필요", "Review needed", "Perlu diperiksa"],
+  "docs.review_rejected": ["반려", "Reject document", "Tolak dokumen"],
+  "docs.review_rework": ["재요청", "Request revision", "Minta revisi"],
+  "docs.review_reason_required": ["반려 사유를 입력해 주세요.", "Enter a reason for rejecting the document.", "Masukkan alasan penolakan dokumen."],
+  "formal.signature": ["서명", "Signature", "Tanda tangan"],
+  "signup.staff_title": ["{role} 회원가입", "{role} sign-up", "Pendaftaran {role}"],
+  "signup.staff_submit": ["{role} 가입 신청", "Apply as {role}", "Ajukan pendaftaran sebagai {role}"],
+  "preassess.pathway_wait": ["컨설턴트 경로 확정 대기", "Waiting for consultant pathway confirmation", "Menunggu konfirmasi jalur oleh konsultan"],
+  "preassess.pathway_hint": ["컨설턴트가 인증 경로를 확정한 뒤 오디터 검토가 진행됩니다.", "Auditor review follows the consultant's confirmation of the certification pathway.", "Peninjauan auditor dilakukan setelah konsultan mengonfirmasi jalur sertifikasi."],
+  "preassess.submitted": ["AI 사전심사를 신청했습니다.", "AI pre-assessment requested.", "Pra-penilaian AI telah diajukan."],
   "docs.source.ai": ["AI 추출", "AI extraction", "Ekstraksi AI"],
   "docs.source.rule": ["규칙 검산", "Rule check", "Pemeriksaan aturan"],
   "docs.source.fallback": ["규칙 대체 추출", "Rule fallback", "Ekstraksi cadangan aturan"],
@@ -1251,7 +1260,8 @@ const UIV4_I18N = {
   "intake.verify": ["검증 결과", "Verification", "Verifikasi"],
   "intake.truncated": ["자동 분석은 앞부분만 사용합니다. 원본을 확인하세요.", "Automatic analysis uses only the beginning. Check the original.", "Analisis otomatis hanya menggunakan bagian awal. Periksa dokumen asli."],
   "intake.original": ["원본 열기", "Open original", "Buka dokumen asli"],
-  "intake.reviewer_notice": ["검토자가 확인합니다.", "A reviewer will check these candidates.", "Peninjau akan memeriksa kandidat ini."],
+  "intake.reviewer_notice": ["신청자가 실제 제품만 선택해 적용해 주세요. 원산지·공급사명 등 제품이 아닌 항목은 선택하지 마세요.", "Select and apply only your actual products. Leave origins, supplier names, and other non-product entries unselected.", "Pilih dan terapkan hanya produk Anda yang sebenarnya. Jangan pilih negara asal, nama pemasok, atau entri lain yang bukan produk."],
+  "intake.material_select_notice": ["신청자가 실제 원재료만 선택해 적용해 주세요. 원산지·공급사명 등 원재료가 아닌 항목은 선택하지 마세요.", "Select and apply only your actual ingredients. Leave origins, supplier names, and other non-ingredient entries unselected.", "Pilih dan terapkan hanya bahan baku Anda yang sebenarnya. Jangan pilih negara asal, nama pemasok, atau entri lain yang bukan bahan baku."],
   "intake.memo": ["검토자에게 메모 남기기", "Leave a note for the reviewer", "Tinggalkan catatan untuk peninjau"],
   "intake.memo_hint": ["이 케이스의 기존 협의에 메모를 남깁니다.", "Leave a note in this case discussion.", "Tinggalkan catatan dalam diskusi kasus ini."],
   "intake.send": ["메모 저장", "Save note", "Simpan catatan"],
@@ -1724,9 +1734,10 @@ function entSignup(){
   </form>`;
 }
 function consSignup(){
+  const role = t('role.'+(S.staffRole||'consultant'));
   return `<form class="signup-card" style="max-width:640px" onsubmit="App.submitCons(event)">
     <button type="button" class="link back" onclick="App.goLogin()">${t('back')}</button>
-    <div><div class="eyebrow">Sign up · ${t('ws.cons')}</div><h2 style="font-size:28px;margin-top:6px">${t('signup.cons')}</h2><p class="muted" style="margin-top:6px;font-size:14px">${t('ui.text_089')}</p></div>
+    <div><div class="eyebrow">Sign up · <span id="cs-signup-role">${esc(role)}</span></div><h2 id="cs-signup-title" style="font-size:28px;margin-top:6px">${esc(tf('signup.staff_title',{role}))}</h2><p class="muted" style="margin-top:6px;font-size:14px">${t('ui.text_089')}</p></div>
     <fieldset class="fieldset"><legend><span class="eyebrow">01</span>${t('ui.text_090')}</legend>
       <div class="grid-2">
         <div class="field span-2"><label for="cs-org">${t('ui.text_091')}<span class="req">${t('upload.text_006')}</span></label><input class="in" id="cs-org" required placeholder="${t('ui.text_099')}"></div>
@@ -1743,7 +1754,7 @@ function consSignup(){
         <div class="field"><label for="cs-pw2">${t('ui.text_087')}<span class="req">${t('upload.text_006')}</span></label><input class="in" id="cs-pw2" type="password" required minlength="8"></div>
       </div></fieldset>
     ${agreeBlock('cs')}
-    <button class="btn btn-primary btn-lg btn-block" type="submit">${t('ui.text_095')}</button>
+    <button class="btn btn-primary btn-lg btn-block" id="cs-signup-submit" type="submit">${esc(tf('signup.staff_submit',{role}))}</button>
   </form>`;
 }
 
@@ -2635,12 +2646,20 @@ async function loadMock(cid){
     RS.mock[cid] = { detail: rd.ok?await rd.json():{sections:[]}, meta: rm.ok?await rm.json():{decisions:[]} };
   }catch(e){ RS.mock[cid] = {detail:{sections:[]}, meta:{decisions:[]}}; }
 }
+function _mockEventLabel(event){
+  if(event.event_kind==='decision' && event.normalized_result==='pass') return t('mock.passed');
+  if(event.event_kind==='decision' && event.normalized_result==='fail') return t('mock.failed');
+  const key = {request:'mock.requested', ai_report:'mock.report_created',
+    manual:'mock.manual_review', evidence:'mock.evidence_review'}[event.event_kind];
+  return key ? t(key) : (event.action || t('mock.event'));
+}
 function _audMockDetail(cid, d){
   const det=d.detail||{}, secs=det.sections||[], miss=det.evidence_missing||[];
-  const decisions=(d.meta&&d.meta.decisions)||[], manual=det.manual, air=det.ai_report, lastDec=decisions[0];
+  const decisions=(d.meta&&d.meta.decisions)||[], manual=det.manual, air=det.ai_report;
+  const lastDec=decisions.find(x=>x.event_kind==='decision' && ['pass','fail'].includes(x.normalized_result));
   const VS=[['','미평가'],['comply','준수'],['nonconformity','비준수']];
   return `
-  <section class="panel"><div class="panel-head"><h2 style="font-size:20px">모의심사</h2>${lastDec?`<span class="badge ${lastDec.result==='pass'?'strong':'attn'}">최근 결정: ${lastDec.result==='pass'?'통과':'반려'}</span>`:''}</div>
+  <section class="panel"><div class="panel-head"><h2 style="font-size:20px">모의심사</h2>${lastDec?`<span class="badge ${lastDec.normalized_result==='pass'?'strong':'attn'}">${esc(tf('mock.latest_decision',{result:_mockEventLabel(lastDec)}))}</span>`:''}</div>
     ${miss.length?`<div class="note attn"><b>증빙 미제출 섹션 ${miss.length}</b><p>${esc(miss.join(', '))}</p></div>`:`<div class="note"><b>✓ 모든 섹션 증빙 제출됨</b></div>`}</section>
   <section class="panel"><div class="panel-head"><h2>증빙 섹션 평가</h2><span class="muted">총 증빙 ${det.evidence_total||0}건</span></div>
     <div class="tbl-wrap"><table><thead><tr><th style="min-width:160px">섹션</th><th>증빙</th><th style="min-width:150px">판정</th><th style="min-width:200px">시정 권고</th></tr></thead><tbody>
@@ -2653,7 +2672,7 @@ function _audMockDetail(cid, d){
   <section class="panel"><div class="panel-head"><h2>AI 모의심사 보고서</h2>${air?`<span class="badge strong">v${air.version||''}</span>`:'<span class="muted">미생성</span>'}</div>
     <div class="row-act" style="justify-content:flex-end"><button class="btn" onclick="App.mockAiReport('${cid}')">AI 보고서 생성</button></div></section>
   <div class="action-bar"><span class="muted">통과하면 현장심사 단계로 넘어갑니다.</span><div class="row-act"><button class="btn btn-ghost" onclick="App.mockDecide('${cid}','reject')">반려(보완)</button><button class="btn btn-primary" onclick="App.mockDecide('${cid}','pass')">모의심사 통과</button></div></div>
-  ${decisions.length?`<section class="panel"><div class="panel-head"><h2>결정 이력</h2></div><ul class="rows">${decisions.map(x=>`<li class="row"><div><b>${x.result==='pass'?'통과':'반려'}</b>${x.reason?` <span class="muted">${esc(x.reason)}</span>`:''}</div><span class="muted mono">${esc((x.at||'').slice(0,19))}</span></li>`).join('')}</ul></section>`:''}`;
+  ${decisions.length?`<section class="panel"><div class="panel-head"><h2>${t('mock.history')}</h2></div><ul class="rows">${decisions.map(x=>`<li class="row"><div><b>${esc(_mockEventLabel(x))}</b>${x.reason?` <span class="muted">${esc(x.reason)}</span>`:''}</div><span class="muted mono">${esc((x.at||'').slice(0,19))}</span></li>`).join('')}</ul></section>`:''}`;
 }
 VIEWS['aud-mock'] = () => {
   const list = (RS.cases||[]).filter(AUDQ.mock);
@@ -2894,7 +2913,8 @@ VIEWS['ent-pre'] = () => {
   const reqItems = (dr&&dr.items||[]).map(it=>typeof it==='string'?it:(it.doc_type||it.note||''));
   return `
   <section class="panel"><div class="panel-head"><h2>AI 사전심사 결과</h2><span class="muted mono">${esc(c.status||'')}</span></div>
-    ${rev?`<div class="note ${rev.verdict==='ready'?'':'attn'}"><b>오디터 검토 결과: ${verdictKo(rev.verdict)}</b>${rev.note?`<p>${esc(rev.note)}</p>`:''}<span class="muted">${esc((rev.at||'').slice(0,19))}</span></div>`
+    ${c.status==='pathway_determination'?`<div class="note"><b>${t('preassess.pathway_wait')}</b><p>${t('preassess.pathway_hint')}</p></div>`
+         :rev?`<div class="note ${rev.verdict==='ready'?'':'attn'}"><b>오디터 검토 결과: ${verdictKo(rev.verdict)}</b>${rev.note?`<p>${esc(rev.note)}</p>`:''}<span class="muted">${esc((rev.at||'').slice(0,19))}</span></div>`
          :`<div class="note"><b>오디터 검토 대기 중</b><p>제출하신 서류를 오디터가 검토하고 있습니다.</p></div>`}
   </section>
   ${dr&&reqItems.length?`<section class="panel"><div class="panel-head"><h2>추가 요청 서류 ${dr.round?('· '+dr.round+'차'):''}</h2><span class="badge attn">${reqItems.length}건</span></div>
@@ -2926,7 +2946,10 @@ async function loadEntCt(cid){
     RS.entCt[cid] = { contract: rc.ok?await rc.json():{exists:false}, invoices: ri.ok?await ri.json():[] };
   }catch(e){ RS.entCt[cid]={contract:{exists:false}, invoices:[]}; }
 }
-const _money = (n,cur) => (n==null?'-':(Number(n).toLocaleString()+' '+(cur||'KRW')));
+const _money = (n,cur) => {
+  const currency=String(cur||'').trim().toUpperCase();
+  return n==null?'-':(Number(n).toLocaleString()+' '+(/^[A-Z]{3}$/.test(currency)?currency:'KRW'));
+};
 const INV_ST = {waiting_payment:'입금 대기', paid:'입금 완료', settlement:'정산', settled:'정산완료', draft:'작성중', refunded:'환불', expired:'기한만료', billed:'청구'};
 VIEWS['ent-contract'] = () => {
   if(RS.cases && RS.cases.error) return `<section class="panel"><p class="empty">불러오지 못했습니다.<br><button type="button" class="btn-link" onclick="${jsq('loadEnt().then(()=>render())')}" style="margin-top:1rem;">다시 시도</button></p></section>`;
@@ -2945,7 +2968,7 @@ VIEWS['ent-contract'] = () => {
     : `<section class="panel"><div class="panel-head"><h2>용역 계약</h2></div><p class="empty">계약서가 아직 준비되지 않았습니다. 사전심사 통과 후 컨설턴트가 견적·계약서를 발송합니다.</p></section>`;
   const invPanel = `<section class="panel"><div class="panel-head"><h2>청구·입금</h2><span class="muted">${invs.length}건</span></div>
     ${invs.length?`<div class="tbl-wrap"><table><thead><tr><th>구분</th><th>청구액</th><th>상태</th><th>기한</th></tr></thead><tbody>
-    ${invs.map(i=>`<tr><td>${esc(i.service_type||'-')}</td><td class="mono">${_money(i.total!=null?i.total:i.amount)}</td><td><span class="badge ${i.status==='paid'?'strong':'attn'}">${INV_ST[i.status]||i.status}</span></td><td class="mono">${esc((i.due_date||'').slice(0,10)||'-')}</td></tr>`).join('')}
+    ${invs.map(i=>`<tr><td>${esc(i.service_type||'-')}</td><td class="mono">${_money(i.total!=null?i.total:i.amount,i.currency)}</td><td><span class="badge ${i.status==='paid'?'strong':'attn'}">${INV_ST[i.status]||i.status}</span></td><td class="mono">${esc((i.due_date||'').slice(0,10)||'-')}</td></tr>`).join('')}
     </tbody></table></div>`:'<p class="empty">청구 내역이 없습니다.</p>'}</section>`;
   return contractPanel + invPanel;
 };
@@ -2957,7 +2980,7 @@ App.entDoSign = async function(cid, contractId){
   const name=(($('#ec-name')||{}).value||'').trim(); if(!name){ const e=$('#ec-e'); if(e) e.textContent='서명자 이름을 입력해 주세요.'; return; }
   const r=await apiFetch('/contracts/'+contractId+'/sign?party=A&name='+encodeURIComponent(name),{method:'POST'});
   if(!r.ok) return toast(await apiErr(r, '서명에 실패했습니다.'));
-  closeModal(); delete RS.entCt[cid]; await loadEntCt(cid); render(); toast('계약서에 전자서명했습니다.');
+  closeModal(); IV_drop(cid); await loadEntCt(cid); render(); toast('계약서에 전자서명했습니다.');
 };
 
 
@@ -3035,6 +3058,10 @@ function _docTypeForCase(cid){
   if(S.docTypeCase!==cid){ S.docTypeCase=cid; S.docType=''; }
   return S.docType || 'nib_business_license';
 }
+function _docReviewNote(d){
+  return ['rejected','rework'].includes(d.review_status) && d.review_note
+    ? `<div class="muted" data-noi18n style="font-size:12px;white-space:pre-wrap">${esc(d.review_note)}</div>` : '';
+}
 function _docVerifyBadge(d){
   const v=d.verify||(d.fields||{})._verify||{}, fields=d.fields||{};
   if(Object.values(d.field_meta||fields._field_meta||{}).some(x=>x.review)||(d.classification||fields._classification||{}).review)
@@ -3079,7 +3106,7 @@ VIEWS['ent-docs'] = () => {
   <section class="panel"><div class="panel-head"><h2>${t('ui.text_119')}</h2>${canCall('POST','/cases/{}/documents/verify')?`<button class="btn btn-ghost" onclick="App.docVerify('${cid}')">${t('docs.reverify')}</button>`:''}<input class="in" style="max-width:260px" placeholder="${t('ui.text_124')}" value="${esc(S.docQ||'')}" oninput="App.docSearch(this.value)"></div>
     ${list.length?`<div class="tbl-wrap"><table><thead><tr><th style="min-width:200px">${t('ui.text_120')}</th><th>${t('ui.text_051')}</th><th>${t('ui.text_121')}</th><th>${t('docs.verify')}</th><th>${t('ui.text_122')}</th><th></th></tr></thead><tbody>
     ${list.map(d=>`<tr><td><b>${esc(d.filename||'-')}</b></td><td class="muted">${esc(d.doc_type_ko||d.doc_type||'-')}</td>
-      <td><span class="badge ${d.review_status==='approved'?'strong':(d.review_status==='rejected'||d.review_status==='rework'?'attn':'')}">${RVW[d.review_status]||t('ui.text_114')}</span></td>
+      <td><span class="badge ${d.review_status==='approved'?'strong':(d.review_status==='rejected'||d.review_status==='rework'?'attn':'')}">${RVW[d.review_status]||t('ui.text_114')}</span>${_docReviewNote(d)}</td>
       <td>${_docVerifyBadge(d)}</td>
       <td class="mono">${esc((d.created_at||'').slice(0,10))}</td>
       <td>${d.has_file?`<button class="btn btn-sm btn-ghost" onclick="App.docDownload('${d.document_id}','${jsq((d.filename||'doc').replace(/'/g,''))}')">${t('ui.text_050')}</button>`:''}</td></tr>`).join('')}
@@ -3256,7 +3283,7 @@ VIEWS['cons-contract'] = () => {
       </section>
       <section class="panel"><div class="panel-head"><h2>청구·입금</h2><span class="muted">${invs.length}건</span></div>
         ${invs.length?`<div class="tbl-wrap"><table><thead><tr><th>구분</th><th>청구액</th><th>상태</th><th>기한</th></tr></thead><tbody>
-        ${invs.map(i=>`<tr><td>${esc(i.service_type||'-')}</td><td class="mono">${_money(i.total!=null?i.total:i.amount)}</td><td><span class="badge ${i.status==='paid'?'strong':'attn'}">${INV_ST[i.status]||i.status}</span></td><td class="mono">${esc((i.due_date||'').slice(0,10)||'-')}</td></tr>`).join('')}
+        ${invs.map(i=>`<tr><td>${esc(i.service_type||'-')}</td><td class="mono">${_money(i.total!=null?i.total:i.amount,i.currency)}</td><td><span class="badge ${i.status==='paid'?'strong':'attn'}">${INV_ST[i.status]||i.status}</span></td><td class="mono">${esc((i.due_date||'').slice(0,10)||'-')}</td></tr>`).join('')}
         </tbody></table></div>`:'<p class="empty">청구 내역이 없습니다.</p>'}</section>
       <div class="note"><p>견적 금액 조정·할인은 관리자 승인이 필요합니다. 계약 신청 후 관리자가 견적서를 작성·발송합니다.</p></div></div>`;
   }
@@ -3266,7 +3293,7 @@ App.selContract = async function(id){ S.selContract=id; if(!(RS.entCt||{})[id]) 
 App.consReqContract = async function(cid){
   const r=await apiFetch('/cases/'+cid+'/contract/request',{method:'POST'});
   if(!r.ok) return toast(await apiErr(r, '계약 신청에 실패했습니다.'));
-  delete RS.entCt[cid]; await loadEntCt(cid); render(); toast('계약 진행을 신청했습니다. 관리자에게 전달됩니다.');
+  IV_drop(cid); await loadEntCt(cid); render(); toast('계약 진행을 신청했습니다. 관리자에게 전달됩니다.');
 };
 
 
@@ -3286,7 +3313,7 @@ function _docVaultBody(cid, docs){
     ${typeof PDN_panel==='function'?PDN_panel(cid):''}
     ${list.length?`<div class="tbl-wrap"><table><thead><tr><th style="min-width:200px">${t('ui.text_120')}</th><th>${t('ui.text_051')}</th><th>${t('ui.text_121')}</th><th>${t('docs.verify')}</th><th>${t('ui.text_122')}</th><th></th></tr></thead><tbody>
     ${list.map(d=>`<tr><td><b>${esc(d.filename||'-')}</b></td><td class="muted">${esc(d.doc_type_ko||d.doc_type||'-')}</td>
-      <td><span class="badge ${d.review_status==='approved'?'strong':(d.review_status==='rejected'||d.review_status==='rework'?'attn':'')}">${RVW[d.review_status]||t('ui.text_114')}</span></td>
+      <td><span class="badge ${d.review_status==='approved'?'strong':(d.review_status==='rejected'||d.review_status==='rework'?'attn':'')}">${RVW[d.review_status]||t('ui.text_114')}</span>${_docReviewNote(d)}</td>
       <td>${_docVerifyBadge(d)}</td>
       <td class="mono">${esc((d.created_at||'').slice(0,10))}</td>
       <td>${d.has_file?`<button class="btn btn-sm btn-ghost" onclick="App.docDownload('${d.document_id}','${jsq((d.filename||'doc').replace(/'/g,''))}')">${t('ui.text_050')}</button>`:''}</td></tr>`).join('')}
@@ -3410,7 +3437,7 @@ App.entSubmitApp = async function(cid){
     if(det.code==='TRANSITION_BLOCKED'){ const bs=(det.blockers||[]).map(b=>BLOCK_KO[b.code]||b.code);
       return toast('신청 요건 미충족: '+(bs.join(' · ')||'요건 확인 필요')); }
     return toast('신청에 실패했습니다.'); }
-  await loadEnt(); render(); toast('AI 사전심사를 신청했습니다. 오디터 검토로 넘어갑니다.');
+  await loadEnt(); render(); toast(t('preassess.submitted')+((RS.cases||[]).find(c=>c.case_id===cid)?.status==='pathway_determination'?' '+t('preassess.pathway_wait'):''));
 };
 
 
@@ -3758,18 +3785,20 @@ VIEWS['adm-contract'] = () => {
   const inv=RS.admPay||[]; const tab=S.payTab||'전체';
   const paid=inv.filter(i=>i.status==='paid'), wait=inv.filter(i=>i.status!=='paid');
   const L=tab==='입금완료'?paid:tab==='미입금'?wait:inv;
-  const money=n=>n==null?'-':Number(n).toLocaleString()+' 원';
+  const paidTotals = {};
+  for(const i of paid){ const cur=i.currency||'KRW'; paidTotals[cur]=(paidTotals[cur]||0)+(i.total||0); }
+  const paidTotalText = Object.entries(paidTotals).map(([cur,total])=>_money(total,cur)).join(' / ') || _money(0,'KRW');
   return `
   <section class="summary">
     <div><span class="k">전체 청구</span><span class="v mono">${inv.length}</span></div>
     <div><span class="k">입금 완료</span><span class="v mono">${paid.length}</span></div>
     <div><span class="k">미입금</span><span class="v mono">${wait.length}</span></div>
-    <div><span class="k">입금액 합계</span><span class="v mono" style="font-size:18px">${money(paid.reduce((a,i)=>a+(i.total||0),0))}</span></div>
+    <div><span class="k">입금액 합계</span><span class="v mono" style="font-size:18px">${esc(paidTotalText)}</span></div>
   </section>
   <section class="panel"><div class="panel-head"><h2>청구·입금 현황</h2></div>
     <div class="tabs">${[['전체','전체'],['입금완료','입금완료'],['미입금','미입금']].map(([k,l])=>`<button class="${tab===k?'on':''}" onclick="App.payTab('${k}')">${l} <span class="mono muted">${k==='전체'?inv.length:k==='입금완료'?paid.length:wait.length}</span></button>`).join('')}</div>
     ${L.length?`<div class="tbl-wrap"><table><thead><tr><th>청구번호</th><th style="min-width:160px">기업</th><th>금액</th><th>상태</th><th>기한</th></tr></thead><tbody>
-    ${L.map(i=>`<tr><td class="mono">${esc(i.invoice_no||'-')}</td><td><b>${esc(i.company||'-')}</b></td><td class="mono">${money(i.total)}</td><td><span class="badge ${i.status==='paid'?'strong':'attn'}">${i.status==='paid'?'입금완료':(INV_ST[i.status]||i.status)}</span></td><td class="mono">${esc((i.due_date||'').slice(0,10)||'-')}</td></tr>`).join('')}
+    ${L.map(i=>`<tr><td class="mono">${esc(i.invoice_no||'-')}</td><td><b>${esc(i.company||'-')}</b></td><td class="mono">${_money(i.total,i.currency)}</td><td><span class="badge ${i.status==='paid'?'strong':'attn'}">${i.status==='paid'?'입금완료':(INV_ST[i.status]||i.status)}</span></td><td class="mono">${esc((i.due_date||'').slice(0,10)||'-')}</td></tr>`).join('')}
     </tbody></table></div>`:'<p class="empty">해당 청구가 없습니다.</p>'}
     <div class="note"><p>견적 조정·할인 승인(견적 변경 요청)과 입금 매칭은 신규 백엔드(N10)·운영 도구에서 다룹니다.</p></div>
   </section>`;
@@ -3810,7 +3839,7 @@ VIEWS['aud-flow'] = () => {
       <section class="panel"><div class="panel-head"><h2>업로드 문서 ${tf('docs.items_count',{count:docs.length})}</h2><span class="muted">제출 서류</span></div>
         ${typeof PDN_panel==='function'?PDN_panel(cur):''}
         ${docs.length?`<div class="tbl-wrap"><table><thead><tr><th style="min-width:200px">파일</th><th>종류</th><th>검토</th><th></th></tr></thead><tbody>
-        ${docs.slice().reverse().map(d=>`<tr><td><b>${esc(d.filename||'-')}</b></td><td class="muted">${esc(d.doc_type_ko||d.doc_type||'-')}</td><td><span class="badge ${d.review_status==='approved'?'strong':(d.review_status==='rejected'||d.review_status==='rework'?'attn':'')}">${RVW[d.review_status]||'검토 대기'}</span></td>
+        ${docs.slice().reverse().map(d=>`<tr><td><b>${esc(d.filename||'-')}</b></td><td class="muted">${esc(d.doc_type_ko||d.doc_type||'-')}</td><td><span class="badge ${d.review_status==='approved'?'strong':(d.review_status==='rejected'||d.review_status==='rework'?'attn':'')}">${RVW[d.review_status]||'검토 대기'}</span>${_docReviewNote(d)}</td>
           <td>${d.has_file?`<button class="btn btn-sm btn-ghost" onclick="App.docDownload('${d.document_id}','${jsq((d.filename||'doc').replace(/'/g,''))}')">열기</button>`:''}</td></tr>`).join('')}
         </tbody></table></div>`:'<p class="empty">업로드된 문서가 없습니다.</p>'}</section>
       <div class="note"><p>문서별 발신·수신 흐름과 전자서명·동의 기록 표시는 준비 중입니다. 지금은 생성 문서와 업로드 문서를 내려받을 수 있습니다.</p></div></div>`;

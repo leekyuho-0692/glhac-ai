@@ -46,10 +46,10 @@ function AUDD_docTable(cid, rows, mode){
       act = `<div class="row-act">
         <button class="btn btn-sm btn-primary" onclick="App.auddReview('${cid}','${d.document_id}','approved')">승인</button>
         <button class="btn btn-sm" onclick="App.auddReviewReason('${cid}','${d.document_id}','rejected')">반려</button>
-        <button class="btn btn-sm" onclick="App.auddReview('${cid}','${d.document_id}','rework')">재요청</button></div>`;
+        <button class="btn btn-sm" onclick="App.auddReviewReason('${cid}','${d.document_id}','rework')">재요청</button></div>`;
     }
     return `<tr><td>${esc(d.filename||'')}<div class="muted" style="font-size:11px">${open}</div></td>
-      <td>${kind}</td><td><span class="badge ${d.review_status==='approved'?'strong':d.review_status==='rejected'?'attn':''}">${st}</span></td>
+      <td>${kind}</td><td><span class="badge ${d.review_status==='approved'?'strong':d.review_status==='rejected'?'attn':''}">${st}</span>${_docReviewNote(d)}</td>
       <td>${act}</td></tr>`;
   }).join('');
   return problems + `<div class="tbl-wrap"><table><thead><tr><th>파일</th><th>종류</th><th>검토 상태</th><th>동작</th></tr></thead><tbody>${body}</tbody></table></div>`;
@@ -71,7 +71,7 @@ function AUDD_aiqPanel(cid){
     const rows = items.map((it,i) => `<li class="row"><label style="display:flex;gap:8px;align-items:center;flex:1;min-width:0">
       ${canApply?`<input type="checkbox" class="audd-pick" value="${i}" aria-label="${t('intake.select')}">`:''}
       <span>${reviewer&&canApply?`<input class="in" id="audd-name-${i}" value="${esc(it.value||'')}" aria-label="${t('intake.field.name')}">`:esc(it.value||'')}
-      <span class="tag">${t(it.kind==='material_names'?'intake.materials':'intake.products')}</span><span class="muted">${esc(it.filename||'')}</span></span></label>
+      <span class="tag">${t(it.kind==='material_names'?'intake.materials':'intake.products')}</span>${it.suspect?UIV4_materialSuspectBadge(it):''}<span class="muted">${esc(it.filename||'')}</span></span></label>
       ${reviewer&&canApply?`<label><input type="checkbox" id="audd-dismiss-${i}"> ${t('intake.dismiss')}</label>`:''}</li>`).join('');
     const failHtml=failed.length?`<ul class="note attn">${failed.map(f=>`<li>${esc(f.filename||'')} — ${t('intake.error')}</li>`).join('')}</ul>`:'';
     pendHtml = `${failHtml}${INTAKE_conflicts(pend.conflicts)}
@@ -129,17 +129,20 @@ App.auddTrans = async function(did){
     `<button class="btn" onclick="App.closeModal()">닫기</button>`, true);
 };
 
-App.auddReview = async function(cid, did, status){
-  const res = await AUDD_fetchDoc(cid, `/documents/${did}/review`, 'PATCH', { review_status: status });
+App.auddReview = async function(cid, did, status, reason){
+  const res = await AUDD_fetchDoc(cid, `/documents/${did}/review`, 'PATCH', { review_status: status, reason });
   if(!res.ok){ return toast('검토 저장에 실패했습니다.' + (res.code ? ' (' + res.code + ')' : '')); }
+  App.closeModal();
   delete RS.auddDocs[cid]; await AUDD_loadDocs(cid); render(); toast('검토 상태를 저장했습니다.');
 };
 App.auddReviewReason = function(cid, did, status){
-  openModal('반려', `<div class="field"><label>사유</label><textarea class="in" id="audd-reason" rows="3"></textarea></div>`,
+  openModal(t(status==='rework'?'docs.review_rework':'docs.review_rejected'), `<div class="field"><label>${t('intake.reason')}</label><textarea class="in" id="audd-reason" rows="3" maxlength="2000"></textarea></div>`,
     `<button class="btn" onclick="App.closeModal()">취소</button><button class="btn btn-primary" onclick="App.auddReviewReasonOk('${cid}','${did}','${status}')">확인</button>`);
 };
 App.auddReviewReasonOk = function(cid, did, status){
-  App.auddReview(cid, did, status);
+  const reason = (($('#audd-reason')||{}).value||'').trim();
+  if(status==='rejected' && !reason) return toast(t('docs.review_reason_required'));
+  return App.auddReview(cid, did, status, reason);
 };
 
 function AUDD_reason(){

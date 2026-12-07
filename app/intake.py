@@ -1,5 +1,6 @@
 """Document Intake AI — 설계 Part 5: ZIP → 파싱(OCR/PDF/DOCX) → gemma3 분류 → 필수서류 라우팅."""
 import base64
+import csv
 import io
 import os
 import re
@@ -1493,7 +1494,7 @@ _ING_SKIP_RE = re.compile(r"^(원료\s*명|INS|용도|1차|2차|3차|ingredient|
 # Form.5 처럼 괄호 병기·한국어 병기가 붙은 표를 통째로 놓쳤다 — 그 표를 LLM 이 대신
 # 읽었고 45건짜리 목록을 모델마다 39/45/54건으로 다르게 냈다(실측).
 _ID_NAME_HDR_RE = re.compile(
-    r"^\s*(nama(\s*bahan)?|material\s*name|ingredient\s*name|원료\s*명|재료\s*명)\b", re.I)
+    r"^\s*(nama(\s*bahan)?|(?:raw\s*)?material\s*name|ingredient\s*name|원재료\s*명|원료\s*명|재료\s*명)\b", re.I)
 # 일련번호 열 — 이 열에 번호가 있는 행만 데이터로 본다(하위헤더·주석·합계행 배제).
 _ID_NO_HDR_RE = re.compile(r"^\s*(no|번호)\.?\s*$", re.I)
 # 이름 열 아래 언어 하위헤더(KOR/ENG). 원재료명으로 새어들면 목록 맨 앞에 박힌다.
@@ -1505,7 +1506,8 @@ def _hdr_first_line(cell):
     return str(cell).splitlines()[0].strip() if cell is not None else ""
 # 원재료표임을 뒷받침하는 이웃 헤더 — 'Nama' 한 단어만으로 판단하면 아무 표나 걸린다.
 _ID_ATTR_HDR_RE = re.compile(
-    r"jenis\s*bahan|produsen|negara|supplier|pemasok|lembaga|sertifikat|no\.?\s*sert", re.I)
+    r"jenis\s*bahan|produsen|negara|supplier|pemasok|lembaga|sertifikat|no\.?\s*sert|"
+    r"공급사|공급업체|원산지|국가|구분|분류|제조사|country|origin|category", re.I)
 # 제품×원재료 매트릭스 표시값 — 이런 열이 이어지면 목록이 아니라 매트릭스다.
 _MATRIX_MARK_RE = re.compile(r"^[vV✓xX✔○●\-–—]$")
 
@@ -1528,6 +1530,20 @@ def _looks_like_matrix(rows, hdr, name_col):
 
 
 MATRIX_MARK = "[구조:제품×원재료매트릭스]"
+
+
+def _material_name_column_groups(header):
+    """독립 이름 열은 각각 보존하고 KOR/ENG 병합 하위열은 한 이름으로 묶는다."""
+    groups = []
+    for j, cell in enumerate(header):
+        if cell and _ID_NAME_HDR_RE.match(_hdr_first_line(cell)):
+            columns = [j]
+            for k in range(j + 1, len(header)):
+                if header[k] is not None and str(header[k]).strip():
+                    break
+                columns.append(k)
+            groups.append(columns)
+    return groups
 
 
 def _id_material_rows(rows, seen=None):
@@ -1553,36 +1569,44 @@ def _id_material_rows(rows, seen=None):
         attrs = sum(1 for c in row if c and _ID_ATTR_HDR_RE.search(str(c)))
         if attrs < 2:            # 이웃 헤더가 없으면 원재료표라고 볼 근거가 없다
             continue
-        # 일련번호 열이 있으면 그 열이 표의 경계다 — 번호 있는 행만 데이터로 본다.
-        # 이름 열은 하위 언어열(KOR/ENG)로 쪼개져 있을 수 있어, 다음 헤더 열 직전까지를
-        # 한 묶음으로 보고 그 안에서 처음 채워진 값을 쓴다(KOR 비면 ENG).
+        # 일련번호를 확정할 수 없는 행은 자동 반영하지 않되 이름 셀은 검토 후보로 남긴다.
+        # 병기 하위열은 같은 원재료다. origin/main처럼 처음 채워진 이름을 쓴다(KOR 비면 ENG).
         no_col = next((j for j, c in enumerate(row)
                        if c and _ID_NO_HDR_RE.match(_hdr_first_line(c))), None)
-        nxt = next((j for j, c in enumerate(row)
-                    if j > name_col and c and str(c).strip()), None)
-        span = range(name_col, nxt if nxt is not None else name_col + 1)
+        name_groups = _material_name_column_groups(row)
+        span = {j for group in name_groups for j in group}
         out = []
         for row2 in rows[i + 1:]:
+            values = []
+            for group in name_groups:
+                value = next((str(row2[j]).strip() for j in group
+                              if j < len(row2) and row2[j] is not None and str(row2[j]).strip()), "")
+                if value:
+                    values.append(value)
+            if seen is not None:
+                seen.setdefault("other_columns", []).extend(
+                    str(cell).strip() for j, cell in enumerate(row2)
+                    if j not in span and cell is not None
+                    and str(cell).strip() and not str(cell).strip().isdigit())
             if no_col is not None:
                 seq = row2[no_col] if no_col < len(row2) else None
                 seq = "" if seq is None else str(seq).strip().rstrip(".")
                 if not seq.isdigit():
+                    if seen is not None:
+                        seen["complete"] = False
+                        seen.setdefault("pending", []).extend(values)
                     continue
-                v = next((str(row2[j]).strip() for j in span
-                          if j < len(row2) and row2[j] is not None
-                          and str(row2[j]).strip()), "")
-            else:
-                if name_col >= len(row2) or not row2[name_col]:
-                    continue
-                v = str(row2[name_col]).strip()
-            if (v and not _ING_SKIP_RE.match(v) and not _ID_NAME_HDR_RE.match(v)
-                    and not _ID_SUB_HDR_RE.match(v) and v not in out):
-                out.append(v)
+            for v in values:
+                if _ING_SKIP_RE.match(v) or _ID_NAME_HDR_RE.match(v) or _ID_SUB_HDR_RE.match(v):
+                    if seen is not None:
+                        seen.setdefault("pending", []).append(v)
+                elif v not in out:
+                    out.append(v)
         return out or None
     return None
 
 
-def _xlsx_ingredient_table(wb):
+def _xlsx_ingredient_table(wb, pending=None):
     """전성분표 구조가 감지되면 (products, materials) 반환, 아니면 None.
     - 제품명 = 각 시트 1행의 첫 비어있지 않은 셀(완제품 1개/시트)
     - 원재료 = '원료명' 헤더가 있는 열들의 데이터 값만(INS No.·용도 열 제외)"""
@@ -1593,6 +1617,21 @@ def _xlsx_ingredient_table(wb):
         rows = [list(r) for r in ws.iter_rows(values_only=True)]
         if not rows:
             continue
+        seen = {}
+        id_mats = _id_material_rows(rows, seen)
+        if seen.get("matrix"):
+            matrix_seen = True
+            continue
+        uncertain = seen.get("pending", [])
+        if id_mats or uncertain:
+            detected = True
+            materials.extend(v for v in (id_mats or []) if v not in materials)
+            if pending is not None:
+                pending.extend({"value": v, "reason": "incomplete_table"} for v in uncertain)
+                name_keys = {_norm_key(v) for v in (id_mats or []) + uncertain}
+                pending.extend({"value": v, **_material_suspicion(v, non_name_column=True)}
+                               for v in seen.get("other_columns", []) if _norm_key(v) not in name_keys)
+            continue
         # 헤더행: '원료명' 헤더를 포함하는 첫 행 → 원료명 열 인덱스 수집
         name_cols, hdr = [], None
         for i, row in enumerate(rows[:8]):
@@ -1601,17 +1640,6 @@ def _xlsx_ingredient_table(wb):
                 name_cols, hdr = cols, i
                 break
         if hdr is None:
-            # 인니어 원재료 목록(Nama + Jenis Bahan/Produsen/…). 제품명은 없다 —
-            # 시트 1행은 표 제목('Daftar Bahan Halal …')이라 제품으로 쓰면 안 된다.
-            _seen = {}
-            id_mats = _id_material_rows(rows, _seen)
-            if _seen.get("matrix"):
-                matrix_seen = True
-            if id_mats:
-                detected = True
-                for v in id_mats:
-                    if v not in materials:
-                        materials.append(v)
             continue   # 이 시트는 (한국어) 전성분표 구조 아님
         detected = True
         prod = next((str(c).strip() for c in rows[0] if c and str(c).strip()), None)
@@ -1621,8 +1649,13 @@ def _xlsx_ingredient_table(wb):
             for j in name_cols:
                 if j < len(row) and row[j]:
                     v = str(row[j]).strip()
-                    if v and not _ING_SKIP_RE.match(v) and v not in materials:
-                        materials.append(v)
+                    if v:
+                        if (_ING_SKIP_RE.match(v)
+                                or _norm_key(v) in _MATERIAL_CATEGORIES | _MATERIAL_HEADERS):
+                            if pending is not None:
+                                pending.append({"value": v, "reason": "incomplete_table"})
+                        elif v not in materials:
+                            materials.append(v)
     if matrix_seen and not detected:
         # 매트릭스만 있고 목록은 없다 — '아무것도 못 찾음'과 구분해 돌려준다.
         return "matrix"
@@ -1829,13 +1862,18 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                 # 신뢰할 수 없는 dimension 속성으로 거대한 빈 셀 범위를 생성하지 않는다.
                 for ws in wb.worksheets:
                     ws.reset_dimensions()
-                ing = _xlsx_ingredient_table(wb)
+                pending = []
+                ing = _xlsx_ingredient_table(wb, pending)
                 matrix_note = MATRIX_MARK if ing == "matrix" else ""
                 if ing and not matrix_note:
                     prods, mats = ing
                     parts = (["[전성분표]"] + ["[제품/시트: %s]" % p for p in prods]
+                             + (["[원재료 확인대기]"] + [item["value"] for item in pending] if pending else [])
                              + ["[원재료목록]"] + mats)
-                    return _bounded_office_text(parts, min(60000, OFFICE_MAX_TEXT_CHARS))
+                    parsed = _bounded_office_text(parts, min(60000, OFFICE_MAX_TEXT_CHARS))
+                    if pending:
+                        parsed.parse_fields["_material_pending"] = list({item["value"]: item for item in pending}.values())
+                    return parsed
                 return _bounded_office_text(_xlsx_parts(wb, matrix_note),
                                             min(20000, OFFICE_MAX_TEXT_CHARS))
             finally:
@@ -3411,8 +3449,13 @@ def autofill_value_in_text(field, value, text):
     if field in ("cert_no", "certificate_no"):
         candidate = _deterministic_fields("halal_certificate", text, explicit_only=True).get("cert_no")
         return bool(candidate and re.sub(r"\s+", "", value).casefold() == re.sub(r"\s+", "", candidate).casefold())
+    if field == "nib" and len(re.sub(r"\D", "", value)) == 10:
+        from .biz_doc import _korean_registration_numbers
+        if any(re.sub(r"\D", "", number) == re.sub(r"\D", "", value)
+               for number in _korean_registration_numbers(text)):
+            return _identifier_format(field, value, text)
     labels = {
-        "nib": r"\bNIB\b|nomor\s+induk\s+berusaha|사\s*업\s*자\s*등\s*록\s*번\s*호|사업자\s*번호|"
+        "nib": r"\bNIB\b|nomor\s+induk\s+berusaha|"
                r"business\s+(?:registration|license)\s*(?:no\.?|number)",
         "factory_reg_no": r"factory\s*(?:registration\s*)?(?:no\.?|number)|공장\s*등록\s*번호|"
                           r"공장\s*관리\s*번호|factory\s*management\s*(?:no\.?|number)|"
@@ -3420,7 +3463,7 @@ def autofill_value_in_text(field, value, text):
                           r"nomor\s+(?:registrasi\s+)?pabrik|izin\s+usaha\s+industri",
     }
     if field == "nib" and re.search(r"사업자\s*등록|사\s*업\s*자\s*등\s*록|business\s*(?:registration|taxpayer)", text, re.I):
-        labels[field] += r"|(?<!법인)(?<!법인 )등록\s*번호|business\s*taxpayer\s*id\s*number"
+        labels[field] += r"|business\s*taxpayer\s*id\s*number"
     if field == "factory_reg_no" and re.search(r"^\s*factory\s+registration\b", text, re.I | re.M):
         labels[field] += r"|registration(?:\s*(?:no\.?|number))?"
     if field in labels:
@@ -3444,10 +3487,11 @@ def autofill_value_in_text(field, value, text):
 
 def _applicant_owned_label(text, position):
     """현재 소유자 섹션과 같은 줄의 역할을 확인한다. 공급사 번호는 신청자 번호가 아니다."""
-    role = re.compile(r"(?:^|[|;])\s*(?:\b(?P<foreign>supplier|manufacturer|producer|pemasok|produsen|vendor)\b|"
-                      r"(?P<foreign_ko>공급사|공급자|제조사|제조업체)|"
+    role = re.compile(r"(?:^|[|;])\s*(?:(?:\d+[.)]|[-•·*])\s*)?(?:원료\s*)?"
+                      r"(?:\b(?P<foreign>supplier|manufacturer|producer|pemasok|produsen|vendor)\b|"
+                      r"(?P<foreign_ko>공급사|공급자|공급업체|제조사|제조업체|제조원)|"
                       r"\b(?P<applicant>applicant|pemohon)\b|(?P<applicant_ko>신청자|신청업체))"
-                      r"(?=\s*(?:[:=：]|NIB\b|nomor\b|factory\b|registration\b|$))", re.I | re.M)
+                      r"(?=\s*(?:[:=：(（]|NIB\b|nomor\b|factory\b|registration\b|$)|[ \t]+[가-힣A-Za-z])", re.I | re.M)
     owner = None
     for match in role.finditer(text[:position]):
         owner = match.lastgroup
@@ -3928,6 +3972,136 @@ def _material_autofill_allowed(name):
         return False
 
 
+_MATERIAL_COUNTRIES = {
+    _norm_key(name) for name in (
+        "대한민국|한국|남한|북한|중국|일본|대만|홍콩|인도네시아|말레이시아|싱가포르|태국|베트남|필리핀|"
+        "인도|파키스탄|방글라데시|스리랑카|네팔|미얀마|캄보디아|라오스|브루나이|몽골|"
+        "미국|캐나다|멕시코|브라질|아르헨티나|칠레|페루|호주|뉴질랜드|영국|프랑스|독일|이탈리아|"
+        "스페인|포르투갈|네덜란드|벨기에|스위스|오스트리아|폴란드|러시아|우크라이나|튀르키예|터키|"
+        "사우디아라비아|아랍에미리트|이란|이라크|이스라엘|이집트|남아프리카공화국|"
+        "Korea|South Korea|Republic of Korea|Korea Selatan|North Korea|China|Tiongkok|Jepang|Japan|Taiwan|Hong Kong|"
+        "Indonesia|Republic of Indonesia|Malaysia|Singapore|Singapura|Thailand|Vietnam|Viet Nam|Philippines|Filipina|"
+        "India|Pakistan|Bangladesh|Sri Lanka|Nepal|Myanmar|Cambodia|Kamboja|Laos|Brunei|Mongolia|"
+        "United States|United States of America|USA|Amerika Serikat|Canada|Kanada|Mexico|Meksiko|Brazil|Brasil|"
+        "Argentina|Chile|Peru|Australia|New Zealand|Selandia Baru|United Kingdom|UK|Britain|Inggris|France|Prancis|"
+        "Germany|Jerman|Italy|Italia|Spain|Spanyol|Portugal|Netherlands|Belanda|Belgium|Belgia|Switzerland|Swiss|"
+        "Austria|Poland|Polandia|Russia|Rusia|Ukraine|Ukraina|Turkey|Türkiye|Turki|Saudi Arabia|Arab Saudi|"
+        "United Arab Emirates|UAE|Uni Emirat Arab|Iran|Iraq|Irak|Israel|Egypt|Mesir|South Africa|Afrika Selatan"
+    ).split("|")
+}
+_MATERIAL_CATEGORIES = {
+    _norm_key(name) for name in (
+        "식물성|동물성|무기물|광물성|합성|천연|유기물|화학물질|식물|동물|광물|"
+        "plant|vegetable|animal|mineral|inorganic|synthetic|natural|nabati|hewani|sintetis|alami"
+    ).split("|")
+}
+_MATERIAL_HEADERS = {
+    _norm_key(name) for name in (
+        "원재료명|원료명|재료명|성분명|공급사|공급업체|제조사|원산지|국가|구분|분류|번호|함량|"
+        "material name|raw material name|ingredient name|supplier|manufacturer|country|country of origin|"
+        "origin|category|type|no|nama bahan|nama|produsen|pemasok|negara|negara asal|jenis bahan|"
+        "KOR|ENG|KO|EN|한글|영문|국문"
+    ).split("|")
+}
+_MATERIAL_COMPANY = re.compile(
+    r"(?:P\.?\s*T|C\.?\s*V)\.?\s+[^()\n]+|"
+    r"(?:\(\s*주\s*\)|주식회사|유한회사)\s*[^()\n]+|"
+    r"[^()\n]+?\s*(?:\(\s*주\s*\)|주식회사|유한회사)|"
+    r"[^()\n]+?\s+(?:Co\.?\s*,?\s*Ltd\.?|Inc\.?|Incorporated|Limited|Ltd\.?|LLC|Corp\.?|Corporation)", re.I)
+_MATERIAL_SUSPECT_REASONS = {
+    "country": "원산지로 보임", "company": "공급사·법인명으로 보임",
+    "category": "분류명으로 보임", "header": "표 머리글로 보임",
+    "non_name_column": "원재료명 이외의 열에서 추출됨",
+}
+
+
+def _material_suspicion(value, *, non_name_column=False):
+    """사전·열 문맥은 표시만 한다. 후보 원문을 지우거나 고치지 않는다."""
+    name = unicodedata.normalize("NFKC", str(value)).strip()
+    key = _norm_key(name)
+    suspect = None
+    if key in _MATERIAL_COUNTRIES:
+        suspect = "country"
+    elif _MATERIAL_COMPANY.fullmatch(name):
+        suspect = "company"
+    elif key in _MATERIAL_CATEGORIES:
+        suspect = "category"
+    elif key in _MATERIAL_HEADERS or _ING_SKIP_RE.fullmatch(name):
+        suspect = "header"
+    elif non_name_column:
+        suspect = "non_name_column"
+    return {"suspect": suspect, "suspect_reason": _MATERIAL_SUSPECT_REASONS[suspect]} if suspect else {}
+
+
+def _material_pending_items(fields, text=""):
+    """구 문자열 목록과 열 정보를 가진 새 목록, 저장된 구조 마커를 함께 읽는다."""
+    items = {}
+    for entry in fields.get("_material_pending") or []:
+        item = dict(entry) if isinstance(entry, dict) else {"value": entry}
+        value = item.get("value")
+        if not isinstance(value, str) or not value.strip():
+            continue
+        item["value"] = value.strip()
+        item.setdefault("reason", "suspect_material" if item.get("suspect") else "incomplete_table")
+        items[item["value"]] = item
+    # 이전 저장본에서 메타데이터가 누락돼도 본문에 남은 이름은 다시 확인할 수 있다.
+    if "[원재료 확인대기]" in text:
+        body = text.split("[원재료 확인대기]", 1)[1].split("[원재료목록]", 1)[0]
+        for value in body.splitlines():
+            if value.strip():
+                items.setdefault(value.strip(), {"value": value.strip(), "reason": "incomplete_table"})
+    return list(items.values())
+
+
+def _material_table_names(text, pending=None):
+    """텍스트 표도 기존 이름 열 파서를 사용한다. 알려진 이웃 헤더 2개가 있어야 한다."""
+    rows = [_table_cells(line.replace("｜", "|")) for line in text.splitlines()]
+    # CSV는 셀 내부 쉼표(Co.,Ltd 등)를 보존한다.
+    if any(len(row) == 1 and "," in row[0] for row in rows):
+        try:
+            csv_rows = list(csv.reader(io.StringIO(text)))
+        except csv.Error:
+            csv_rows = []  # 비정상/과대 셀은 표로 확정하지 않고 일반 후보 필터로 검토한다.
+        if any(any(_ID_NAME_HDR_RE.match(cell.strip()) for cell in row)
+               and sum(bool(_ID_ATTR_HDR_RE.search(cell)) for cell in row) >= 2 for row in csv_rows):
+            rows = csv_rows
+    names, other_columns = [], []
+    found, complete = False, True
+    for i, row in enumerate(rows):
+        cols = [j for j, cell in enumerate(row) if _ID_NAME_HDR_RE.match(cell.strip())]
+        if not cols or sum(bool(_ID_ATTR_HDR_RE.search(cell)) for cell in row) < 2:
+            continue
+        body, fragments = [], []
+        no_col = next((j for j, cell in enumerate(row) if _ID_NO_HDR_RE.match(cell.strip())), None)
+        for j, following in enumerate(rows[i + 1:], i + 1):
+            if len(following) != len(row):
+                if any(any(cell.strip() for cell in remaining) for remaining in rows[j:]):
+                    complete = False
+                if no_col == 0 and len(following) == len(row) - 1 and not following[0].strip().isdigit():
+                    # 공백 OCR의 선두 빈 No 칸은 strip 과정에서 사라진다. 행과 이후 행을 보존한다.
+                    following = [""] + following
+                else:
+                    fragments.extend(cell.strip() for cell in following if cell.strip())
+                    continue
+            if all(re.fullmatch(r"[ :\-]+", cell) for cell in following):
+                continue  # Markdown 헤더 구분선
+            body.append(following)
+        seen = {}
+        values = _id_material_rows([row] + body, seen)
+        uncertain = seen.get("pending", []) + fragments
+        if seen.get("complete") is False:
+            complete = False
+        if values is None and not uncertain:
+            continue
+        found = True
+        names.extend(values or [])
+        names.extend(uncertain)
+        if pending is not None:
+            pending.extend(uncertain)
+        other_columns.extend(seen.get("other_columns", []))
+    return (list(dict.fromkeys(names)) if found else None), other_columns, complete
+
+
 def aggregate_fields(docs, *, rejected_product_names=(), lang="ko"):
     """분류 문서들의 추출 필드를 신청서용으로 집계.
     회사명·NIB·주소·책임자·공장등록번호는 신청기업 서류(사업자/공장등록증)에서만 취함(공급사 제외).
@@ -4010,8 +4184,43 @@ def aggregate_fields(docs, *, rejected_product_names=(), lang="ko"):
                 agg["corporate_reg_no"] = f["corporate_reg_no"]
         # 제품/원재료명은 해당 카탈로그 문서에서만 수집(기록·타목록의 오염 방지).
         _dt = d.get("doc_type")
+        _src = (d.get("field_sources") or (f.get("_sources") if isinstance(f, dict) else None) or {})
+        # 셀 경계를 보존한 구조 목록은 OCR 공백 기반 표로 다시 덮어쓰지 않는다.
+        stored_pending = {norm(x["value"]): x for x in _material_pending_items(f, text)}
+        table_pending = [x["value"] for x in stored_pending.values()]
+        table_names, other_columns, _ = (
+            _material_table_names(text, table_pending) if _dt in _MATERIAL_SRC and _src.get("material_names") != "structural"
+            else (None, [], False))
+        table_keys = {norm(v) for v in table_names} if table_names is not None else None
+        pending_table_keys = {norm(v) for v in table_pending}
+        other_column_keys = {norm(v) for v in other_columns} - (table_keys or set())
+
+        def material_flags(value):
+            item = stored_pending.get(norm(value), {})
+            return (_material_suspicion(value, non_name_column=norm(value) in other_column_keys)
+                    or {k: item[k] for k in ("suspect", "suspect_reason") if k in item})
+
+        def defer_material(value, *, source="llm", reason=None):
+            identity = norm(value)
+            flags = material_flags(value)
+            if identity in _pend_mk:
+                for item in agg["pending"]:
+                    if item["kind"] == "material_names" and norm(item["value"]) == identity:
+                        item.update(flags)
+                        if reason == "incomplete_table":
+                            item["reason"] = reason
+                return
+            _pend_mk.add(identity)
+            item = {"kind": "material_names", "value": value, "doc_type": _dt, "source": source, **flags}
+            if reason:
+                item["reason"] = reason
+            agg["pending"].append(item)
+
         for key, seen in (("material_names", _pend_mk), ("product_names", _pend_pk)):
             for value in f.get("_rule_omissions", {}).get(key, []):
+                if key == "material_names":
+                    defer_material(value, source="rule", reason="ai_omission")
+                    continue
                 if key == "product_names" and norm(value) in rejected_product_names:
                     continue
                 identity = _norm_key(value)
@@ -4019,8 +4228,6 @@ def aggregate_fields(docs, *, rejected_product_names=(), lang="ko"):
                     seen.add(identity)
                     agg["pending"].append({"kind": key, "value": value, "doc_type": _dt,
                                            "source": "rule", "reason": "ai_omission"})
-        # 출처는 분류 결과(field_sources) 또는 문서에 저장된 fields._sources 에서 온다.
-        _src = (d.get("field_sources") or (f.get("_sources") if isinstance(f, dict) else None) or {})
         material_text = _material_scan_text(text, material_only=True) if text else ""
 
         def _take(key, bucket, seenset, srcset):
@@ -4028,10 +4235,26 @@ def aggregate_fields(docs, *, rejected_product_names=(), lang="ko"):
             from .models import normalize_material_name
             key_of = normalize_material_name if key == "material_names" else _norm_key
             values = _product_candidate_names(f) if key == "product_names" else _normalise_names(f.get(key))
+            if key == "material_names":
+                # 운영 추출 후보에 구조 파서의 누락·다른 열 후보를 더한다. 집합을 줄이지 않는다.
+                values = list(dict.fromkeys(values + table_pending + (table_names or []) + other_columns))
             vals = [v for v in values if key_of(v) and
                     (key != "product_names" or normalize_material_name(v) not in rejected_product_names)]
             if not vals:
                 return
+            if _src.get(key) == "structural_reject" and table_names is None:
+                return
+            if key == "material_names":
+                confirmed = []
+                for v in vals:
+                    incomplete = norm(v) in pending_table_keys
+                    if material_flags(v) or incomplete:
+                        defer_material(v, source=_src.get(key) or "llm",
+                                       reason=stored_pending.get(norm(v), {}).get("reason") or (
+                                           "incomplete_table" if incomplete else "suspect_material"))
+                    else:
+                        confirmed.append(v)
+                vals = confirmed
             if (_src.get(key) == "structural"
                     or (_dt == "product_list" and key == "product_names"
                         and _src.get(key) != "structural_reject")):
@@ -4093,6 +4316,9 @@ def aggregate_fields(docs, *, rejected_product_names=(), lang="ko"):
         agg["zip"] = _lookup_zip(agg["address"])
     if not agg["factory_zip"] and agg["factory_address"]:
         agg["factory_zip"] = _lookup_zip(agg["factory_address"])
+    suspect_keys = {norm(x["value"]) for x in agg["pending"]
+                    if x["kind"] == "material_names" and x.get("suspect")}
+    agg["materials"] = [v for v in agg["materials"] if norm(v) not in suspect_keys]
     return agg
 
 

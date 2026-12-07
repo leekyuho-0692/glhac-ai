@@ -16,7 +16,7 @@ async function PAYD_fetch(key, path){
 
 function PAYD_money(v, cur){
   if(v===null||v===undefined||v==='') return '—';
-  return _money(Number(v)||0, cur||'IDR');
+  return _money(Number(v)||0, cur||'KRW');
 }
 
 function PAYD_invTable(invs, withDocs){
@@ -24,7 +24,7 @@ function PAYD_invTable(invs, withDocs){
   return `<div class="tbl-wrap"><table><thead><tr><th>${t('ui.text_004')}</th><th class="num">${t('ui.text_005')}</th><th>${t('upload.text_013')}</th>${withDocs?`<th>${t('ui.text_006')}</th>`:''}</tr></thead><tbody>${
     invs.map((iv,i)=>`<tr>
       <td>${esc(iv.service_type||'—')}<div class="muted mono" style="font-size:11px">${esc(iv.invoice_no||'')}</div></td>
-      <td class="num mono">${esc(PAYD_money(iv.total))}<div class="muted" style="font-size:11px">공급 ${esc(PAYD_money(iv.amount))} + PPN ${esc(PAYD_money(iv.ppn))}</div></td>
+      <td class="num mono">${esc(PAYD_money(iv.total,iv.currency))}<div class="muted" style="font-size:11px">공급 ${esc(PAYD_money(iv.amount,iv.currency))} + PPN ${esc(PAYD_money(iv.ppn,iv.currency))}</div></td>
       <td><span class="badge ${iv.status==='paid'?'strong':'attn'}">${esc(iv.status||'')}</span></td>
       ${withDocs?`<td class="row-act">
         <button class="link" onclick="App.paydDoc(${i},'quotation.pdf')">${t('ui.text_007')}</button>
@@ -126,7 +126,7 @@ function PAYD_commHtml(cm){
     </div>
     <div class="panel-head"><h2>${t('ui.text_020')}</h2><span class="count">${invs.length}건</span></div>
     ${invs.length?`<div class="tbl-wrap"><table><thead><tr><th>${t('ui.text_021')}</th><th>${t('ui.text_022')}</th><th class="num">${t('ui.text_023')}</th><th>${t('ui.text_024')}</th></tr></thead><tbody>${
-      invs.map(iv=>`<tr><td class="mono">${esc(iv.invoice_no||'')}</td><td>${esc(iv.company_name||'')}</td><td class="num mono">${esc(PAYD_money(iv.amount))}</td><td class="muted mono" style="font-size:11px">${esc(iv.created_at||'')}</td></tr>`).join('')
+      invs.map(iv=>`<tr><td class="mono">${esc(iv.invoice_no||'')}</td><td>${esc(iv.company_name||'')}</td><td class="num mono">${esc(PAYD_money(iv.amount,iv.currency))}</td><td class="muted mono" style="font-size:11px">${esc(iv.created_at||'')}</td></tr>`).join('')
     }</tbody></table></div>`:`<p class="empty">${t('ui.text_025')}</p>`}
     <div class="panel-head"><h2>${t('ui.text_026')}</h2><span class="count">${paid.length}건</span></div>
     ${paid.length?`<div class="tbl-wrap"><table><thead><tr><th>${t('ui.text_027')}</th><th class="num">${t('ui.text_005')}</th><th>${t('upload.text_013')}</th><th>${t('ui.text_028')}</th></tr></thead><tbody>${

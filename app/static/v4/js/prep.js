@@ -229,13 +229,14 @@ VIEWS['ent-prep'] = () => {
 /* ---- B. 오디터 패널 ---- */
 const PR_audPanel = (cid)=>{
   const d = RS.pr[cid]; const edu = RS.prEdu[cid];
+  if(!edu) PR_loading(cid,'edu');
   if(!d){ PR_loading(cid,'prep'); return '<section class="panel"><p class="empty">불러오는 중…</p></section>'; }
   if(d.error) return `<section class="panel"><p class="empty">${d.status===403?'이 화면을 볼 권한이 없습니다.':'불러오지 못했습니다.'}</p></section>`;
   const need = Math.max(0, (d.applicable||0) - (d.done||0));
   const canComplete = !!d.complete;
   const footBtn = `<button class="btn btn-primary" ${canComplete?'':'disabled'} onclick="App.prComplete('${cid}')">모의심사 완료 · 결과 통지 (D-16)</button>${canComplete?'':`<span class="muted">${d.done||0}/${d.applicable||0} 확인</span>`}`;
   return `<section class="panel"><div class="panel-head"><h2>모의심사 준비 서류 13종</h2><span class="count">${d.done||0}/${d.applicable||0} · ${d.completion||0}%</span></div>${PR_itemsTable(cid, d, 'aud')}</section>
-    <section class="panel"><div class="panel-head"><h2>교육·매뉴얼 서류 동의</h2></div>${edu? (edu.error? `<p class="empty">${edu.status===403?'권한이 없습니다.':'불러오지 못했습니다.'}</p>` : (edu.consented? `<p class="muted">서명·동의 완료 ${esc(edu.consented_at||'')}</p>` : `<button class="btn" onclick="App.prIssueEdu('${cid}')">D-10~14 배포</button>`)) : '<p class="muted">불러오는 중…</p>'}</section>
+    <section class="panel"><div class="panel-head"><h2>${t('prep.education_title')}</h2></div>${edu? (edu.error? `<p class="empty">${t(edu.status===403?'prep.education_forbidden':'prep.education_error')}</p>` : (edu.consented? `<p class="muted">${t('prep.education_consented')} ${esc(edu.consented_at||'')}</p>` : `<button class="btn" onclick="App.prIssueEdu('${cid}')">${t('prep.education_distribute')}</button>`)) : `<p class="muted">${t('members.loading')}</p>`}</section>
     <section class="panel"><div class="panel-head"><h2>모의심사 완료</h2></div><div class="inline">${footBtn}</div></section>`;
 };
 if(typeof VIEWS['aud-mock']==='function'){ const _f = VIEWS['aud-mock']; VIEWS['aud-mock'] = () => _f() + (S.selMock? PR_audPanel(S.selMock):''); }

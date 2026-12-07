@@ -152,7 +152,7 @@ def test_evidence_submission_review_and_revocation(api):
     ok(api("PATCH", f"/documents/{did}/review", {"review_status": "approved"}, "auditor"))
     with SessionLocal() as db:
         assert db.get(models.Material, mid).evidence_provided
-    ok(api("PATCH", f"/documents/{did}/review", {"review_status": "rejected"}, "auditor"))
+    ok(api("PATCH", f"/documents/{did}/review", {"review_status": "rejected", "reason": "증빙 요건 미충족"}, "auditor"))
     with SessionLocal() as db:
         assert not db.get(models.Material, mid).evidence_provided
     blocked(api("POST", f"/cases/{cid}/certificate/issue", role="operator"), "CRITICAL_MATERIAL_NO_EVIDENCE")
@@ -308,7 +308,7 @@ def test_final_checker_revalidates_issue_request(api, change):
     elif change == "pending":
         pending(cid)
     else:
-        ok(api("PATCH", f"/documents/{did}/review", {"review_status": "rejected"}, "auditor"))
+        ok(api("PATCH", f"/documents/{did}/review", {"review_status": "rejected", "reason": "증빙 요건 미충족"}, "auditor"))
     codes = {"scope": "SCOPE_CHANGED", "pending": "PENDING_CRITICAL_MATERIAL", "evidence": "CRITICAL_MATERIAL_NO_EVIDENCE"}
     blocked(api("POST", f"/approvals/{request['approval_id']}/approve", {}, "admin"), codes[change])
     with SessionLocal() as db:

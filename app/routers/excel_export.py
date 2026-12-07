@@ -73,7 +73,7 @@ def list_material_evidence(case_id: str, material_id: str,
     rows = db.query(models.DocumentAsset).filter_by(case_id=case_id, material_id=material_id).all()
     return [{"document_id": d.document_id, "filename": d.filename,
              "filename_en": d.filename_en, "evidence_type": d.doc_type,
-             "review_status": d.review_status, "has_file": bool(d.content_b64)} for d in rows]
+             "review_status": d.review_status, "review_note": d.review_note, "has_file": bool(d.content_b64)} for d in rows]
 
 
 @router.post("/cases/{case_id}/products/{product_id}/photo")

@@ -349,6 +349,7 @@ class ZipIntakeReq(BaseModel):
 
 class DocReviewReq(BaseModel):
     review_status: Literal["approved", "rejected", "rework", "pending"]
+    reason: Optional[str] = Field(default=None, max_length=2000)
 
 
 class SjphElementReq(BaseModel):

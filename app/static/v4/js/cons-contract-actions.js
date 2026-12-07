@@ -36,8 +36,7 @@ async function CCA_post(cid, path, body, failMsg, okMsg, reloadFn){
     toast(failMsg + '에 실패했습니다.'); return false;
   }
   if(!r.ok){ toast(failMsg + '에 실패했습니다.' + CCA_failTxt(r, d, '')); return false; }
-  delete RS.cca[cid];
-  if(RS.entCt) delete RS.entCt[cid];
+  IV_drop(cid);
   try{ if(reloadFn) await reloadFn(); }catch(e){}
   await CCA_load(cid);
   render();

@@ -74,7 +74,7 @@
           <div><span class="k">케이스</span><span class="v mono">${ov.cases||0}</span></div>
           <div><span class="k">사용자</span><span class="v mono">${ov.users||0}</span></div>
           <div><span class="k">활성 인증서</span><span class="v mono">${ov.certificates||0}</span></div>
-          <div><span class="k">정산 완료</span><span class="v mono">${esc(_money(ov.revenue_paid||0, 'IDR'))}</span></div>
+          <div><span class="k">정산 완료</span><span class="v mono">${esc(IV_totals(ov,'revenue_paid'))}</span></div>
         </div>
         <div class="dl" style="margin-top:10px">${stRows}</div>`;
     }

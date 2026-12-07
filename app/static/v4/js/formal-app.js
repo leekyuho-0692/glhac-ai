@@ -172,11 +172,11 @@ VIEWS['ent-formal'] = () => {
   h += `<div class="fieldset"><div class="field"><label>제조·공정 요약 <span class="req">*</span></label><textarea class="in" id="fa-process"></textarea></div>`;
   h += `<div class="field"><label>할랄 관리 체계 <span class="req">*</span></label><textarea class="in" id="fa-mgmt"></textarea></div>`;
   h += `<div class="field"><label>비할랄 제품 취급 <input type="checkbox" id="fa-nonhalal"></label><textarea class="in" id="fa-nonhalal-desc" placeholder="비할랄 취급 내용"></textarea></div>`;
-  h += `<div class="field"><label>희망 심사 시기</label><input class="in" id="fa-period"></div>`;
+  h += `<div class="field"><label>${t('intake.field.preferred_audit_period')} <span class="req">*</span></label><input class="in" id="fa-period" required></div>`;
   h += `<div class="field"><label>판매처</label><input class="in" id="fa-sales"></div>`;
   h += `<div class="field"><label><input type="checkbox" id="fa-pledge"> 신청 내용이 사실이며 할랄 기준을 준수할 것을 서약합니다 <span class="req">*</span></label></div>`;
   h += `<div class="field"><label>대표자 성명 <span class="req">*</span></label><input class="in" id="fa-signer"></div>`;
-  h += `<div class="field"><label>서명</label><canvas id="fa-pad" width="420" height="140" style="border:1px solid var(--line);max-width:100%"></canvas><button class="btn btn-sm" onclick="App.faPadClear()">지우기</button></div>`;
+  h += `<div class="field"><label>${t('formal.signature')} <span class="req">*</span></label><canvas id="fa-pad" width="420" height="140" style="border:1px solid var(--line);max-width:100%"></canvas><button class="btn btn-sm" onclick="App.faPadClear()">지우기</button></div>`;
   h += `<p class="inline-msg" id="fa-msg"></p>`;
   h += `<button class="btn btn-primary" onclick="once(this, ()=>App.faSubmit('${jsq(cid)}'))">정식 인증 신청서 제출</button>`;
   h += `</div></section>`;

@@ -204,4 +204,5 @@ def compute_step8(db, c):
     return {"step": step, "step_label": STEP8_LABELS[step],
             "done": done, "closed": closed, "closed_status": st if closed else None,
             "hold": hold, "owner": owner,
+            "next_action": "컨설턴트 경로 확정 대기" if st == "pathway_determination" else None,
             "eligibility": el, "formal": fm}
