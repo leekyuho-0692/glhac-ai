@@ -138,5 +138,21 @@ def _parse_biz_doc(text):
             out[key] = value
     if not out.get("address") and head_office_address:
         out["address"] = head_office_address
+    # Standard OSS/NIB labels supplement only fields the legacy parser missed.
+    # Keep existing Indonesian and Korean results (including their precedence).
+    nib_labels = {
+        "company_name": r"Nama\s+(?:Pelaku\s+Usaha|Perusahaan|Badan\s+Usaha)",
+        "address": r"Alamat(?:\s+Kantor)?",
+        "responsible_person": r"Penanggung\s+Jawab",
+    }
+    next_label = "|".join([*nib_labels.values(), r"Nama\s+Pimpinan", r"Alamat\s+(?:Perusahaan|Pabrik)",
+                           r"Nomor\s+Induk\s+Berusaha", r"NIB", r"KBLI"])
+    for key, label in nib_labels.items():
+        if out.get(key):
+            continue
+        match = re.search(r"\b(?:" + label + r")[ \t]*[:：][ \t]*([^\r\n]{1,160}?)"
+                          r"(?=\s*(?:[/|]\s*)?(?:" + next_label + r")\s*[:：]|\r?\n|$)", t, re.I)
+        if match and (value := match[1].strip(" :：·|/\t")):
+            out[key] = value
     return out
 

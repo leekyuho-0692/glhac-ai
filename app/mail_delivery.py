@@ -15,15 +15,16 @@ def settings():
     return host, sender
 
 
-def send(recipient, subject, text, markup, png=None):
+def send(recipient, subject, text, markup=None, png=None, *, subject_prefix="[GL-HAC] "):
     host, sender = settings()
     message = EmailMessage()
-    message["Subject"] = "[GL-HAC] " + subject
+    message["Subject"] = subject_prefix + subject
     message["From"] = sender
     message["To"] = recipient
     message.set_content(text)
-    message.add_alternative(markup, subtype="html")
-    if png:
+    if markup is not None:
+        message.add_alternative(markup, subtype="html")
+    if png and markup is not None:
         message.get_payload()[-1].add_related(
             png, maintype="image", subtype="png", cid="<sales-qr>",
             filename="glhac-sales-qr.png", disposition="inline")

@@ -11,11 +11,12 @@
     const key = states.includes(status) ? status : 'in_review';
     const applicant = role === 'applicant';
     const final = ['ready', 'supplement', 'reject'].includes(key);
+    const needsIntake = detail.intake_check?.ok === false;
     return {key, final, showDraft: role === 'auditor' || role === 'admin',
-      waiting: applicant && key === 'in_review' && !detail.draft_outdated,
+      waiting: applicant && key === 'in_review' && !detail.draft_outdated && !needsIntake,
       canUpload: applicant && (['draft_pending', 'supplement'].includes(key) ||
-        key === 'in_review' && detail.draft_outdated === true),
-      submitKey: key === 'supplement' || detail.draft_outdated ? 'resubmit' : 'submit', canDownload: final};
+        key === 'in_review' && (detail.draft_outdated === true || needsIntake)),
+      submitKey: key === 'supplement' || detail.draft_outdated || needsIntake ? 'resubmit' : 'submit', canDownload: final};
   }
   function analysisPending(docs) {
     return docs.some(d => d.analysis_pending === true || d.autoparse_queued === true ||

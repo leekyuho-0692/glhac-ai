@@ -1,5 +1,6 @@
 """Admin assignees and legacy notification recipients, rows, ordering and limits."""
 from datetime import datetime, timedelta
+import os
 
 import pytest
 from fastapi import FastAPI
@@ -179,12 +180,18 @@ def test_package_gap_rows_and_legacy_deduplication(db, uid):
     db.commit()
     rows = db.query(models.Notification).order_by(models.Notification.created_at).all()
     role = "operator" if uid is None else uid
-    assert [n.role for n in rows] == [role, "consultant", "applicant"]
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        assert rows == [] and chk["gaps"]
+        assert m._notify_package_gaps(db, c, force=True) == chk
+        assert db.query(models.Notification).count() == 0
+        return
+    applicant = ["applicant"]
+    assert [n.role for n in rows] == [role, "consultant", *applicant]
     gaps = ["company", "product", "material", "factory"]
     expected_payload = {"gaps": gaps, "unprocessed": 0, "auditor_id": uid}
     if uid == "admin":
         expected_payload["recipient_user_id"] = uid
-    assert [n.payload for n in rows] == [expected_payload, None, None]
+    assert [n.payload for n in rows] == [expected_payload, None] + [None] * len(applicant)
     assert chk["gaps"] == gaps
     for n in rows:
         assert (n.org_id, n.case_id, n.event_type, n.channels, n.status, n.read) == (
@@ -193,11 +200,11 @@ def test_package_gap_rows_and_legacy_deduplication(db, uid):
         assert n.body == ("업체·제품·성분·공장은 한 묶음입니다. 올라온 서류에서 찾지 못했거나 판독되지 않은 항목이 있어 "
                           "수기 확인·입력이 필요합니다.")
     assert m._notify_package_gaps(db, c) == chk
-    assert db.query(models.Notification).count() == 3
+    assert db.query(models.Notification).count() == 2 + len(applicant)
     if uid:
         assert m._notify_staff_user(db, rows[0]).user_id == uid
     for viewer in ("auditor", "peer", "admin", "aaa-admin", "applicant", "consultant", "operator"):
-        expected = int(viewer in ("applicant", "consultant", uid or "operator"))
+        expected = int(viewer in (*applicant, "consultant", uid or "operator"))
         assert len(m._my_notifs(db, actor(db, viewer))) == expected
 
 

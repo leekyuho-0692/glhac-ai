@@ -8,6 +8,7 @@
     loading: false};
   const t = key => (state.dictionary[state.lang] || {})[key] || key;
   const companyName = c => c.company_name_pending ? t('company_pending') : c.company_name || t('company_pending');
+  const detailPath = id => '/pe/cases/' + encodeURIComponent(id) + '?lang=' + state.lang;
   const locked = () => !!state.uploadTask || state.submitting || state.loading;
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -86,9 +87,10 @@
     for (const lang of ['ko', 'en', 'id']) {
       const option = el('option', lang.toUpperCase()); option.value = lang; language.append(option);
     }
-    language.value = state.lang;
-    language.addEventListener('change', () => {
-      state.lang = language.value; localStorage.setItem('pe.lang', state.lang); message(''); render();
+    language.value = state.lang; language.disabled = locked();
+    language.addEventListener('change', async () => {
+      state.lang = language.value; localStorage.setItem('pe.lang', state.lang); message('');
+      try {if (state.selected) await reloadCase(); else render();} catch (error) {showError(error);}
     });
     actions.append(language);
     if (state.user) {
@@ -160,11 +162,11 @@
     });
   }
   async function openCase(id) {
-    state.selected = await json('/pe/cases/' + encodeURIComponent(id));
+    state.selected = await json(detailPath(id));
     state.uploads = []; state.editor = null; message(''); render();
   }
   async function reloadCase() {
-    if (state.selected) state.selected = await json('/pe/cases/' + encodeURIComponent(state.selected.case_id));
+    if (state.selected) state.selected = await json(detailPath(state.selected.case_id));
     render();
   }
   async function download(path, filename, preview = false) {
@@ -181,6 +183,7 @@
       state.selected = null; state.editor = null; await loadList();
     }, '', locked()), button('refresh', reloadCase, '', locked()), badge(c.status)); main.append(top);
     main.append(el('h1', companyName(c)));
+    if (c.intake_check) intakeCheckView(c, main);
     if (view.waiting) main.append(notice(t('waiting')));
     if (c.draft_outdated) main.append(notice(t(state.user.role === 'applicant' ? 'resubmit_changed' : 'awaiting_resubmission'), true));
     if (c.status === 'reject') main.append(notice(t('rejected_hint')));
@@ -190,8 +193,8 @@
     for (const d of c.documents) {
       const row = el('div', null, 'file'); row.append(el('span', d.filename));
       if (d.has_file) row.append(button('preview', () => download('/documents/' + encodeURIComponent(d.document_id) + '/file', d.filename, true)));
-      row.append(el('small', t('uploaded') + ' · ' + (d.analysis_pending ? t('analysis') :
-        d.recognized ? PE.docLabel(d.doc_type, (state.config.doc_types || {})[state.lang] || {}, t('other')) + ' · ' + t('recognized') : t('unrecognized')), 'muted'));
+      row.append(el('small', t('uploaded') + ' · ' +
+        PE.docLabel(d.doc_type, (state.config.doc_types || {})[state.lang] || {}, t('other')) + ' · ' + documentStatus(d), 'muted'));
       files.append(row);
     }
     main.append(files);
@@ -206,6 +209,54 @@
       }
       main.append(history);
     }
+  }
+  function intakeCheckView(c, parent) {
+    const check = c.intake_check, card = el('section', null, 'card intake-check');
+    card.append(el('h2', t('intake_title')), notice(t(check.ok ? 'intake_received' : 'intake_supplement'), !check.ok));
+    const status = c.intake_notice?.status;
+    const statusKey = ['sent', 'failed', 'skipped_no_smtp', 'skipped_no_email', 'skipped_finalized'].includes(status)
+      ? status : 'pending';
+    const finalizedReason = {ko: '이메일 미발송(심사 확정)', en: 'Email not sent (review finalized)',
+      id: 'Email tidak terkirim (penilaian sudah final)'};
+    card.append(notice(statusKey === 'skipped_finalized' ? finalizedReason[state.lang] : t('intake_notice_' + statusKey),
+      statusKey !== 'sent' && statusKey !== 'pending'));
+    if (status === 'sent' && state.user.role !== 'applicant') {
+      card.append(el('p', t('intake_reviewer_sent').replace('{count}', c.intake_notice.action_count)));
+    }
+    if (['admin', 'auditor'].includes(state.user.role) && !c.result &&
+        ['failed', 'skipped_no_smtp', 'skipped_no_email'].includes(status)) {
+      card.append(button('intake_notice_resend', async () => {
+        if (locked()) return;
+        state.loading = true; render();
+        try {
+          await json('/pe/cases/' + encodeURIComponent(c.case_id) + '/intake-notice/resend', 'POST');
+          await reloadCase();
+        } finally {state.loading = false; render();}
+      }, '', locked()));
+    }
+    function rows(title, values, ordered = false) {
+      card.append(el('h3', t(title)));
+      const list = el(ordered ? 'ol' : 'ul');
+      for (const value of values) list.append(el('li', value));
+      if (!values.length) list.append(el('li', t('intake_none')));
+      card.append(list);
+    }
+    rows('files', check.documents.map(d => d.filename + ' · ' + d.label + ' · ' + d.status_label));
+    rows('intake_company', [
+      ...check.company.filled.map(row => row.label + ': ' + row.value + ' · ' + t('intake_filled')),
+      ...check.company.empty.map(row => row.label + ' · ' + t('intake_empty'))]);
+    rows('intake_registered', check.materials.registered.map(row => row.name + ' · ' + (row.certificate_linked
+      ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
+      : t('intake_reason_certificate_missing'))));
+    rows('intake_confirmation', check.materials.needs_confirmation.map(row =>
+      (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' + row.reasons.join(' · ')));
+    if (check.materials.reviewer_confirmation_count) {
+      card.append(el('p', t('intake_reviewer_values').replace('{count}', check.materials.reviewer_confirmation_count)));
+    }
+    rows('intake_missing', check.missing.map(row => row.label));
+    rows('intake_actions', check.actions.map(row => row.text), true);
+    if (!check.ok) card.append(notice(t('intake_resubmit')));
+    parent.append(card);
   }
   function itemsView(parent, items) {
     const list = el('ul');
@@ -223,6 +274,9 @@
     if ((result.doc_request_items || []).length) {card.append(el('h3', t('doc_requests'))); itemsView(card, result.doc_request_items);}
     parent.append(card);
   }
+  function documentStatus(doc) {
+    return doc.status_label || t(doc.analysis_pending ? 'analysis' : doc.recognized ? 'recognized' : 'unrecognized');
+  }
   function checklistView(parent) {
     const c = state.selected, card = el('section', null, 'card document-checklist');
     card.append(el('h2', t('document_checklist')));
@@ -230,7 +284,7 @@
     for (const type of c.required_doc_types || []) {
       const docs = c.documents.filter(d => d.doc_type === type);
       const status = !docs.length ? t('not_uploaded') : t('uploaded') + ' · ' +
-        (docs.some(d => d.recognized) ? t('recognized') : docs.some(d => d.analysis_pending) ? t('analysis') : t('unrecognized'));
+        [...new Set(docs.map(documentStatus))].join(' / ');
       const row = el('li');
       row.append(el('strong', PE.docLabel(type, labels, t('other'))), el('span', t('required'), 'badge'), el('span', status));
       list.append(row);
@@ -328,13 +382,12 @@
     }); render();
   }
   async function waitAnalysis() {
-    const end = Date.now() + 30 * 60 * 1000, cid = encodeURIComponent(state.selected.case_id);
+    const end = Date.now() + 30 * 60 * 1000;
     while (Date.now() < end) {
-      const docs = await json('/cases/' + cid + '/documents?lang=' + state.lang);
-      const c = await json('/pe/cases/' + cid); // Also includes verification queue state.
-      if (!PE.analysisPending(docs) && !c.analysis_pending) return;
+      const c = await json(detailPath(state.selected.case_id)); // Also includes verification queue state.
+      if (!c.analysis_pending) return;
       if ($('analysis-status')) $('analysis-status').textContent = t('analysis') + ' · ' +
-        docs.filter(d => !PE.analysisPending([d])).length + '/' + docs.length;
+        c.documents.filter(d => !d.analysis_pending).length + '/' + c.documents.length;
       await new Promise(resolve => setTimeout(resolve, 2500));
     }
     throw codeError('TIMEOUT');
@@ -349,10 +402,11 @@
       // Server remains authoritative if verification starts between polling and submission.
       for (let attempt = 0; attempt < 3; attempt++) {
         await waitAnalysis();
-        try {await json('/pe/cases/' + cid + '/submit', 'POST', {}); break;}
+        try {await json('/pe/cases/' + cid + '/submit', 'POST', {lang: state.lang}); break;}
         catch (error) {if (error.code !== 'ANALYSIS_IN_PROGRESS' || attempt === 2) throw error;}
       }
-      state.uploads = []; await reloadCase(); message(t('waiting'));
+      state.uploads = []; await reloadCase();
+      message(t(state.selected.intake_check?.ok === false ? 'intake_resubmit' : 'waiting'));
     } catch (error) {showError(error);} finally {state.submitting = false; render();}
   }
   function reviewerView(parent) {
@@ -476,13 +530,20 @@
     }
     if (state.user && ['applicant', 'auditor', 'admin'].includes(state.user.role)) await loadList(); else render();
     setInterval(async () => {
-      if (!state.user || state.user.role !== 'applicant' || !state.selected || locked() ||
-          (state.selected.status !== 'in_review' && !state.selected.analysis_pending)) return;
+      if (!state.user || !state.selected || locked()) return;
+      const applicantPending = state.user.role === 'applicant' &&
+        (state.selected.status === 'in_review' || state.selected.analysis_pending);
+      const reviewerPending = ['auditor', 'admin'].includes(state.user.role) && state.selected.intake_check &&
+        !state.selected.result && (!state.selected.intake_notice ||
+          ['queued', 'sending'].includes(state.selected.intake_notice.status));
+      if (!applicantPending && !reviewerPending) return;
       try {
-        const id = state.selected.case_id, updated = await json('/pe/cases/' + encodeURIComponent(id));
+        const id = state.selected.case_id, updated = await json(detailPath(id));
         if (!locked() && state.selected?.case_id === id && (state.selected.analysis_pending ||
             state.selected.status !== updated.status || state.selected.company_name !== updated.company_name ||
-            state.selected.draft_outdated !== updated.draft_outdated)) {
+            state.selected.draft_outdated !== updated.draft_outdated ||
+            state.selected.intake_notice?.status !== updated.intake_notice?.status ||
+            state.selected.intake_notice?.event_id !== updated.intake_notice?.event_id)) {
           state.selected = updated; render();
         }
       } catch (error) {showError(error);}

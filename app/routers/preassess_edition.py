@@ -8,21 +8,25 @@ import hashlib
 import json
 import os
 import re
-from datetime import datetime, timezone
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import literal_column
+from typing import Literal
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import get_route_path
 
-from .. import main as _m
+from .. import main as _m, mail_delivery
 
 
 def enabled():
@@ -211,7 +215,7 @@ def _report_zone():
 def _settings(db):
     lang = os.environ.get("GLHAC_PE_DEFAULT_LANG", "ko")
     return {"edition": "preassess",
-            "org_name": os.environ.get("GLHAC_PE_ORG_NAME") or "Halal Pre-Assessment",
+            "org_name": (os.environ.get("GLHAC_PE_ORG_NAME") or "").strip() or "Halal Pre-Assessment",
             "logo_url": os.environ.get("GLHAC_PE_LOGO_URL") or None,
             "default_lang": lang if lang in ("ko", "en", "id") else "ko",
             "timezone": _report_zone().key,
@@ -253,6 +257,7 @@ def startup_warning():
         with _m.SessionLocal() as db:
             if _reviewer(db) is None:
                 _m.log.warning("PE_REVIEWER_NOT_CONFIGURED: GLHAC_PE_REVIEWER must name an existing auditor or admin")
+        _start_intake_notice_reaper()
 
 
 def install(app):
@@ -263,8 +268,20 @@ def install(app):
 
 
 def _latest(db, case_id, action):
+    if action == "pe.draft":
+        drafts = _drafts(db, case_id)
+        return drafts[-1] if drafts else None
     return (db.query(_m.models.WorkflowEvent).filter_by(case_id=case_id, action=action)
             .order_by(_m.models.WorkflowEvent.created_at.desc(), _m.models.WorkflowEvent.event_id.desc()).first())
+
+
+def _drafts(db, case_id):
+    drafts = (db.query(_m.models.WorkflowEvent).filter_by(case_id=case_id, action="pe.draft")
+              .order_by(_m.models.WorkflowEvent.created_at, _m.models.WorkflowEvent.event_id).all())
+    # Existing drafts retain their historical order. New submissions get an
+    # explicit sequence under the case lock, including when the clock is fixed.
+    return sorted(drafts, key=lambda event: (bool((event.payload or {}).get("draft_sequence")),
+                  (event.payload or {}).get("draft_sequence", 0), event.created_at, event.event_id))
 
 
 def guard_submission(db, case_id, *, locked=False):
@@ -281,8 +298,17 @@ def _documents(db, case_id):
             .order_by(_m.models.DocumentAsset.created_at, _m.models.DocumentAsset.document_id).all())
 
 
+_ATTACHMENT_STATUSES = {**dict.fromkeys((".mp4", ".mov", ".webm", ".m4v"), "attached"),
+                        **dict.fromkeys((".hwp", ".doc", ".xls"), "unsupported")}
+
+
+def attachment_status(filename):
+    return _ATTACHMENT_STATUSES.get(Path(filename or "").suffix.lower())
+
+
 def _busy(docs):
     # NULL confidence also covers queue overflow / disabled / other worker processes.
+    docs = [d for d in docs if not attachment_status(d.filename)]
     return _m._problem_documents_busy(docs) or any(
         d.confidence is None and not (d.fields or {}).get("_ocr_error") for d in docs)
 
@@ -292,17 +318,13 @@ def _revision(db, case_id, docs):
     value = {"documents": [[d.document_id, d.row_version, d.file_hash, d.confidence, d.fields]
                            for d in docs],
              "materials": sorted([[m.material_id, m.name, m.screen_result, m.screen_status,
-                                    m.evidence_provided, m.source_known, m.source, m.cert] for m in materials]),
+                                    m.evidence_provided, m.source_known, m.source, m.cert, m.cert_no] for m in materials]),
              "quant": _m._quant_blockers(db, case_id)}
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
-def _build_draft(db, c, docs):
-    """Read the existing deterministic intake/material/measurement verdicts only.
-
-    The mock report's HPAS seeding and mock-audit sections do not belong here.
-    In particular, pending/suspect extraction candidates are retained verbatim.
-    """
+def _intake_sources(db, c, docs):
+    """Shared stored intake facts; retain candidates without deciding eligibility."""
     aggregate = _m.aggregate_document_fields(docs)
     pending = [dict(item) for item in _m._pending_extractions(db, c.case_id)
                if item.get("kind") == "material_names"]
@@ -353,12 +375,37 @@ def _build_draft(db, c, docs):
             for item in pending:
                 if (item.get("document_id"), item.get("value")) == (doc.document_id, number) and not item.get("suspect"):
                     item["suspect"] = "certificate"
+    materials = _m.sm.materials(db, c.case_id)
+    certificate_links = {(link.document_id, link.material_id) for link in
+                         db.query(_m.models.MaterialEvidenceLink).filter_by(case_id=c.case_id)}
+    # Both views use the same receipt facts: table mentions, stored numbers and
+    # explicit document links. None of these establish certificate validity.
+    for material in sorted(materials, key=lambda m: (m.name, m.material_id)):
+        numbers = certificate_numbers.setdefault(_m.intake._norm_key(material.name), [])
+        linked_numbers = [material.cert_no]
+        for doc in docs:
+            if doc.doc_type == "halal_certificate" and (doc.material_id == material.material_id or
+                    (doc.document_id, material.material_id) in certificate_links):
+                linked_numbers.append((doc.fields or {}).get("cert_no") or (doc.fields or {}).get("certificate_no"))
+        for number in linked_numbers:
+            if (isinstance(number, str) and number.strip() and
+                    _m.intake._material_suspicion(number).get("suspect") != "empty" and number.strip() not in numbers):
+                numbers.append(number.strip())
     for item in pending:
         numbers = certificate_numbers.get(_m.intake._norm_key(str(item.get("value") or "")), [])
         if numbers and not item.get("suspect"):
             item.update(certificate_numbers=numbers, risk_reasons=["cert_number_present"])
     pending.sort(key=lambda item: (str(item.get("document_id", "")), str(item.get("value", ""))))
-    materials = _m.sm.materials(db, c.case_id)
+    return {"docs": docs, "aggregate": aggregate, "pending": pending,
+            "certificate_numbers": certificate_numbers, "materials": materials,
+            "certificate_links": certificate_links}
+
+
+def _build_draft(db, c, docs, *, sources=None):
+    """Read existing deterministic verdicts; keep all conclusions staff-only."""
+    sources = sources or _intake_sources(db, c, docs)
+    aggregate, pending = sources["aggregate"], sources["pending"]
+    certificate_numbers, materials = sources["certificate_numbers"], sources["materials"]
     material_rows = [{"material_id": m.material_id, "name": m.name,
                       "screen_result": m.screen_result, "screen_status": m.screen_status,
                       "evidence_provided": bool(m.evidence_provided),
@@ -379,6 +426,14 @@ def _build_draft(db, c, docs):
     reasons = []
     doc_issues = []
     for doc in docs:
+        status = attachment_status(doc.filename)
+        if status == "attached":
+            continue
+        if status == "unsupported":
+            doc_issues.append({**_ground("documents", "UNSUPPORTED_FORMAT", "intake_action_unsupported",
+                                        filename=doc.filename), "document_id": doc.document_id,
+                               "filename": doc.filename})
+            continue
         for issue in _m._problem_document_reasons(doc):
             reason = {"section": "documents", "code": issue["code"],
                       "document_id": doc.document_id, "filename": doc.filename,
@@ -407,12 +462,16 @@ def _build_draft(db, c, docs):
         for step in _m.intake._normalise_names((d.fields or {}).get("process_steps"))
         if (clean := " · ".join(part.strip() for part in step.split("|") if part.strip()))))
     process_docs = [d.document_id for d in docs if d.doc_type == "process_flow"]
-    process_ok = bool(process_docs and process_steps) and not any(
+    process_attached = any(d.doc_type == "process_flow" and attachment_status(d.filename) == "attached"
+                           for d in docs)
+    process_ok = bool(process_docs and (process_steps or process_attached)) and not any(
         r["document_id"] in process_docs for r in doc_issues)
     if not process_ok:
         reasons.append(_ground("process", "PROCESS_REVIEW", "process_review"))
-    else:
+    elif process_steps:
         reasons.append(_ground("process", "PROCESS_EXTRACTED", "process_extracted", count=len(process_steps)))
+    else:
+        reasons.append(_ground("process", "PROCESS_ATTACHED", "intake_doc_attached"))
     verdicts = {"documents": "supplement" if doc_issues or registration_missing else "ready",
                 "materials": material_verdict, "process": "ready" if process_ok else "supplement"}
     sections = {key: {"verdict": verdicts[key], "ok": verdicts[key] == "ready", "note": "",
@@ -431,6 +490,326 @@ def _build_draft(db, c, docs):
             "extracted_material_names": aggregate.get("materials", [])}
 
 
+def _intake_lang(lang=None):
+    lang = lang or os.environ.get("GLHAC_PE_DEFAULT_LANG", "ko")
+    return lang if lang in ("ko", "en", "id") else "ko"
+
+
+def _document_data(doc, lang):
+    """One reading status for the checklist, file list, receipt and email."""
+    tr = _dictionary()[_intake_lang(lang)]
+    status = attachment_status(doc.filename)
+    if not status:
+        text = doc.text_full if doc.text_full is not None else doc.text_excerpt
+        if _busy([doc]):
+            status = "pending"
+        elif (doc.fields or {}).get("_ocr_error") or not (text or "").strip():
+            status = "unreadable"
+        else:
+            status = ("recognized" if doc.doc_type in _m.intake.DOC_TYPES_ALL and doc.doc_type != "other"
+                      else "unrecognized")
+    return {"document_id": doc.document_id, "filename": doc.filename, "doc_type": doc.doc_type,
+            "label": _doc_label(doc.doc_type, _intake_lang(lang)) or tr["other"],
+            "status": status, "status_label": tr["intake_doc_" + status]}
+
+
+def _intake_check(db, c, lang, *, sources=None):
+    """Public receipt facts only. Never consume draft/halal/measurement verdicts."""
+    lang = _intake_lang(lang)
+    tr = _dictionary()[lang]
+    sources = sources or _intake_sources(db, c, _documents(db, c.case_id))
+    docs, actions = sources["docs"], []
+    document_rows = [_document_data(doc, lang) for doc in docs]
+    for row in document_rows:
+        status = row["status"]
+        if status in ("unreadable", "unrecognized", "unsupported"):
+            actions.append({"code": "document_" + status, "document_id": row["document_id"],
+                            "text": tr["intake_action_" + status].format(filename=row["filename"])})
+    company = {"filled": [], "empty": []}
+    # Report only persisted applicant fields, never unaccepted supplier/extraction candidates.
+    for key in ("company_name", "nib", "responsible_person", "email", "phone", "office_phone", "address",
+                "factory_reg_no", "factory_address"):
+        value = (c.profile_ext or {}).get(key) if key == "office_phone" else getattr(c, key)
+        if key == "company_name" and company_name_pending(value):
+            value = None
+        filled = bool(value and str(value).strip())
+        company["filled" if filled else "empty"].append(
+            {"field": key, "label": tr["intake_field_" + key], "value": value if filled else None})
+    registered, confirmation, reviewer_values = {}, {}, set()
+    norm = _m.intake._norm_key
+
+    def material_row(name):
+        numbers = list(sources["certificate_numbers"].get(norm(name), []))
+        return {"name": name.strip(), "certificate_linked": bool(numbers), "certificate_numbers": numbers}
+
+    # Deduplicate only the public projection. Staff sources retain every value
+    # and its document, including suspicious and empty candidates.
+    for material in sorted(sources["materials"], key=lambda m: (m.name, m.material_id)):
+        key = norm(material.name)
+        if _m.intake._material_suspicion(material.name):
+            reviewer_values.add(key)
+            continue
+        registered.setdefault(key, {"material_id": material.material_id, **material_row(material.name)})
+    for candidate in sources["pending"]:
+        name = candidate.get("value")
+        key = norm(str(name or ""))
+        if candidate.get("suspect") or _m.intake._material_suspicion(name):
+            reviewer_values.add(key)
+            continue
+        if key in registered or key in confirmation:
+            continue
+        row = material_row(name)
+        codes = ["name_confirmation"] + ([] if row["certificate_linked"] else ["certificate_missing"])
+        confirmation[key] = {**row, "reason_codes": codes, "reasons": [tr["intake_reason_" + code] for code in codes]}
+    registered = [registered[key] for key in sorted(registered)]
+    confirmation = [confirmation[key] for key in sorted(confirmation)]
+    if confirmation:
+        actions.append({"code": "material_confirmation", "text": tr["intake_action_material_names"].format(
+            names=", ".join(row["name"] for row in confirmation))})
+    certificate_missing = [row["name"] for row in [*registered, *confirmation] if not row["certificate_linked"]]
+    if certificate_missing:
+        actions.append({"code": "material_evidence", "text": tr["intake_action_certificates"].format(
+            names=", ".join(certificate_missing))})
+    uploaded = {d.doc_type for d in docs}
+    missing = [{"doc_type": kind, "label": _doc_label(kind, lang)}
+               for kind in _required_doc_types(c) if kind not in uploaded]
+    actions = [{"code": "missing_document", "doc_type": row["doc_type"],
+                "text": tr["intake_action_missing"].format(label=row["label"])} for row in missing] + actions
+    return {"lang": lang, "documents": document_rows, "company": company,
+            "materials": {"registered": registered, "needs_confirmation": confirmation,
+                          "reviewer_confirmation_count": len(reviewer_values)},
+            "missing": missing, "actions": actions, "ok": not actions}
+
+
+def _intake_mail(case_id, check):
+    tr = _dictionary()[check["lang"]]
+    agency = (os.environ.get("GLHAC_PE_ORG_NAME") or "").strip() or "Halal Pre-Assessment"
+    # Header values cannot contain line breaks. Body is text/plain, including filenames.
+    subject = tr["intake_mail_subject"].format(agency=" ".join(agency.splitlines()), case_id=case_id)
+    lines = [tr["intake_title"], tr["intake_case_number"].format(case_id=case_id), "",
+             tr["intake_received" if check["ok"] else "intake_supplement"]]
+    if check["actions"]:
+        lines.extend(f"{i}. {action['text']}" for i, action in enumerate(check["actions"], 1))
+        lines.extend(["", tr["intake_resubmit"]])
+        url = os.environ.get("GLHAC_PE_PUBLIC_URL", "").strip()
+        if url:
+            lines.append(tr["intake_access"].format(url=url))
+    lines.extend(["", tr["files"]])
+    lines.extend(f"- {row['filename']} · {row['label']} · {row['status_label']}" for row in check["documents"])
+    lines.extend(["", tr["intake_registered"]])
+    for row in check["materials"]["registered"]:
+        certificate = (tr["intake_certificate_linked"].format(numbers=", ".join(row["certificate_numbers"]))
+                       if row["certificate_linked"] else tr["intake_reason_certificate_missing"])
+        lines.append(f"- {row['name']} · {certificate}")
+    if not check["materials"]["registered"]:
+        lines.append(tr["intake_none"])
+    if count := check["materials"].get("reviewer_confirmation_count"):
+        lines.extend(["", tr["intake_reviewer_values"].format(count=count)])
+    return subject, "\n".join(lines)
+
+
+def _notice_events(db, case_id):
+    query = db.query(_m.models.WorkflowEvent).filter_by(case_id=case_id, action="pe.intake_notice")
+    if db.get_bind().dialect.name == "sqlite":
+        # rowid also orders legacy events that predate notice_seq (SQLite 3.26).
+        return query.order_by(_m.models.WorkflowEvent.created_at.desc(),
+                              literal_column("workflow_event.rowid").desc()).all()
+    return sorted(query.all(), key=lambda e: (e.created_at, (e.payload or {}).get("notice_seq", 0)),
+                  reverse=True)
+
+
+def _latest_notice(notices, draft_id):
+    return next((event for event in notices if (event.payload or {}).get("pe_draft_id") == draft_id), None)
+
+
+def _record_intake_notice(db, c, payload, actor_id):
+    # All callers hold the case lock. Sequence is the non-SQLite tie breaker.
+    notices = _notice_events(db, c.case_id)
+    seq = max([len(notices), *[(e.payload or {}).get("notice_seq", 0) for e in notices]]) + 1
+    return _m.sm.record_event(db, c, c.status, c.status, "pe.intake_notice", "system", actor_id,
+                              {**payload, "notice_seq": seq})
+
+
+def _queue_intake_notice(db, c, draft, check, actor_id):
+    _record_intake_notice(db, c, {"status": "queued", "pe_draft_id": draft.event_id,
+        "lang": check["lang"], "ok": check["ok"], "action_count": len(check["actions"]),
+        "attempts": 0}, actor_id)
+
+
+def _notice_claimable(payload, now):
+    return (not payload or payload.get("status") == "queued" or
+            (payload.get("status") == "sending" and payload.get("lease_until", 0) <= now))
+
+
+def _deliver_intake_notice(case_id):
+    """Claim the latest draft, send outside the lock, then finish only that attempt."""
+    if not enabled():
+        return
+    try:
+        with _m.SessionLocal() as db:
+            c = _m._lock_case(db, case_id)
+            draft = _latest(db, case_id, "pe.draft")
+            if not draft:
+                return
+            draft_id = draft.event_id
+            notices = _notice_events(db, case_id)
+            event = _latest_notice(notices, draft_id)
+            actor_id = event.actor_id if event else draft.actor_id
+            current = (event.payload or {}) if event else {}
+            now = datetime.now(timezone.utc).timestamp()
+            if not _notice_claimable(current, now):
+                return
+            lang = _intake_lang(current.get("lang") or
+                               (draft.payload or {}).get("intake_delivery", {}).get("lang"))
+            payload = {"pe_draft_id": draft_id, "lang": lang, "attempts": current.get("attempts", 0)}
+            if _current_result(db, case_id, draft):
+                _record_intake_notice(db, c, {**current, **payload, "status": "skipped_finalized"}, actor_id)
+                db.commit()
+                return
+            check = ((draft.payload or {}).get("intake_checks") or {}).get(lang)
+            if not check:
+                return
+            org = db.get(_m.models.Org, c.org_id)
+            recipient = ((org.profile_ext or {}).get("company_email") or "").strip() if org else ""
+            subject, text = _intake_mail(case_id, check)
+            digest = hashlib.sha256(json.dumps([recipient, lang, subject, text],
+                ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            payload.update(to=recipient, ok=check["ok"], action_count=len(check["actions"]), content_hash=digest)
+            final = next((e.payload or {} for e in notices if
+                (e.payload or {}).get("status") in ("sent", "failed") or
+                (e.payload or {}).get("status", "").startswith("skipped_")), {})
+            if final.get("status") == "sent" and final.get("content_hash") == digest and final.get("to") == recipient:
+                payload.update(status="sent", deduplicated=True)
+            elif payload["attempts"] >= 3:
+                payload.update(status="failed", reason="retry_exhausted")
+            elif not recipient:
+                payload.update(status="skipped_no_email")
+            else:
+                try:
+                    mail_delivery.settings()
+                except HTTPException:
+                    payload.update(status="skipped_no_smtp")
+                except Exception:
+                    payload.update(status="failed")
+                    _m.log.exception("PE_INTAKE_NOTICE_SETTINGS_FAILED case=%s", case_id)
+                else:
+                    payload.update(status="sending", attempt_id=_m.models.uid(),
+                                   attempts=payload["attempts"] + 1, lease_until=now + 120)
+            _record_intake_notice(db, c, payload, actor_id)
+            db.commit()
+        if payload["status"] != "sending":
+            return
+        try:
+            mail_delivery.send(recipient, subject, text, None, subject_prefix="")
+            status = "sent"
+        except Exception:
+            status = "failed"
+            _m.log.exception("PE_INTAKE_NOTICE_SEND_FAILED case=%s", case_id)
+        for retry in range(3):
+            try:
+                with _m.SessionLocal() as db:
+                    c = _m._lock_case(db, case_id)
+                    draft = _latest(db, case_id, "pe.draft")
+                    if not draft or draft.event_id != draft_id:
+                        return  # Superseded: never write to an older draft.
+                    event = _latest_notice(_notice_events(db, case_id), draft_id)
+                    current = (event.payload or {}) if event else {}
+                    if current.get("status") != "sending" or current.get("attempt_id") != payload["attempt_id"]:
+                        return
+                    result = {**payload, "status": status}
+                    if status == "failed" and payload["attempts"] >= 3:
+                        result["reason"] = "retry_exhausted"
+                    _record_intake_notice(db, c, result, actor_id)
+                    db.commit()
+                return
+            except Exception:
+                if retry == 2:
+                    raise
+                time.sleep(0.5)
+    except Exception:
+        _m.log.exception("PE_INTAKE_NOTICE_FAILED case=%s", case_id)
+
+
+def _reap_intake_notices():
+    """One bounded pass; only recent, unfinished latest drafts are eligible."""
+    if not enabled():
+        return
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=7)).replace(tzinfo=None)
+    try:
+        with _m.SessionLocal() as db:
+            case_ids = [row[0] for row in db.query(_m.models.WorkflowEvent.case_id)
+                        .filter(_m.models.WorkflowEvent.action == "pe.draft",
+                                _m.models.WorkflowEvent.created_at >= cutoff)
+                        .distinct().order_by(_m.models.WorkflowEvent.case_id)]
+        handled = 0
+        for case_id in case_ids:
+            try:
+                with _m.SessionLocal() as db:
+                    c = _m._lock_case(db, case_id)
+                    draft = _latest(db, case_id, "pe.draft")
+                    if not draft or draft.created_at < cutoff or _current_result(db, case_id, draft):
+                        continue
+                    event = _latest_notice(_notice_events(db, case_id), draft.event_id)
+                    payload = (event.payload or {}) if event else {}
+                    timestamp = now.timestamp()
+                    due = event and ((payload.get("status") == "queued" and
+                        event.created_at.replace(tzinfo=timezone.utc).timestamp() <= timestamp - 30) or
+                        (payload.get("status") == "sending" and payload.get("lease_until", 0) <= timestamp))
+                    if not due:
+                        continue
+                    exhausted = payload.get("attempts", 0) >= 3
+                    if exhausted:
+                        _record_intake_notice(db, c, {**payload, "status": "failed", "reason": "retry_exhausted"},
+                                              event.actor_id)
+                        db.commit()
+                handled += 1
+                if not exhausted:
+                    _deliver_intake_notice(case_id)
+            except Exception:
+                _m.log.exception("PE_INTAKE_NOTICE_RECOVERY_FAILED case=%s", case_id)
+            if handled >= 20:
+                break
+    except Exception:
+        _m.log.exception("PE_INTAKE_NOTICE_RECOVERY_FAILED")
+
+
+_notice_reaper_lock = threading.Lock()
+_notice_reaper_thread = None
+
+
+def _intake_notice_reaper_loop():
+    while True:
+        _reap_intake_notices()
+        time.sleep(60)
+
+
+def _start_intake_notice_reaper():
+    global _notice_reaper_thread
+    if not enabled():
+        return
+    with _notice_reaper_lock:
+        if _notice_reaper_thread is None or not _notice_reaper_thread.is_alive():
+            _notice_reaper_thread = threading.Thread(target=_intake_notice_reaper_loop, daemon=True)
+            _notice_reaper_thread.start()
+
+
+def _intake_notice_data(db, case_id, draft):
+    latest = _latest(db, case_id, "pe.draft")
+    if not draft or not latest or draft.event_id != latest.event_id:
+        return None
+    event = _latest_notice(_notice_events(db, case_id), draft.event_id)
+    if not event:
+        return None
+    payload = event.payload or {}
+    # Never expose recipients, SMTP details, exceptions or private draft metadata.
+    data = {**{key: payload.get(key) for key in ("lang", "ok", "action_count", "status")},
+            "at": event.created_at.isoformat(), "event_id": event.event_id}
+    if payload.get("status") == "sending" and payload.get("lease_until", 0) <= datetime.now(timezone.utc).timestamp():
+        data["timed_out"] = True
+    return data
+
+
 def _event_data(event):
     return {**(event.payload or {}), "event_id": event.event_id,
             "at": event.created_at.isoformat(), "actor_id": event.actor_id} if event else None
@@ -441,7 +820,7 @@ def _current_result(db, case_id, draft):
     return final if final and draft and (final.payload or {}).get("pe_draft_id") == draft.event_id else None
 
 
-def _case_data(db, c, user, *, detail=False):
+def _case_data(db, c, user, *, detail=False, lang=None):
     draft = _latest(db, c.case_id, "pe.draft")
     final = _current_result(db, c.case_id, draft)
     status = (final.payload or {})["verdict"] if final else "in_review" if draft else "draft_pending"
@@ -453,14 +832,18 @@ def _case_data(db, c, user, *, detail=False):
             "reviewer": asg.get("auditor_name"), "result": _event_data(final)}
     if detail:
         docs = _documents(db, c.case_id)
+        document_rows = []
+        for doc in docs:
+            row = _document_data(doc, lang)
+            document_rows.append({**row, "has_file": bool(doc.content_b64),
+                                  "analysis_pending": row["status"] == "pending",
+                                  "recognized": row["status"] == "recognized",
+                                  "file_url": "/documents/" + doc.document_id + "/file"})
         data.update(scheme=c.scheme or "product", request_doc_types=_request_doc_types(c),
+                    intake_check=((draft.payload or {}).get("intake_checks") or {}).get(_intake_lang(lang)) if draft else None,
+                    intake_notice=_intake_notice_data(db, c.case_id, draft),
                     required_doc_types=_required_doc_types(c),
-                    documents=[{"document_id": d.document_id, "filename": d.filename,
-                                "doc_type": d.doc_type, "has_file": bool(d.content_b64),
-                                "analysis_pending": _busy([d]),
-                                "recognized": bool(d.doc_type in _m.intake.DOC_TYPES_ALL and d.doc_type != "other"
-                                    and not _busy([d]) and not (d.fields or {}).get("_ocr_error")),
-                                "file_url": "/documents/" + d.document_id + "/file"} for d in docs],
+                    documents=document_rows,
                     analysis_pending=_busy(docs), doc_request_history=_m._preassess_doc_requests(db, c.case_id),
                     draft_outdated=bool(draft and not final and
                         (draft.payload or {}).get("source_revision") != _revision(db, c.case_id, docs)))
@@ -498,12 +881,17 @@ def list_cases(user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
 
 
 @router.get("/cases/{case_id}")
-def get_case(case_id: str, user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
-    return _case_data(db, _case(db, case_id, user), user, detail=True)
+def get_case(case_id: str, lang: str | None = None, user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
+    return _case_data(db, _case(db, case_id, user), user, detail=True, lang=lang)
+
+
+class SubmitRequest(BaseModel):
+    lang: Literal["ko", "en", "id"] | None = None
 
 
 @router.post("/cases/{case_id}/submit")
-def submit(case_id: str, user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
+def submit(case_id: str, background_tasks: BackgroundTasks, body: SubmitRequest | None = None,
+           user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
     _role(user, "applicant")
     _case(db, case_id, user)
     c = guard_submission(db, case_id)
@@ -519,13 +907,47 @@ def submit(case_id: str, user=Depends(_m.auth.get_current_user), db=Depends(_m.g
     if _assignment(db, case_id).get("auditor_id") != reviewer.user_id:
         _m.sm.record_event(db, c, c.status, c.status, "ops.auditor_assigned", user["role"], user["uid"],
                            {"auditor_id": reviewer.user_id, "auditor_name": reviewer.username})
-    draft = _build_draft(db, c, docs)
+    sources = _intake_sources(db, c, docs)
+    draft = _build_draft(db, c, docs, sources=sources)
+    draft["intake_checks"] = {lang: _intake_check(db, c, lang, sources=sources) for lang in ("ko", "en", "id")}
     draft["reviewer"] = reviewer.username
-    _m.sm.record_event(db, c, c.status, c.status, "pe.draft", user["role"], user["uid"], draft)
+    draft["draft_sequence"] = len(_drafts(db, case_id)) + 1
+    org = db.get(_m.models.Org, c.org_id)
+    recipient = ((org.profile_ext or {}).get("company_email") or "").strip() if org else ""
+    check = draft["intake_checks"][_intake_lang(body.lang if body else None)]
+    draft["intake_delivery"] = {"to": recipient, "lang": check["lang"]}
+    draft_event = _m.sm.record_event(db, c, c.status, c.status, "pe.draft", user["role"], user["uid"], draft)
+    _queue_intake_notice(db, c, draft_event, check, user["uid"])
     notice = _m._notify(db, c, "pe.draft", "Pre-assessment review requested", role=reviewer.role)
     notice.payload = {"recipient_user_id": reviewer.user_id}
     db.commit()
+    background_tasks.add_task(_deliver_intake_notice, case_id)
     return {"ok": True, "case_id": case_id, "reviewer": reviewer.username, "draft_status": "draft"}
+
+
+@router.post("/cases/{case_id}/intake-notice/resend")
+def resend_intake_notice(case_id: str, background_tasks: BackgroundTasks,
+                         user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
+    _role(user, "admin", "auditor")
+    _case(db, case_id, user)
+    _m._lock_case(db, case_id)
+    c = _case(db, case_id, user)
+    _m._assert_case_open(c)
+    draft = _latest(db, case_id, "pe.draft")
+    if _current_result(db, case_id, draft):
+        raise HTTPException(409, {"code": "ALREADY_FINALIZED"})
+    event = _latest_notice(_notice_events(db, case_id), draft.event_id) if draft else None
+    payload = (event.payload or {}) if event else {}
+    if payload.get("status") == "sending" and payload.get("lease_until", 0) > datetime.now(timezone.utc).timestamp():
+        raise HTTPException(409, {"code": "INTAKE_NOTICE_SENDING"})
+    check = ((draft.payload or {}).get("intake_checks") or {}).get(
+        _intake_lang(payload.get("lang") or (draft.payload or {}).get("intake_delivery", {}).get("lang"))) if draft else None
+    if not check:
+        raise HTTPException(409, {"code": "NO_INTAKE_NOTICE"})
+    _queue_intake_notice(db, c, draft, check, user["uid"])
+    db.commit()
+    background_tasks.add_task(_deliver_intake_notice, case_id)
+    return {"ok": True, "case_id": case_id}
 
 
 class FinalizeRequest(_m.schemas.PreassessReviewReq):

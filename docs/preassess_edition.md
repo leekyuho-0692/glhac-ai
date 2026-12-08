@@ -262,3 +262,66 @@ $ git diff --check
 전체 CI에는 최종 `tests/test_preassess_edition.py` 141개와 그 안에서 호출하는 Node 28개 검사도 포함된다. 마지막에 추가한 숫자형 suspect 보존 검사까지 통과했다. 일반 서버에서 생략되는 정식 흐름 SRS는 `GLHAC_FORMAL_FLOW=1` 별도 서버에서 133개 모두 실행·통과했다.
 
 로그는 `data/preassess-final/pytest.log`, `node.log`, `ci-local.log`다. 검증용 8871/8870 서버는 종료했다. 변경 요약·운영 설정·항목별 수정 위치와 테스트 결과를 이 절에 반영했으며 작업 폴더 밖 수정·커밋·push는 하지 않았다.
+
+## 접수 점검 결과와 업체 이메일 자동 통보
+
+전용판의 `POST /pe/cases/{case_id}/submit`은 기존 업로드 분석이 끝나고 담당자 배정·`pe.draft`를 저장한 뒤 접수 점검 이메일을 백그라운드에서 한 번 보낸다. 파일별 업로드나 상세 조회는 이메일을 보내지 않는다. 신규 OCR·분류·LLM 호출은 없다.
+
+`_intake_sources`가 기존 초안과 `_intake_check(db, c, lang)`의 문서·원재료·확인 대기 후보 경로를 공유한다. 점검 결과에는 파일명·서류 종류·인식/미인식/판독 실패, 실제 저장된 업체정보의 입력/빈칸, 등록 원재료와 인증서 번호 연결 여부, 확인 필요 후보의 사람말 사유, 필수 서류 누락, 업체 할 일만 들어간다. 필수 서류는 가입 간소화 작업의 체크리스트를 그대로 사용하며 사업자등록증을 포함한다. 업체 전화번호는 자동 입력의 실제 저장 위치인 `CaseApplication.profile_ext.office_phone`도 표시한다.
+
+원재료의 `cert_no`, 인증서 문서의 `material_id`, `MaterialEvidenceLink` 연결을 읽는다. 번호 연결은 접수 사실이며 인증 유효성 판정이 아니다. 연결이 없으면 `할랄인증서 확인 필요`로 안내한다. 원재료가 아닌 것으로 의심되는 후보도 삭제하지 않고 원문과 확인 사유를 보존한다. `screen_result`, `screen_status`, 정량 판정, 초안 권고·결론·근거는 업체용 점검 결과와 메일에 넣지 않는다. 업체 할 일이 없을 때만 `ok=true`다.
+
+점검 결과는 제출 시 3개 언어 스냅샷으로 `pe.draft.intake_checks`에 저장한다. `GET /pe/cases/{case_id}?lang=ko|en|id`는 해당 언어의 `intake_check`와 최신 `intake_notice`를 반환한다. 제출 전에는 점검 결과가 없다. 재업로드 후 재제출하면 스냅샷을 갱신한다. 기존 업체/담당자 권한 검사를 그대로 적용하며 업체에는 초안을 노출하지 않는다. 통보 요약은 상태·언어·보완 개수·시간·이벤트 ID만 공개하고 수신 주소·SMTP 정보는 공개하지 않는다.
+
+수신 주소는 가입 시 저장한 **`Org.profile_ext.company_email`**이다. 추출 서류의 이메일이나 담당자 이메일로 대체하지 않는다. 요청 JSON의 `lang`을 우선 사용하고, 생략하면 `GLHAC_PE_DEFAULT_LANG`을 사용한다(지원되지 않는 기본값은 KO). 제목과 본문은 서버에서 `app/static/preassess/i18n.json`의 KO/EN/ID 문구로 구성한다. 제목은 `[{기관명}] 사전심사 접수 점검 결과 - {케이스번호}`이며 `app/mail_delivery.py`로 **text/plain**을 보낸다. 공용 메일의 기존 `[GL-HAC]` 제목 접두사와 HTML 발송 기본 동작은 유지된다.
+
+정상 접수 메일에는 담당자 검토 안내와 등록 원재료 요약을 넣는다. 보완 메일에는 누락·판독 실패·종류 미인식·원재료 확인 항목을 번호 목록으로 적고 신청 화면에서 자료를 다시 올린 뒤 제출하도록 안내한다. `GLHAC_PE_PUBLIC_URL`이 있으면 그 주소를 그대로 넣고, 없으면 링크를 생략한다.
+
+```sh
+GLHAC_EDITION=preassess
+GLHAC_PE_ORG_NAME="접수기관"
+GLHAC_PE_DEFAULT_LANG=ko       # ko / en / id
+GLHAC_PE_PUBLIC_URL=https://example.org/pre/  # 선택: 업체 접속 주소
+GLHAC_SMTP_HOST=smtp.example.org
+GLHAC_SMTP_FROM=notice@example.org          # 없으면 GLHAC_SMTP_USER 사용
+GLHAC_SMTP_PORT=587                         # 기본 587 STARTTLS, 465는 SMTP SSL
+GLHAC_SMTP_USER=notice@example.org          # SMTP 인증이 필요한 경우
+GLHAC_SMTP_PASS=your-smtp-password          # USER와 PASS가 모두 있을 때 로그인
+```
+
+`WorkflowEvent(action="pe.intake_notice")`에 `to`, `lang`, `ok`, `action_count`, `content_hash`, `status`를 기록한다. 상태는 `sent`, `failed`, `skipped_no_smtp`, `skipped_no_email`이다. 같은 케이스에 같은 수신 주소·언어·제목·본문 해시가 이미 `sent`이면 재발송하지 않는다. 내용이 바뀌거나 앞선 발송이 실패/생략된 경우 다음 제출에서 다시 시도한다. 별도 DB 세션의 기존 케이스 잠금으로 동시 제출 중복 발송을 막으며, SMTP 미설정·발송 예외는 제출 응답이나 초안 저장을 실패시키지 않는다. 자동 재시도 스케줄은 없으며 재제출 시 재시도한다.
+
+업체 화면에는 `접수 점검 결과` 카드와 발송/미발송 사유를 표시한다. 보완 항목이 있으면 담당자 확정 전에도 업로드·재제출이 가능하다. 담당자는 `업체에 자동 점검 통보 발송됨(보완 n건)`을 확인할 수 있다. 상태 갱신을 폴링하고 언어 변경 시 해당 언어 스냅샷을 다시 읽는다. 모든 값은 기존 `textContent` 렌더링을 유지하며 파일명·업체명·원재료명에 HTML이 있어도 문자로 표시한다. ready/reject 확정 뒤 수정 차단은 유지한다.
+
+`GLHAC_EDITION`이 꺼져 있으면 기존 경로·가입·업로드 흐름을 그대로 사용하고 이 이메일은 보내지 않는다. 코드 생성은 지정 cli-v2를 호출했으나 Port 1에서 API 키 미설정 HTTP 401 / REJECT(trace `22f17f8b`)로 실패하여, 제공된 지침의 fallback에 따라 구현했다. 커밋하지 않았다.
+
+### 접수 점검 통보 검증 결과
+
+신규 서버 테스트 19개는 정상/보완 KO·EN·ID 메일, 가입 이메일 사용, 미확정 판정 비노출, 파일 판독 실패·종류 미인식, 모든 suspect 후보 보존, 인증서 N:M 연결, 동일 내용·동시 제출 중복 방지, 변경 내용 재발송, SMTP 미설정·이메일 없음·발송 예외와 재시도, 커밋 뒤 백그라운드 예약, 언어 기본값, 타 업체 접근 차단, 업로드 시 미발송, 전용판 비활성 동작과 공용 메일 호환성을 검사한다. 프런트 신규 테스트 10개는 KO·EN·ID 카드, `<script>` 파일명·업체명·원재료명 XSS, 발송 사유·폴링, 담당자 안내, 언어 전환, 보완 재제출, 종결 상태 수정 차단을 검사한다. 실제 외부 이메일은 보내지 않고 `monkeypatch`로 가로챘다.
+
+첫 전체 CI에서 공용 예약 필드 정책 검사 1건이 실패했다. 오류 확인에 사용했던 비표준 키를 제거하고 실제 인테이크의 `_ocr_error`(CORRUPT 등)를 재사용하도록 수정했다. 해당 정책 검사 단독 실행과 전용판 전체 테스트를 통과한 뒤, 전체 CI를 처음부터 다시 실행해 모두 통과했다. 기존 미커밋 작업을 되돌리거나 커밋하지 않았다.
+
+```text
+$ PYTHONDONTWRITEBYTECODE=1 /Users/dany/glhac-wt-residual/.venv/bin/python -m pytest tests/test_preassess_edition.py -q
+208 passed, 8 warnings in 54.25s
+
+$ node --test tests/preassess_edition.test.cjs
+ℹ tests 54
+ℹ suites 0
+ℹ pass 54
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 156.544625
+
+$ PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871
+──────── 파일 214 · 통과 214 · 실패 0 ────────
+전 파일 통과 ✅
+▶ 정식 흐름 서버(:8870) — e2e_srs_cycle
+PASS 133 / FAIL 0
+──────── 격리 실행 rc=0 · 정식 흐름 SRS rc=0 ────────
+종료 코드: 0
+```
+
+최종 원문 로그는 `data/preassess-intake-notice/{pytest,node,field-policy,ci-local}.log`, 첫 실행 로그는 `ci-local-initial.log`에 보존했다. 실제 `_intake_mail` 함수로 생성한 한국어 정상·보완 샘플은 같은 폴더의 `mail-normal-ko.txt`, `mail-supplement-ko.txt`다. 경고 8건은 기존 PyMuPDF/Starlette/FastAPI deprecation 경고이며, 검증용 8871/8870 서버는 종료했다. 화면 검증은 실제 SPA 코드를 실행하는 DOM/전송 하네스 테스트다.

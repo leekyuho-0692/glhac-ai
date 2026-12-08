@@ -118,13 +118,17 @@ async function appHarness(role = 'applicant', lang = 'en') {
     else if (url === '/pe/cases') data = {items: [model]};
     else if (url.startsWith('/cases/case1/documents')) data = docs;
     else if (url === '/pe/cases/case1/submit') {model.status = 'in_review'; data = {ok: true};}
+    else if (url === '/pe/cases/case1/intake-notice/resend') {
+      model.intake_notice = {...model.intake_notice, status: 'queued', event_id: 'retry'};
+      data = {ok: true};
+    }
     else if (url === '/pe/cases/case1/finalize') {
       const body = JSON.parse(options.body); model.status = body.verdict;
       model.result = {...body, doc_request_items: body.doc_request_items.map(item => ({
         doc_type: item.doc_type === 'other' ? item.custom : item.doc_type, note: item.note})),
         finalized_by: 'reviewer', at: '2026-12-08'}; data = {ok: true};
     }
-    else if (url === '/pe/cases/case1') data = model;
+    else if (url === '/pe/cases/case1' || url.startsWith('/pe/cases/case1?lang=')) data = model;
     else throw new Error('Unexpected request: ' + url);
     return new Response(JSON.stringify(data), {headers: {'Content-Type': 'application/json'}});
   };
@@ -307,6 +311,22 @@ test('real applicant UI treats hostile strings as text and awaits upload AND ana
   assert.ok(!app.get('main').textContent.includes(dict.en.ai_draft));
 });
 
+test('attachments and unsupported formats can submit without waiting for text extraction', async () => {
+  for (const [filename, status] of [['production.mp4', 'attached'], ['legacy.hwp', 'unsupported']]) {
+    const app = await appHarness(); await app.click(app.company);
+    const input = app.all().find(n => n.type === 'file');
+    input.files = [{name: filename, size: 3}]; await input.fire('change');
+    await tick(); app.xhrs[0].finish(); await tick(); await tick();
+    app.model.analysis_pending = false;
+    Object.assign(app.model.documents[0], {status, status_label: dict.en['intake_doc_' + status], analysis_pending: false});
+    const submitting = app.click(dict.en.submit);
+    await tick();
+    assert.equal(app.calls.filter(c => c.url.endsWith('/submit')).length, 1);
+    assert.equal(app.timers.length, 0);
+    await submitting;
+  }
+});
+
 test('real reviewer UI preserves edited sections and requires a rejection reason', async () => {
   const app = await appHarness('auditor'); await app.click(app.company);
   assert.ok(app.get('main').textContent.includes(dict.en.ai_draft));
@@ -482,5 +502,163 @@ for (const lang of ['ko', 'en', 'id']) {
     const suspects = app.all().find(n => n.className === 'suspect-candidates');
     assert.ok(suspects.textContent.includes('LPPOM-0012'));
     assert.equal(suspects.children.filter(n => n.textContent.includes(dict[lang].empty_value)).length, 2);
+  });
+}
+
+function intakeFixture(lang, ok = false) {
+  const tr = dict[lang];
+  return {lang, ok,
+    documents: [{filename: '<script>alert(1)</script>.pdf', label: 'Registration',
+      status: 'unreadable', status_label: tr.intake_doc_unreadable}],
+    company: {filled: [{field: 'company_name', label: tr.intake_field_company_name, value: '<img src=x onerror=x>'}],
+      empty: [{field: 'nib', label: tr.intake_field_nib, value: null}]},
+    materials: {registered: [{name: '<svg onload=x>Water', certificate_linked: true, certificate_numbers: ['ID0012']}],
+      needs_confirmation: [{name: 'New Material', reasons: [tr.intake_reason_name_confirmation]}],
+      reviewer_confirmation_count: 7},
+    missing: ok ? [] : [{doc_type: 'nib_business_license', label: 'Business registration'}],
+    actions: ok ? [] : [{code: 'document_unreadable', text: tr.intake_action_unreadable.replace('{filename}', '<script>alert(1)</script>.pdf')}]};
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} checklist, document list and receipt use the same reading statuses`, async () => {
+    const app = await appHarness('applicant', lang), tr = dict[lang];
+    app.model.status = 'in_review';
+    app.model.required_doc_types = ['process_flow'];
+    app.model.documents = ['recognized', 'unreadable', 'unsupported', 'attached'].map((status, index) => ({
+      document_id: 'status-' + index, filename: ['valid.pdf', 'blank.pdf', '<legacy>.hwp', 'production.mp4'][index],
+      doc_type: 'process_flow', label: 'Process flow', status, status_label: tr['intake_doc_' + status],
+      recognized: status === 'recognized', analysis_pending: false}));
+    app.model.intake_check = {...intakeFixture(lang), documents: app.model.documents};
+    await app.click(app.company);
+    const checklist = app.all().find(n => n.className === 'card document-checklist');
+    const card = app.all().find(n => n.className === 'card intake-check');
+    for (const doc of app.model.documents) {
+      assert.ok(checklist.textContent.includes(doc.status_label));
+      assert.ok(card.textContent.includes(doc.filename + ' · ' + doc.label + ' · ' + doc.status_label));
+      const fileRow = app.all().find(n => n.className === 'file' && n.textContent.includes(doc.filename));
+      assert.ok(fileRow && fileRow.textContent.includes(doc.status_label));
+    }
+    assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
+  });
+
+  test(`real ${lang} intake card renders receipt facts as text and allows correction before review`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.status = 'in_review';
+    app.model.intake_check = intakeFixture(lang);
+    app.model.intake_notice = {status: 'sent', action_count: 1, event_id: 'notice1'};
+    await app.click(app.company);
+    const card = app.all().find(n => n.className === 'card intake-check');
+    assert.ok(card);
+    for (const key of ['intake_title', 'intake_company', 'intake_empty', 'intake_registered',
+      'intake_confirmation', 'intake_missing', 'intake_actions', 'intake_notice_sent', 'intake_resubmit']) {
+      assert.ok(card.textContent.includes(dict[lang][key]), key);
+    }
+    assert.ok(card.textContent.includes('<script>alert(1)</script>.pdf'));
+    assert.ok(card.textContent.includes('ID0012'));
+    assert.ok(card.textContent.includes(dict[lang].intake_reason_name_confirmation));
+    assert.ok(card.textContent.includes(dict[lang].intake_reviewer_values.replace('{count}', '7')));
+    assert.ok(!card.textContent.includes('Korea'));
+    assert.ok(!card.textContent.includes(dict[lang].intake_reason_country));
+    assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
+    assert.ok(app.all().some(n => n.type === 'file'));
+    assert.ok(!card.textContent.includes(dict[lang].ai_draft));
+    assert.ok(!app.get('main').textContent.includes(dict[lang].waiting));
+    assert.ok(app.calls.some(c => c.url.endsWith('?lang=' + lang)));
+    await app.click(dict[lang].resubmit);
+    assert.deepEqual(app.calls.find(c => c.url.endsWith('/submit')).body, {lang});
+    assert.ok(app.get('message').textContent.includes(dict[lang].intake_resubmit));
+  });
+
+  test(`real ${lang} successful intake card and reviewer notice show action count`, async () => {
+    for (const role of ['applicant', 'auditor']) {
+      const app = await appHarness(role, lang);
+      app.model.status = 'in_review';
+      app.model.intake_check = intakeFixture(lang, true);
+      app.model.intake_notice = {status: 'sent', action_count: 0, event_id: 'notice1'};
+      await app.click(app.company);
+      const card = app.all().find(n => n.className === 'card intake-check');
+      assert.ok(card.textContent.includes(dict[lang].intake_received));
+      assert.ok(card.textContent.includes(dict[lang].intake_none));
+      assert.ok(card.textContent.includes(role === 'applicant' ? dict[lang].intake_notice_sent :
+        dict[lang].intake_reviewer_sent.replace('{count}', '0')));
+      assert.ok(!app.all().some(n => n.type === 'file'));
+    }
+  });
+
+  test(`real ${lang} email states include the reason and polling updates completed delivery`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.status = 'in_review'; app.model.intake_check = intakeFixture(lang);
+    await app.click(app.company);
+    assert.ok(app.get('main').textContent.includes(dict[lang].intake_notice_pending));
+    for (const status of ['failed', 'skipped_no_smtp', 'skipped_no_email', 'sent', 'sending', 'queued']) {
+      app.model.intake_notice = {status, action_count: 1, event_id: status};
+      await app.intervals[0]();
+      assert.ok(app.get('main').textContent.includes(dict[lang]['intake_notice_' + (['sending', 'queued'].includes(status) ? 'pending' : status)]));
+    }
+    app.model.intake_notice = null; // A newly submitted draft has no delivery event yet.
+    await app.intervals[0]();
+    assert.ok(app.get('main').textContent.includes(dict[lang].intake_notice_pending));
+    assert.ok(!app.get('main').textContent.includes(dict[lang].intake_notice_sent));
+  });
+}
+
+test('intake corrections do not reopen terminal cases and switching language reloads the snapshot', async () => {
+  for (const status of ['ready', 'reject']) {
+    assert.equal(PE.statusView(status, 'applicant', {intake_check: {ok: false}}).canUpload, false);
+  }
+  const app = await appHarness('applicant', 'ko');
+  app.model.status = 'in_review'; app.model.intake_check = intakeFixture('ko');
+  await app.click(app.company);
+  const language = app.get('header').children.flatMap(n => n.children).find(n => n.tagName === 'select');
+  language.value = 'id'; app.model.intake_check = intakeFixture('id');
+  await language.fire('change');
+  assert.ok(app.calls.some(c => c.url.endsWith('?lang=id')));
+  assert.ok(app.get('main').textContent.includes(dict.id.intake_title));
+  assert.ok(app.get('main').textContent.includes(dict.id.intake_doc_unreadable));
+});
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} resend is staff-only and queued delivery keeps polling until complete`, async () => {
+    for (const role of ['applicant', 'auditor', 'admin']) {
+      const app = await appHarness(role, lang);
+      app.model.status = 'in_review'; app.model.intake_check = intakeFixture(lang, true);
+      app.model.intake_notice = {status: 'sending', timed_out: true, action_count: 0, event_id: 'claim'};
+      await app.click(app.company);
+      assert.ok(app.get('main').textContent.includes(dict[lang].intake_notice_pending));
+      app.model.intake_notice = {...app.model.intake_notice, status: 'failed', event_id: 'failed'};
+      await app.intervals[0]();
+      assert.ok(app.get('main').textContent.includes(dict[lang].intake_notice_failed));
+      assert.equal(app.all().filter(n => n.tagName === 'button' && n.textContent === dict[lang].intake_notice_resend).length,
+        role === 'applicant' ? 0 : 1);
+      if (role === 'applicant') continue;
+      await app.click(dict[lang].intake_notice_resend);
+      assert.equal(app.calls.filter(c => c.url === '/pe/cases/case1/intake-notice/resend' && c.method === 'POST').length, 1);
+      assert.ok(app.get('main').textContent.includes(dict[lang].intake_notice_pending));
+      app.model.intake_notice = {status: 'sent', action_count: 0, event_id: 'completed'};
+      await app.intervals[0]();
+      assert.ok(app.get('main').textContent.includes(dict[lang].intake_reviewer_sent.replace('{count}', '0')));
+      assert.ok(!app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].intake_notice_resend));
+    }
+  });
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} finalized cases hide resend for all terminal notice states`, async () => {
+    for (const status of ['failed', 'skipped_no_email', 'skipped_no_smtp', 'skipped_finalized']) {
+      const app = await appHarness('auditor', lang);
+      app.model.status = 'supplement';
+      app.model.result = {verdict: 'supplement', sections: {}, doc_request_items: [], finalized_by: 'staff', at: '2026-12-08'};
+      app.model.intake_check = intakeFixture(lang);
+      app.model.intake_notice = {status, event_id: status};
+      await app.click(app.company);
+      assert.ok(!app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].intake_notice_resend));
+      const card = app.all().find(n => n.className === 'card intake-check');
+      if (status === 'skipped_finalized') {
+        const reason = {ko: '이메일 미발송(심사 확정)', en: 'Email not sent (review finalized)',
+          id: 'Email tidak terkirim (penilaian sudah final)'};
+        assert.ok(card.textContent.includes(reason[lang]));
+        assert.ok(!card.textContent.includes(dict[lang].intake_notice_pending));
+      }
+    }
   });
 }

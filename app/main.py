@@ -1077,7 +1077,8 @@ def _startup():
         db.close()
     _autoparse_start()
     _verify_start()
-    if os.environ.get("GLHAC_NOTIFY_WORKER") == "1":
+    from .routers import preassess_edition as edition
+    if os.environ.get("GLHAC_NOTIFY_WORKER") == "1" and not edition.enabled():
         import threading
         threading.Thread(target=_notify_worker_loop, daemon=True).start()
 
@@ -1955,6 +1956,9 @@ def _assigned_notification_role(db, auditor_id):
 def _notify_package_gaps(db, c, force=False):
     """빠진 항목·미판독 대기만 통보. 판독 실패는 문제 서류 통보로 일원화한다."""
     chk = _package_check(db, c)
+    from .routers import preassess_edition as edition
+    if edition.enabled():
+        return chk
     unreadable_ids = {u["document_id"] for u in chk["unreadable"]}
     unprocessed = [u for u in chk["unprocessed"] if u["document_id"] not in unreadable_ids and not u.get("error")]
     if not chk["gaps"] and not unprocessed:
@@ -2279,6 +2283,9 @@ def _queue_problem_documents(db, c, force, actor):
 
 def queue_problem_document_notifications(db):
     """기존 알림 워커의 주기 작업. 업로드 요청에서는 메일을 만들지 않는다."""
+    from .routers import preassess_edition as edition
+    if edition.enabled():
+        return 0
     cases = (db.query(models.CaseApplication).filter(~models.CaseApplication.status.in_(sm.TERMINAL_STATES))
              .filter(models.CaseApplication.case_id.in_(db.query(models.DocumentAsset.case_id))).all())
     return sum(_notify_problem_documents(db, c)["notified"] for c in cases)
@@ -7546,9 +7553,9 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
     different_ref = next((r for r in refs if _autofill_key(r["value"], "nib") != nib), None) if nib else None
     names = [c.company_name] + [(c.profile_ext or {}).get(k) for k in ("company_name_ko", "company_name_en")]
     org = db.get(models.Org, c.org_id)
-    if _is_co_placeholder(c.company_name) and org:
+    if replaceable_name(c.company_name) and org:
         names += [org.name, (org.profile_ext or {}).get("company_name_en")]
-    names = [n for n in names if not _is_co_placeholder(n)]
+    names = [n for n in names if not replaceable_name(n)]
     company = f.get("company_name") or f.get("company_name_ko") or f.get("company_name_en")
     company_key = _autofill_company_key(company)
     company_matches = bool(company_key and any(company_key == _autofill_company_key(n) for n in names))
@@ -7575,11 +7582,29 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         reason = "ownership_unconfirmed"
     # Account-only signup has no identity to match yet. Only the first grounded
     # registration may establish it; number/type/conflict gates above still apply.
+    first_registration_nib_only = False
     if (edition_on and is_nib and reason == "ownership_unconfirmed"
             and replaceable_name(c.company_name) and org and replaceable_name(org.name)
-            and not names and not refs and not current_nib and not replaceable_name(company)
-            and intake.autofill_value_in_text("company_name", company, text)):
-        reason = None
+            and not names and not refs and not current_nib):
+        prior_registration = False
+        for (fields,) in (db.query(models.DocumentAsset.fields)
+                .join(models.CaseApplication, models.CaseApplication.case_id == models.DocumentAsset.case_id)
+                .filter(models.CaseApplication.org_id == c.org_id,
+                        models.DocumentAsset.doc_type == "nib_business_license",
+                        models.DocumentAsset.document_id != doc.document_id)):
+            meta = (fields or {}).get("_autofill") or {}
+            if (meta.get("applied") or any(change.get("status") in ("applied", "confirmed", "reverted")
+                    for change in meta.get("changes", {}).values()) or
+                    any(conflict.get("status") == "confirmed" for conflict in meta.get("conflicts", []))):
+                prior_registration = True
+                break
+        if not prior_registration:
+            if not replaceable_name(company) and intake.autofill_value_in_text("company_name", company, text):
+                reason = None
+            elif not company:
+                # A grounded number can establish the first identity on its own.
+                # Other fields still require the original ownership gate.
+                first_registration_nib_only = True
 
     applied, conflicts = {}, []
     case_changes = {}
@@ -7608,6 +7633,8 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         if current == value or (not authoritative and _autofill_key(current, src) == _autofill_key(value, src)):
             return
         blocked = reason
+        if first_registration_nib_only and scope == "case" and field == "nib":
+            blocked = None
         if base_case is not None and scope in ("case", "profile"):
             before = ((base_case.get("profile_ext") or {}).get(field) if scope == "profile"
                       else base_case.get(field))
@@ -7664,7 +7691,7 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
                    changes=case_changes, source="owned_autofill")
     if edition_on and is_nib and "company_name" in applied and org:
         org = db.get(models.Org, c.org_id, populate_existing=True, with_for_update=True)
-        if (org.name or "").strip() == "My Company":
+        if replaceable_name(org.name):
             # Keep rollback provenance with the case name, not a second identity candidate.
             changes["company_name"]["pe_org_name_before"] = org.name
             org.name = applied["company_name"]
@@ -8256,6 +8283,9 @@ _verify_lock = threading.Lock()
 
 def _verify_doc(db, d, c):
     """비동기 판정을 저장하고 실패한 문서의 미확인 자동 반영만 되돌린다."""
+    from .routers import preassess_edition as edition
+    if edition.enabled() and edition.attachment_status(d.filename):
+        return  # ZIP intake already stored these attachments; no later text verification writes.
     doc_id, doc_type, filename = d.document_id, d.doc_type, d.filename
     case_id = c.case_id
     text, fields, company = d.text_full or "", deepcopy(d.fields or {}), c.company_name
@@ -11742,6 +11772,11 @@ def upload_case_document(case_id: str, body: dict = None,
                              content_b64=b64, content_type=_ctype(fn),
                              file_hash=_sha256_b64(b64), uploaded_by=user["uid"], uploader_role=user["role"],
                              fields={"_upload_id": upload_id} if upload_id else {})
+    from .routers import preassess_edition as edition
+    attachment = edition.attachment_status(fn) if edition.enabled() else None
+    if attachment:
+        d.confidence = 0.0
+        d.text_full = ""
     # A08 증거 귀속 메타 — 모의/현장 증거(사진·영상)에 누가·언제·어디서·무결성 기록
     if doc_type.startswith("mock_evidence_") or doc_type.startswith("onsite_evidence_"):
         import hashlib as _hl
@@ -11772,7 +11807,7 @@ def upload_case_document(case_id: str, body: dict = None,
     # 사람이 유형을 정해 올렸으면 자동 파싱이 그걸 덮지 않는다 — 무엇을 낸 서류인지는
     # 올린 사람이 안다(모의심사 증거·입금증처럼 본문으로는 알 수 없는 것도 있다).
     # 본문 추출(회사명·원재료)은 그대로 하고, 유형만 보존한다.
-    queued = autoparse_enqueue(d.document_id, keep_doc_type=bool(b.get("doc_type")))
+    queued = False if attachment else autoparse_enqueue(d.document_id, keep_doc_type=bool(b.get("doc_type")))
     return {"document_id": d.document_id, "upload_id": upload_id, "filename": fn, "doc_type": d.doc_type,
             "sjph_evidence": filed, "autoparse_queued": queued}
 
