@@ -189,7 +189,9 @@ class EditionMiddleware(BaseHTTPMiddleware):
 
 def _reviewer(db):
     name = os.environ.get("GLHAC_PE_REVIEWER", "").strip()
-    return db.query(_m.models.User).filter_by(username=name, role="auditor").first() if name else None
+    reviewer = (db.query(_m.models.User).filter_by(username=name)
+                .filter(_m.models.User.role.in_(("auditor", "admin"))).first()) if name else None
+    return reviewer if reviewer is not None and not _m._user_suspended(db, reviewer.user_id) else None
 
 
 def _report_zone():
@@ -236,7 +238,7 @@ def startup_warning():
     if enabled():
         with _m.SessionLocal() as db:
             if _reviewer(db) is None:
-                _m.log.warning("PE_REVIEWER_NOT_CONFIGURED: GLHAC_PE_REVIEWER must name an existing auditor")
+                _m.log.warning("PE_REVIEWER_NOT_CONFIGURED: GLHAC_PE_REVIEWER must name an existing auditor or admin")
 
 
 def install(app):
@@ -498,7 +500,7 @@ def submit(case_id: str, user=Depends(_m.auth.get_current_user), db=Depends(_m.g
     draft = _build_draft(db, c, docs)
     draft["reviewer"] = reviewer.username
     _m.sm.record_event(db, c, c.status, c.status, "pe.draft", user["role"], user["uid"], draft)
-    notice = _m._notify(db, c, "pe.draft", "Pre-assessment review requested", role="auditor")
+    notice = _m._notify(db, c, "pe.draft", "Pre-assessment review requested", role=reviewer.role)
     notice.payload = {"recipient_user_id": reviewer.user_id}
     db.commit()
     return {"ok": True, "case_id": case_id, "reviewer": reviewer.username, "draft_status": "draft"}

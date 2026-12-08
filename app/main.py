@@ -1945,6 +1945,13 @@ def _assigned_auditor_id(db, case_id):
     return a.get("auditor_id") if a and a.get("accept_status") != "rejected" else None
 
 
+def _assigned_notification_role(db, auditor_id):
+    if not auditor_id:
+        return "operator"
+    staff = db.get(models.User, auditor_id)
+    return staff.role if staff is not None and staff.role in ("auditor", "admin") else "auditor"
+
+
 def _notify_package_gaps(db, c, force=False):
     """빠진 항목·미판독 대기만 통보. 판독 실패는 문제 서류 통보로 일원화한다."""
     chk = _package_check(db, c)
@@ -1965,9 +1972,11 @@ def _notify_package_gaps(db, c, force=False):
     title = "[%s] 인증 패키지 확인 필요 — %s" % (c.company_name or c.case_id[:8], " · ".join(parts))
     body = ("업체·제품·성분·공장은 한 묶음입니다. 올라온 서류에서 찾지 못했거나 판독되지 않은 항목이 있어 "
             "수기 확인·입력이 필요합니다.")
-    role = "auditor" if auditor else "operator"
+    role = _assigned_notification_role(db, auditor)
     n = _notify(db, c, "package.gap", title=title, body=body, role=role)
     n.payload = {"gaps": chk["gaps"], "unprocessed": len(unprocessed), "auditor_id": auditor}
+    if role == "admin":
+        n.payload = {**n.payload, "recipient_user_id": auditor}
     # 업체·담당 컨설턴트도 무엇이 빠졌는지 알아야 채운다
     _notify(db, c, "package.gap", title=title, body=body, role="consultant")
     _notify(db, c, "package.gap", title=title, body=body, role="applicant")
@@ -2126,12 +2135,13 @@ def _problem_documents_busy(docs):
     return parsing or verifying
 
 
-def _problem_documents_language(db, c, role):
+def _problem_documents_language(db, c, role, notification=None):
     if role == "applicant":
         profiles = [c.profile_ext or {}]
         org_id = c.org_id
     else:
-        staff = _notify_staff_user(db, models.Notification(case_id=c.case_id, role=role))
+        staff = _notify_staff_user(db, notification if notification is not None else
+                                   models.Notification(case_id=c.case_id, role=role))
         profiles, org_id = [], staff.org_id if staff else None
     org = db.get(models.Org, org_id) if org_id else None
     if org:
@@ -2146,9 +2156,10 @@ def _problem_documents_language(db, c, role):
 
 def _problem_documents_recipient(db, c, rows=None):
     auditor = _assigned_auditor_id(db, c.case_id)
+    staff_role = _assigned_notification_role(db, auditor)
     if rows and not any(_problem_requires_applicant(r) for d in rows for r in d["reasons"]):
-        return ("auditor" if auditor else "operator"), auditor
-    role = "applicant" if (c.email or "").strip() and c.notify_consent else ("auditor" if auditor else "operator")
+        return staff_role, auditor
+    role = "applicant" if (c.email or "").strip() and c.notify_consent else staff_role
     return role, auditor
 
 
@@ -2209,13 +2220,13 @@ def _queue_problem_documents(db, c, force, actor):
     digest = lambda value: hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
     role, auditor = _problem_documents_recipient(db, c, rows)
     applicant_rows, staff_rows = _problem_rows_for(rows, True), _problem_rows_for(rows, False)
-    staff_role = "auditor" if auditor else "operator"
+    staff_role = _assigned_notification_role(db, auditor)
     groups = ([(role, applicant_rows, False)] if applicant_rows else []) + (
              [(staff_role, staff_rows, True)] if staff_rows else [])
-    recipients = {(recipient, auditor if recipient == "auditor" else "")
+    recipients = {(recipient, auditor if recipient in ("auditor", "admin") else "")
                   for recipient, _, _ in groups}
     if role == "applicant" and auditor:
-        recipients.add(("auditor", auditor))
+        recipients.add((staff_role, auditor))
     # 같은 VERIFY_FAILED라도 업체 조치로 바뀌거나 수신자가 바뀌면 새 안내다.
     fp = digest([c.case_id, sorted((d["document_id"], sorted(
         (r["code"], bool(r.get("params", {}).get("action_required"))) for r in d["reasons"]))
@@ -2247,13 +2258,18 @@ def _queue_problem_documents(db, c, force, actor):
                   "url": os.environ.get("GLHAC_APP_URL", "https://glhac.co.kr").rstrip("/") + "/ui/v4/"}
         n = _notify(db, c, "problem.documents", channels=["inapp", "email"], role=recipient,
                     msg=("problem.documents", params))
-        lang = _problem_documents_language(db, c, recipient)
+        n.payload = {**n.payload, "auditor_id": auditor if recipient in ("auditor", "admin") else None}
+        if recipient == "admin":
+            n.payload = {**n.payload, "recipient_user_id": auditor}
+        lang = _problem_documents_language(db, c, recipient, notification=n)
         n.title, n.body = notify_text(n, lang)
-        n.payload = {**n.payload, "auditor_id": auditor if recipient == "auditor" else None, "lang": lang}
+        n.payload = {**n.payload, "lang": lang}
     if role == "applicant" and auditor:
-        staff_note = _notify(db, c, "problem.documents.informed", channels=["inapp"], role="auditor",
+        staff_note = _notify(db, c, "problem.documents.informed", channels=["inapp"], role=staff_role,
                              msg=("problem.documents.informed", {"company": c.company_name or c.case_id, "count": len(applicant_rows)}))
         staff_note.payload = {**staff_note.payload, "auditor_id": auditor}
+        if staff_role == "admin":
+            staff_note.payload = {**staff_note.payload, "recipient_user_id": auditor}
     sm.record_event(db, c, c.status, c.status, PROBLEM_DOC_EVENT,
                     (actor or {}).get("role", "system"), (actor or {}).get("uid"),
                     {"fp": fp, "count": len(rows), "recipient_type": role, "auditor_id": auditor,
@@ -2334,12 +2350,15 @@ def _notification_contacts(db, n):
 
 
 def _notify_staff_user(db, n):
-    """직원 역할 알림의 수신자 User — 오디터는 케이스의 배정 오디터(_assigned_auditor_id 재사용),
-    그 외(fatwa_liaison·operator·admin)는 배정 개념이 없어 해당 역할 활성 계정 중 연락처가 있는 첫 사람(아이디순)."""
+    """개인 수신자를 우선하고, 미지정 알림은 기존 배정/역할별 수신자 선택을 유지한다."""
+    recipient = (n.payload or {}).get("recipient_user_id") if isinstance(n.payload, dict) else None
+    if recipient:
+        u = db.get(models.User, recipient)
+        return u if u is not None and not _user_suspended(db, u.user_id) else None
     if n.role == "auditor":
         uid = _assigned_auditor_id(db, n.case_id) if n.case_id else None
         u = db.get(models.User, uid) if uid else None
-        if u is not None and u.role == "auditor" and not _user_suspended(db, u.user_id):
+        if u is not None and u.role in ("auditor", "admin") and not _user_suspended(db, u.user_id):
             return u
         return None
     if n.role in ("fatwa_liaison", "operator", "admin"):
@@ -4634,37 +4653,39 @@ def list_cases(user=Depends(auth.get_current_user), db: Session = Depends(get_db
 
 # ===================== 알림 (Rizky #5) =====================
 def _notif_scope(db, user, q):
-    """알림 범위 — 인증기관 역할은 전체, 오디터·컨설턴트는 자기 조직 + 담당 케이스·담당 업체.
-    예전엔 자기 조직만 봐서, org_demo 소속 오디터에게 업체 조직의 알림이 보이지 않았다."""
-    if user["role"] in CERTIFIER_ROLES:
-        return q
-    targeted = models.Notification.payload["recipient_user_id"].as_string() == user["uid"]
+    """기존 조직/배정/개인 범위의 알림을 최신순으로 순회한다(JSON1 없는 SQLite도 지원)."""
+    ids, orgs = set(), {user["org_id"]}
     if user["role"] in ASSIGNED_ROLES:
         ids = _assigned_case_ids(db, user["uid"])
-        orgs = _my_client_org_ids(db, user["uid"])
-        conds = [models.Notification.org_id == user["org_id"]]
-        if ids:
-            conds.append(models.Notification.case_id.in_(ids))
-        if orgs:
-            conds.append(models.Notification.org_id.in_(orgs))
-        return q.filter(or_(targeted, *conds))
-    return q.filter(or_(targeted, models.Notification.org_id == user["org_id"]))
+        orgs.update(_my_client_org_ids(db, user["uid"]))
+    offset, page_size = 0, 200
+    while True:
+        page = q.order_by(models.Notification.created_at.desc()).offset(offset).limit(page_size).all()
+        for n in page:
+            recipient = (n.payload or {}).get("recipient_user_id") if isinstance(n.payload, dict) else None
+            if (user["role"] in CERTIFIER_ROLES or recipient == user["uid"]
+                    or n.org_id in orgs or n.case_id in ids):
+                yield n
+        if len(page) < page_size:
+            break
+        offset += page_size
 
 
 def _my_notifs(db, user):
-    q = _notif_scope(db, user, db.query(models.Notification))
+    # 빈 role도 기존에는 조직 공용 알림이었다. 역할은 SQL에서, 개인 수신자는 페이지별로 거른다.
+    q = db.query(models.Notification).filter(or_(models.Notification.role.is_(None),
+        models.Notification.role == "", models.Notification.role == user["role"]))
     out = []
-    for n in q.order_by(models.Notification.created_at.desc()).limit(200).all():
+    candidates = 0
+    for n in _notif_scope(db, user, q):
         recipient = (n.payload or {}).get("recipient_user_id") if isinstance(n.payload, dict) else None
         if recipient and recipient != user["uid"]:
             continue
-        if n.role and n.role != user["role"]:
-            continue
+        candidates += 1
         aid = (n.payload or {}).get("auditor_id") if isinstance(n.payload, dict) else None
-        if aid and user["role"] == "auditor" and aid != user["uid"]:
-            continue          # 특정 오디터 앞 통보는 그 오디터에게만
-        out.append(n)
-        if len(out) >= 80:
+        if not (aid and user["role"] == "auditor" and aid != user["uid"]):
+            out.append(n)     # 특정 오디터 앞 통보는 그 오디터에게만
+        if len(out) >= 80 or candidates >= 200:
             break
     return out
 
@@ -4696,10 +4717,10 @@ def read_notification(nid: str, user=Depends(auth.get_current_user), db: Session
     if not n:
         raise HTTPException(404, {"code": "NOTIF_NOT_FOUND"})
     recipient = (n.payload or {}).get("recipient_user_id") if isinstance(n.payload, dict) else None
-    if recipient and recipient != user["uid"] and user["role"] != "admin":
+    if recipient and recipient != user["uid"]:
         raise HTTPException(403, {"code": "FORBIDDEN_ORG"})
-    if user["role"] != "admin" and not _notif_scope(db, user, db.query(models.Notification)).filter(
-            models.Notification.notification_id == nid).count():
+    if user["role"] != "admin" and next(_notif_scope(db, user, db.query(models.Notification).filter(
+            models.Notification.notification_id == nid)), None) is None:
         raise HTTPException(403, {"code": "FORBIDDEN_ORG"})
     n.read = True
     db.commit()

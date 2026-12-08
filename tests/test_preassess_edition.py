@@ -125,16 +125,89 @@ def test_config_static_auth_personal_and_redirects(client, actors, monkeypatch):
         assert client.get(path, headers=actors["applicant"]["headers"]).status_code == 200, path
 
 
-@pytest.mark.parametrize("invalid", ["", "missing-account", "consultant"])
+@pytest.mark.parametrize("invalid", ["", "missing-account", "consultant", "applicant"])
 def test_reviewer_configuration_failure_is_explicit(client, actors, monkeypatch, invalid, caplog):
-    monkeypatch.setenv("GLHAC_PE_REVIEWER", actors["consultant"]["username"] if invalid == "consultant" else invalid)
+    monkeypatch.setenv("GLHAC_PE_REVIEWER", actors[invalid]["username"] if invalid in actors else invalid)
     assert client.get("/pe/config").json()["reviewer_configured"] is False
     pe.startup_warning()
     assert "PE_REVIEWER_NOT_CONFIGURED" in caplog.text
+    assert "existing auditor or admin" in caplog.text
     cid = create(client, actors); documents(cid)
     r = submit(client, actors, cid)
     assert r.status_code == 503 and r.json() == {"code": "PE_REVIEWER_NOT_CONFIGURED"}
     assert not events(cid, "ops.auditor_assigned") and not events(cid, "pe.draft")
+
+
+@pytest.mark.parametrize("reviewer_key", ["reviewer", "admin"])
+def test_suspended_reviewer_is_not_configured_and_submit_returns_503(client, actors, monkeypatch, caplog, reviewer_key):
+    reviewer = actors[reviewer_key]
+    monkeypatch.setenv("GLHAC_PE_REVIEWER", reviewer["username"])
+    with SessionLocal() as db:
+        assert pe._reviewer(db).user_id == reviewer["uid"]
+        db.add(models.WorkflowEvent(case_id="users:" + reviewer["uid"], action="user.status",
+                                    payload={"status": "suspended"}))
+        db.commit()
+        assert pe._reviewer(db) is None
+    assert client.get("/pe/config").json()["reviewer_configured"] is False
+    pe.startup_warning()
+    assert "PE_REVIEWER_NOT_CONFIGURED" in caplog.text
+    cid = create(client, actors); documents(cid)
+    response = submit(client, actors, cid)
+    assert response.status_code == 503 and response.json() == {"code": "PE_REVIEWER_NOT_CONFIGURED"}
+    assert not events(cid, "ops.auditor_assigned") and not events(cid, "pe.draft")
+
+
+@pytest.mark.parametrize("reviewer_key", ["reviewer", "admin"])
+def test_configured_reviewer_assignment_notifications_and_publication(client, actors, monkeypatch, caplog, reviewer_key):
+    reviewer = actors[reviewer_key]
+    monkeypatch.setenv("GLHAC_PE_REVIEWER", reviewer["username"])
+    assert client.get("/pe/config").json()["reviewer_configured"] is True
+    pe.startup_warning()
+    assert "PE_REVIEWER_NOT_CONFIGURED" not in caplog.text
+    with SessionLocal() as db:
+        peer = models.User(username=reviewer["username"] + "-peer", role=reviewer["role"],
+                          org_id=reviewer["org_id"], password_hash=m.auth.hash_pw("test-pass-123"))
+        db.add(peer); db.commit()
+        peer_headers = {"Authorization": "Bearer " + m.auth.make_token(peer)}
+    cid = create(client, actors); documents(cid)
+    unread_before = client.get("/notifications/unread-count", headers=reviewer["headers"]).json()["count"]
+    for _ in range(2):
+        response = submit(client, actors, cid)
+        assert response.status_code == 200, response.text
+        assert response.json()["reviewer"] == reviewer["username"]
+    assert events(cid, "ops.auditor_assigned") == [{"auditor_id": reviewer["uid"],
+                                                  "auditor_name": reviewer["username"]}]
+    with SessionLocal() as db:
+        notices = db.query(models.Notification).filter_by(case_id=cid, event_type="pe.draft").all()
+        assert len(notices) == 2
+        assert all(n.role == reviewer["role"] and n.payload == {"recipient_user_id": reviewer["uid"]}
+                   for n in notices)
+        notice_ids = {n.notification_id for n in notices}
+    # The edition's Notifications button calls this personal endpoint.
+    response = client.get("/notifications?lang=ko", headers=reviewer["headers"])
+    assert response.status_code == 200
+    received = [n for n in response.json() if n["case_id"] == cid and n["event_type"] == "pe.draft"]
+    assert {n["id"] for n in received} == notice_ids
+    assert all(n["title"] == "Pre-assessment review requested" and not n["read"] for n in received)
+    assert client.get("/notifications/unread-count", headers=reviewer["headers"]).json()["count"] == unread_before + 2
+    for headers in (peer_headers, actors["auditor"]["headers"], actors["applicant"]["headers"]):
+        response = client.get("/notifications?lang=ko", headers=headers)
+        assert response.status_code == 200
+        assert not any(n["id"] in notice_ids for n in response.json())
+    assert cid in [c["case_id"] for c in client.get("/pe/cases", headers=reviewer["headers"]).json()["items"]]
+    detail = client.get(f"/pe/cases/{cid}", headers=reviewer["headers"]).json()
+    assert detail["can_finalize"] and detail["draft"]["reviewer"] == reviewer["username"]
+    assert client.get(f"/pe/cases/{cid}", headers=actors["applicant"]["headers"]).json()["result"] is None
+    response = client.post(f"/pe/cases/{cid}/finalize", headers=reviewer["headers"], json=finalize_body())
+    assert response.status_code == 200, response.text
+    detail = client.get(f"/pe/cases/{cid}", headers=actors["applicant"]["headers"]).json()
+    assert detail["status"] == "ready" and detail["result"]["finalized_by"] == reviewer["username"]
+    assert len(events(cid, "pe.finalized")) == len(events(cid, "preassess.review")) == 1
+    response = client.get(f"/pe/cases/{cid}/report.pdf", headers=actors["applicant"]["headers"])
+    assert response.status_code == 200 and response.headers["content-type"] == "application/pdf"
+    with fitz.open(stream=response.content, filetype="pdf") as pdf:
+        text = "".join(page.get_text() for page in pdf)
+        assert reviewer["username"] in text and "DRAFT" not in text
 
 
 def test_submit_guards_then_idempotent_assignment_and_new_drafts(client, actors, monkeypatch):
@@ -174,13 +247,17 @@ def test_create_calls_existing_function_and_ignores_foreign_org(client, actors, 
         assert db.get(models.CaseApplication, response.json()["case_id"]).org_id == actors["applicant"]["org_id"]
 
 
-def test_concurrent_submit_assigns_once(client, actors):
+@pytest.mark.parametrize("reviewer_key", ["reviewer", "admin"])
+def test_concurrent_submit_assigns_once(client, actors, monkeypatch, reviewer_key):
     from concurrent.futures import ThreadPoolExecutor
+    reviewer = actors[reviewer_key]
+    monkeypatch.setenv("GLHAC_PE_REVIEWER", reviewer["username"])
     cid = create(client, actors); documents(cid)
     with ThreadPoolExecutor(max_workers=2) as pool:
         responses = list(pool.map(lambda _: submit(client, actors, cid), range(2)))
     assert all(r.status_code == 200 for r in responses), [r.text for r in responses]
-    assert len(events(cid, "ops.auditor_assigned")) == 1
+    assert events(cid, "ops.auditor_assigned") == [{"auditor_id": reviewer["uid"],
+                                                  "auditor_name": reviewer["username"]}]
     assert len(events(cid, "pe.draft")) == 2
 
 

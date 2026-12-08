@@ -6,7 +6,8 @@
 
 ```sh
 GLHAC_EDITION=preassess
-GLHAC_PE_REVIEWER=<기존 auditor 계정의 username>
+GLHAC_PE_REVIEWER=admin
+# 기존 admin 또는 auditor 계정의 username을 지정한다.
 GLHAC_PE_ORG_NAME="Halal Pre-Assessment"
 GLHAC_PE_DEFAULT_LANG=ko
 GLHAC_PE_TZ=Asia/Seoul
@@ -14,7 +15,7 @@ GLHAC_PE_TZ=Asia/Seoul
 # 선택: GLHAC_PE_LOGO_URL=https://기관주소/logo.png
 ```
 
-담당자가 미설정·미존재·auditor 이외 역할이면 시작 시 `PE_REVIEWER_NOT_CONFIGURED` 경고를 남기고, 서류 분석 후 신청 요청은 `503 {"code":"PE_REVIEWER_NOT_CONFIGURED"}`를 반환한다. 자동 파싱·검증은 기존 `GLHAC_AUTOPARSE`, `GLHAC_DOC_VERIFY` 설정과 워커를 사용한다.
+담당자는 기존 계정의 역할이 `auditor` 또는 `admin`이면 유효하다. 미설정·미존재 또는 그 외 역할(`applicant`, `consultant` 등)이면 시작 시 `PE_REVIEWER_NOT_CONFIGURED` 경고(`existing auditor or admin`)를 남기고, 서류 분석 후 신청 요청은 `503 {"code":"PE_REVIEWER_NOT_CONFIGURED"}`를 반환한다. 자동 파싱·검증은 기존 `GLHAC_AUTOPARSE`, `GLHAC_DOC_VERIFY` 설정과 워커를 사용한다.
 
 ## 기존 업로드·분석 API 확인
 
@@ -36,7 +37,7 @@ GLHAC_PE_TZ=Asia/Seoul
 - 제출은 기존 케이스 잠금 안에서 분석 완료를 확인하고 `ops.auditor_assigned`를 기록한다. payload는 기존 배정과 같은 `auditor_id`, `auditor_name`이다. 같은 담당자 배정은 중복 기록하지 않는다. 업무량·데모 계정 제한과 공동 오디터 자동배정은 호출하지 않는다.
 - 문서 판독 문제 집계, `aggregate_document_fields`, `_pending_extractions`, 원재료 기존 판정, 성적서 정량 판정을 재사용한다. 모의심사 전용 `_mock_ai_report_build`의 HPAS 생성·모의심사 섹션은 호출하지 않는다. `PREASSESS_SECTIONS`의 3섹션과 ready/supplement/reject 권고·근거를 `pe.draft` 이벤트로 저장한다.
 - suspect 후보는 원문과 의심 사유를 유지하고 `needs_confirmation`, `확인 필요`로 표시한다. 초안 생성은 문서·원재료를 변경하거나 후보를 삭제하지 않는다.
-- 담당자 알림은 기존 `_notify`로 만들며 `recipient_user_id`를 지정한다.
+- 담당자 알림은 기존 `_notify`로 만들며 `role`은 담당자의 실제 역할(`auditor` 또는 `admin`), `recipient_user_id`는 담당자 ID로 지정한다. 지정 담당자 본인의 화면 "알림" 버튼에서 새 신청을 확인할 수 있다. 목록 제목은 admin에게도 "배정된 신청"으로 표시하며, admin의 전체 케이스 열람·확정 권한은 유지한다.
 - 업체 응답에는 미확정 초안 필드 자체를 넣지 않는다. 현재 초안에 연결된 `pe.finalized`만 공개하며, 재제출하면 다시 `in_review`가 된다. 이전 보완요청 이력은 보존한다.
 - 전용판은 2인확인 없이 지정 담당자 1명 또는 admin의 finalize 한 번으로 즉시 업체에 공개한다. `finalize → _do_preassess_review`를 직접 호출하고, 그 안에서 케이스 잠금·`validate_finalization`·`record_finalization`을 유지한다. 일반 `/cases/{id}/preassess/review`의 `_two_person_gate`는 그대로다. 공용 `_do_preassess_doc_request`를 추출하여 기존 요청과 전용판 확정이 같은 회차·알림 처리를 사용한다.
 - 문서/원재료가 초안 작성 뒤 바뀌면 `DRAFT_OUTDATED`로 확정을 차단한다. 확정 전 초안은 업체에 공개되지 않으며 확정 즉시 결과와 보완요청을 공개한다.
