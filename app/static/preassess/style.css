@@ -3,3 +3,4 @@
 @media(max-width:740px){header{align-items:flex-start;flex-direction:column;padding:18px}.brand strong{font-size:17px}main{padding:0 16px;margin:20px auto}.grid{grid-template-columns:1fr}.case{align-items:flex-start;flex-direction:column}.card{padding:18px}.auth{margin:20px auto}.actions button{flex-grow:1}}
 
 .request-row{display:grid;grid-template-columns:minmax(180px,1fr) 2fr auto;gap:12px;align-items:center;margin:14px 0;padding:14px;border:1px solid var(--line);border-radius:8px}.request-row .field{margin:0}.request-row label>select{margin-top:7px}.material-judgments .badge,.suspect-candidates .badge{margin:4px 0 4px 8px;white-space:normal}input[hidden]{display:none}@media(max-width:740px){.request-row{grid-template-columns:1fr}}
+.document-checklist li{display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:8px 0}.document-checklist ul{list-style:none;padding:0}

@@ -87,8 +87,8 @@ async function appHarness(role = 'applicant', lang = 'en') {
     replaceChildren(...children) {this.children = []; this._text = ''; this.append(...children);}
     setAttribute(key, value) {this.attributes[key] = value;}
     addEventListener(key, listener) {(this.listeners[key] ||= []).push(listener);}
-    async fire(key) {
-      for (const listener of this.listeners[key] || []) await listener({preventDefault() {}, dataTransfer: {files: []}});
+    async fire(key, event = {}) {
+      for (const listener of this.listeners[key] || []) await listener({preventDefault() {}, dataTransfer: {files: []}, ...event});
     }
     remove() {this.parent.children = this.parent.children.filter(c => c !== this);}
   }
@@ -98,20 +98,23 @@ async function appHarness(role = 'applicant', lang = 'en') {
   const company = '<img src=x onerror=alert(1)> Agency';
   const model = {case_id: 'case1', company_name: company, created_at: '2026-12-08', status: 'draft_pending',
     documents: [], analysis_pending: false, doc_request_history: [], result: null, can_finalize: true,
-    scheme: 'product', request_doc_types: ['material_list', 'halal_certificate', 'other']};
-  if (role !== 'applicant') {
+    scheme: 'product', request_doc_types: ['material_list', 'halal_certificate', 'other'],
+    required_doc_types: ['nib_business_license', 'material_list', 'halal_certificate']};
+  if (role && role !== 'applicant') {
     model.status = 'in_review'; model.draft = {event_id: 'draft1', recommendation: 'supplement',
       sections: Object.fromEntries(PE.sections.map(key => [key, {ok: false, verdict: 'supplement',
         grounds: [{text: '<script>alert(1)</script>'}], confirmation_needed: [{value: 'Korea'}]}]))};
   }
-  const calls = [], xhrs = [], timers = [];
+  const calls = [], xhrs = [], timers = [], intervals = [];
   let docs = [];
   const fetch = async (url, options = {}) => {
     calls.push({url, method: options.method, body: options.body ? JSON.parse(options.body) : null});
     let data;
-    if (url === '/pe/config') data = {org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
+    if (url === '/pe/config') data = {org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
     else if (url === '/pre/i18n.json') data = dict;
     else if (url === '/auth/me') data = {role, username: 'test'};
+    else if (url === '/auth/register') data = {role: 'applicant', username: 'new-company', token: 'new-token'};
+    else if (url === '/pe/cases' && options.method === 'POST') data = model;
     else if (url === '/pe/cases') data = {items: [model]};
     else if (url.startsWith('/cases/case1/documents')) data = docs;
     else if (url === '/pe/cases/case1/submit') {model.status = 'in_review'; data = {ok: true};}
@@ -132,8 +135,13 @@ async function appHarness(role = 'applicant', lang = 'en') {
     send(body) {this.body = JSON.parse(body); xhrs.push(this);}
     abort() {this.onabort();}
     finish() {
-      docs = [{document_id: 'doc1', confidence: null, fields: {}}];
-      model.documents = [{document_id: 'doc1', filename: '<svg onload=x>.pdf', analysis_pending: true}];
+      const id = 'doc' + (docs.length + 1);
+      docs.push({document_id: id, confidence: null, fields: {}});
+      model.documents.push({document_id: id, filename: this.body.filename || 'archive-evidence.pdf',
+        doc_type: 'other', recognized: false, analysis_pending: true});
+      if (this.url.endsWith('/intake-zip-stream') && this.responseText === '{}') {
+        this.responseText = 'data: {"type":"result","skipped_entries":0}\n\n';
+      }
       model.analysis_pending = true; this.onload(); this.onloadend();
     }
   }
@@ -141,16 +149,143 @@ async function appHarness(role = 'applicant', lang = 'en') {
     readAsDataURL() {this.result = 'data:application/pdf;base64,cGRm'; queueMicrotask(() => this.onload());}
   }
   const context = {PE, document: {createElement: tag => new Element(tag), getElementById: get, documentElement: {}},
-    window: {addEventListener() {}}, sessionStorage: {getItem: () => 'token', setItem() {}, removeItem() {}},
+    window: {addEventListener() {}}, sessionStorage: {getItem: () => role ? 'token' : null, setItem() {}, removeItem() {}},
     localStorage: {getItem: () => lang, setItem() {}}, fetch, AbortController, DOMException,
     FileReader: Reader, XMLHttpRequest: XHR, crypto: require('node:crypto').webcrypto,
-    setInterval() {}, setTimeout(callback, ms) {if (ms === 2500) timers.push(callback);}, URL};
+    setInterval(callback) {intervals.push(callback);}, setTimeout(callback, ms) {if (ms === 2500) timers.push(callback);}, URL};
   await vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context);
   const click = text => {const node = all().find(n => n.tagName === 'button' && n.textContent === text); assert.ok(node, text); return node.fire('click');};
-  return {all, get, click, calls, xhrs, timers, model, company,
-    completeAnalysis() {docs[0].confidence = .99; model.analysis_pending = false; model.documents[0].analysis_pending = false;}};
+  return {all, get, click, calls, xhrs, timers, intervals, model, company,
+    completeAnalysis() {docs.forEach(d => {d.confidence = .99;}); model.analysis_pending = false;
+      model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} signup asks only for account, email, password and consent`, async () => {
+    const app = await appHarness(null, lang);
+    await app.click(dict[lang].signup);
+    const fields = app.all().filter(n => n.tagName === 'input' && n.type !== 'checkbox');
+    assert.deepEqual(fields.map(n => n.name).sort(), ['email', 'password', 'username']);
+    assert.equal(fields.find(n => n.name === 'password').minLength, 8);
+    const consent = app.all().find(n => n.type === 'checkbox');
+    assert.equal(consent.required, true);
+    assert.ok(app.get('main').textContent.includes(dict[lang].signup_documents_hint));
+    fields.find(n => n.name === 'username').value = 'new-company';
+    fields.find(n => n.name === 'email').value = 'office@example.com';
+    fields.find(n => n.name === 'password').value = 'password-123'; consent.checked = true;
+    await app.all().find(n => n.tagName === 'form').fire('submit');
+    assert.deepEqual(app.calls.find(c => c.url === '/auth/register').body,
+      {username: 'new-company', password: 'password-123', company_email: 'office@example.com', email_consent: true});
+    assert.ok(!app.calls.some(c => /ocr-extract|documents|intake-zip-stream/.test(c.url)));
+    await app.click(dict[lang].new_case);
+    assert.equal(app.all().find(n => n.name === 'company_optional').required, false);
+    await app.all().find(n => n.tagName === 'form').fire('submit');
+    assert.deepEqual(app.calls.find(c => c.url === '/pe/cases' && c.method === 'POST').body, {company_name: ''});
+  });
+
+  test(`real ${lang} checklist distinguishes recognized, pending, missing and unknown documents`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.documents = [
+      {filename: '<registration>.pdf', doc_type: 'nib_business_license', recognized: true, analysis_pending: false},
+      {filename: 'materials.pdf', doc_type: 'material_list', recognized: false, analysis_pending: true},
+      {filename: '<unknown>.pdf', doc_type: 'other', recognized: false, analysis_pending: false}];
+    await app.click(app.company);
+    const checklist = app.all().find(n => n.className === 'card document-checklist');
+    const rows = checklist.children.find(n => n.tagName === 'ul').children;
+    assert.equal(rows.length, 3);
+    assert.ok(rows[0].textContent.includes(dict[lang].required));
+    assert.ok(rows[0].textContent.includes(dict[lang].recognized));
+    assert.ok(rows[0].textContent.includes(dict[lang].uploaded));
+    assert.ok(rows[1].textContent.includes(dict[lang].analysis));
+    assert.ok(rows[2].textContent.includes(dict[lang].not_uploaded));
+    assert.ok(app.get('main').textContent.includes(dict[lang].unrecognized));
+    assert.ok(app.get('main').textContent.includes(dict[lang].upload_hint));
+    const drop = app.all().find(n => n.className === 'drop');
+    assert.ok(app.get('main').children.indexOf(checklist) < app.get('main').children.indexOf(drop.parent));
+    assert.ok(!app.all().find(n => n.type === 'file').disabled);
+    assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
+  });
+
+  for (const role of ['applicant', 'auditor']) {
+    test(`real ${lang} ${role} list and detail use the server pending-company flag`, async () => {
+      const app = await appHarness(role, lang);
+      app.model.company_name = null; app.model.company_name_pending = true;
+      await app.click(dict[lang].refresh);
+      assert.ok(app.get('main').textContent.includes(dict[lang].company_pending));
+      assert.ok(!app.get('main').textContent.includes('My Company'));
+      await app.click(dict[lang].company_pending);
+      assert.equal(app.all().find(n => n.tagName === 'h1').textContent, dict[lang].company_pending);
+    });
+  }
+}
+
+test('checklist follows the server scheme requirements without adding product-only documents', async () => {
+  const app = await appHarness(); app.model.scheme = 'logistics';
+  app.model.required_doc_types = ['nib_business_license', 'vehicle_list'];
+  await app.click(app.company);
+  const list = app.all().find(n => n.className === 'card document-checklist').children.find(n => n.tagName === 'ul');
+  assert.equal(list.children.length, 2);
+  assert.ok(!list.textContent.includes('Material list'));
+  assert.ok(!list.textContent.includes('Halal certificate'));
+});
+
+test('multiple mixed archives and files use supported endpoints and allow later single uploads and drops', async () => {
+  const app = await appHarness(); await app.click(app.company);
+  let input = app.all().find(n => n.type === 'file');
+  assert.equal(input.multiple, true);
+  for (const ext of ['.pdf', '.zip', '.rar', '.7z']) assert.ok(input.accept.split(',').includes(ext));
+  for (const lang of ['ko', 'en', 'id']) assert.match(dict[lang].formats, /ZIP, RAR, 7z/);
+  const files = ['first.pdf', 'batch.ZIP', 'batch.RAR', 'batch.7Z', 'last.pdf'];
+  input.files = files.map(name => ({name, size: 3})); input.value = 'old-selection'; await input.fire('change');
+  assert.equal(input.value, '');
+  for (let i = 0; i < files.length; i++) {
+    await tick(); assert.equal(app.xhrs.length, i + 1);
+    const archive = i > 0 && i < 4;
+    assert.equal(app.xhrs[i].url, '/cases/case1/' + (archive ? 'intake-zip-stream' : 'documents'));
+    assert.equal(!!app.xhrs[i].body.zip_b64, archive);
+    if (!archive) assert.equal(app.xhrs[i].body.filename, files[i]);
+    app.xhrs[i].finish(); await tick();
+  }
+  input = app.all().find(n => n.type === 'file'); assert.ok(!input.disabled);
+  input.files = [{name: 'extra.pdf', size: 3}]; await input.fire('change'); await tick();
+  assert.equal(app.xhrs[5].body.filename, 'extra.pdf'); app.xhrs[5].finish(); await tick();
+  const drop = app.all().find(n => n.className === 'drop');
+  await drop.fire('drop', {dataTransfer: {files: [{name: 'dropped.pdf', size: 3}]}}); await tick();
+  assert.equal(app.xhrs[6].body.filename, 'dropped.pdf'); app.xhrs[6].finish(); await tick();
+  assert.equal(app.model.documents.length, 7);
+  assert.ok(!app.get('message').textContent);
+});
+
+test('supported RAR/7z stream errors remain failed uploads with a retry action', async () => {
+  for (const name of ['proof.rar', 'proof.7z']) {
+    const app = await appHarness(); await app.click(app.company);
+    const input = app.all().find(n => n.type === 'file');
+    input.files = [{name, size: 3}]; await input.fire('change'); await tick();
+    app.xhrs[0].responseText = 'data: {"type":"error","message":"invalid archive"}\n\n';
+    app.xhrs[0].finish(); await tick();
+    assert.equal(app.get('message').textContent, dict.en.archive_incomplete);
+    assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict.en.retry));
+  }
+});
+
+test('analysis completion updates the pending company name and checklist without a manual refresh', async () => {
+  const app = await appHarness();
+  app.model.company_name = null; app.model.company_name_pending = true;
+  app.model.analysis_pending = true;
+  app.model.documents = [{filename: 'registration.pdf', doc_type: 'other', analysis_pending: true, recognized: false}];
+  await app.click(app.company);
+  assert.equal(app.all().find(n => n.tagName === 'h1').textContent, dict.en.company_pending);
+  app.model.company_name = 'Registered Company'; app.model.company_name_pending = false;
+  app.model.analysis_pending = false;
+  Object.assign(app.model.documents[0], {doc_type: 'nib_business_license', analysis_pending: false, recognized: true});
+  await app.intervals[0]();
+  assert.equal(app.all().find(n => n.tagName === 'h1').textContent, 'Registered Company');
+  const checklist = app.all().find(n => n.className === 'card document-checklist');
+  assert.ok(checklist.children.find(n => n.tagName === 'ul').children[0].textContent.includes(dict.en.recognized));
+  const reads = app.calls.length; await app.intervals[0]();
+  assert.equal(app.calls.length, reads, 'Completed draft preparation does not keep polling');
+});
 
 test('real applicant UI treats hostile strings as text and awaits upload AND analysis before submitting', async () => {
   const app = await appHarness();

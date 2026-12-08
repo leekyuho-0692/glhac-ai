@@ -7,6 +7,7 @@
     uploads: [], uploadTask: null, submitting: false, controller: new AbortController(), editor: null,
     loading: false};
   const t = key => (state.dictionary[state.lang] || {})[key] || key;
+  const companyName = c => c.company_name_pending ? t('company_pending') : c.company_name || t('company_pending');
   const locked = () => !!state.uploadTask || state.submitting || state.loading;
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -103,12 +104,12 @@
     const username = field(form, 'username'); username.autocomplete = 'username';
     const password = field(form, 'password', '', 'password');
     password.autocomplete = state.signup ? 'new-password' : 'current-password';
-    let company, email, consent;
+    let email, consent;
     if (state.signup) {
       password.minLength = 8; password.placeholder = t('password_hint');
-      company = field(form, 'company'); email = field(form, 'email', '', 'email');
+      email = field(form, 'email', '', 'email');
       const label = el('label', null, 'check'); consent = el('input'); consent.type = 'checkbox'; consent.required = true;
-      label.append(consent, el('span', t('consent'))); form.append(label);
+      label.append(consent, el('span', t('consent'))); form.append(label, notice(t('signup_documents_hint')));
     }
     const submit = el('button', t(state.signup ? 'signup' : 'login'), 'primary'); submit.type = 'submit';
     form.append(submit, button(state.signup ? 'back_login' : 'signup', () => {state.signup = !state.signup; render();}));
@@ -116,7 +117,7 @@
       event.preventDefault(); submit.disabled = true; message('');
       try {
         const body = {username: username.value.trim(), password: password.value};
-        if (state.signup) Object.assign(body, {company_name: company.value.trim(), company_email: email.value.trim(), email_consent: consent.checked});
+        if (state.signup) Object.assign(body, {company_email: email.value.trim(), email_consent: consent.checked});
         setSession(await json(state.signup ? '/auth/register' : '/auth/login', 'POST', body));
         if (['applicant', 'auditor', 'admin'].includes(state.user.role)) await loadList(); else render();
       } catch (error) {showError(error);} finally {submit.disabled = false;}
@@ -141,14 +142,15 @@
     if (!cases.length) main.append(notice(t('empty')));
     for (const c of cases) {
       const card = el('article', null, 'card case');
-      const link = button('company', () => openCase(c.case_id)); link.textContent = c.company_name || c.case_id;
+      const link = button('company', () => openCase(c.case_id)); link.textContent = companyName(c);
       card.append(link, badge(c.status), el('span', PE.formatDate(c.created_at, state.config.timezone), 'muted')); main.append(card);
     }
   }
   function newCase() {
     const main = $('main'); main.replaceChildren();
     const form = el('form', null, 'card auth'); form.append(el('h1', t('new_case')));
-    const company = field(form, 'company', '');
+    const company = field(form, 'company_optional', '', 'text', false);
+    form.append(notice(t('signup_documents_hint')));
     const submit = el('button', t('create'), 'primary'); submit.type = 'submit';
     form.append(submit, button('cancel', render)); main.append(form);
     form.addEventListener('submit', async event => {
@@ -178,7 +180,7 @@
     const top = el('div', null, 'actions'); top.append(button('back', async () => {
       state.selected = null; state.editor = null; await loadList();
     }, '', locked()), button('refresh', reloadCase, '', locked()), badge(c.status)); main.append(top);
-    main.append(el('h1', c.company_name || c.case_id));
+    main.append(el('h1', companyName(c)));
     if (view.waiting) main.append(notice(t('waiting')));
     if (c.draft_outdated) main.append(notice(t(state.user.role === 'applicant' ? 'resubmit_changed' : 'awaiting_resubmission'), true));
     if (c.status === 'reject') main.append(notice(t('rejected_hint')));
@@ -188,9 +190,12 @@
     for (const d of c.documents) {
       const row = el('div', null, 'file'); row.append(el('span', d.filename));
       if (d.has_file) row.append(button('preview', () => download('/documents/' + encodeURIComponent(d.document_id) + '/file', d.filename, true)));
-      if (d.analysis_pending) row.append(el('small', t('analysis'), 'muted')); files.append(row);
+      row.append(el('small', t('uploaded') + ' · ' + (d.analysis_pending ? t('analysis') :
+        d.recognized ? PE.docLabel(d.doc_type, (state.config.doc_types || {})[state.lang] || {}, t('other')) + ' · ' + t('recognized') : t('unrecognized')), 'muted'));
+      files.append(row);
     }
     main.append(files);
+    checklistView(main);
     if (view.canUpload) uploadView(main);
     if (view.canDownload) main.append(button('pdf', () => download('/pe/cases/' + encodeURIComponent(c.case_id) + '/report.pdf?lang=' + state.lang, 'preassess.pdf'), 'primary'));
     if (view.showDraft && c.draft) reviewerView(main);
@@ -218,19 +223,34 @@
     if ((result.doc_request_items || []).length) {card.append(el('h3', t('doc_requests'))); itemsView(card, result.doc_request_items);}
     parent.append(card);
   }
+  function checklistView(parent) {
+    const c = state.selected, card = el('section', null, 'card document-checklist');
+    card.append(el('h2', t('document_checklist')));
+    const list = el('ul'), labels = (state.config.doc_types || {})[state.lang] || {};
+    for (const type of c.required_doc_types || []) {
+      const docs = c.documents.filter(d => d.doc_type === type);
+      const status = !docs.length ? t('not_uploaded') : t('uploaded') + ' · ' +
+        (docs.some(d => d.recognized) ? t('recognized') : docs.some(d => d.analysis_pending) ? t('analysis') : t('unrecognized'));
+      const row = el('li');
+      row.append(el('strong', PE.docLabel(type, labels, t('other'))), el('span', t('required'), 'badge'), el('span', status));
+      list.append(row);
+    }
+    card.append(list); parent.append(card);
+  }
   function uploadView(parent) {
     const card = el('section', null, 'card'), drop = el('div', null, 'drop');
     const input = el('input'); input.type = 'file'; input.multiple = true; input.disabled = locked();
+    input.accept = '.pdf,.png,.jpg,.jpeg,.webp,.gif,.doc,.docx,.xls,.xlsx,.csv,.txt,.hwp,.mp4,.mov,.webm,.m4v,.zip,.rar,.7z';
     input.hidden = true;
     input.setAttribute('aria-label', t('choose'));
     drop.append(el('strong', t('drop')), el('p', t('formats'), 'muted'), input,
       button('choose', () => input.click(), '', locked()),
       el('p', state.uploads.length ? t('files_selected').replace('{count}', state.uploads.length) : t('no_files_selected'), 'muted'));
-    input.addEventListener('change', () => startUploads(Array.from(input.files)));
+    input.addEventListener('change', () => {startUploads(Array.from(input.files)); input.value = '';});
     drop.addEventListener('dragover', event => {event.preventDefault(); drop.classList.add('over');});
     drop.addEventListener('dragleave', () => drop.classList.remove('over'));
     drop.addEventListener('drop', event => {event.preventDefault(); drop.classList.remove('over'); if (!locked()) startUploads(Array.from(event.dataTransfer.files));});
-    card.append(drop);
+    card.append(notice(t('upload_hint')), drop);
     state.uploads.forEach((item, i) => {
       const row = el('div', null, 'upload-row'); row.append(el('span', item.file.name));
       const progress = el('progress'); progress.id = 'upload-' + i; progress.max = 100; progress.value = item.progress;
@@ -456,10 +476,12 @@
     }
     if (state.user && ['applicant', 'auditor', 'admin'].includes(state.user.role)) await loadList(); else render();
     setInterval(async () => {
-      if (!state.user || state.user.role !== 'applicant' || !state.selected || state.selected.status !== 'in_review' || locked()) return;
+      if (!state.user || state.user.role !== 'applicant' || !state.selected || locked() ||
+          (state.selected.status !== 'in_review' && !state.selected.analysis_pending)) return;
       try {
         const id = state.selected.case_id, updated = await json('/pe/cases/' + encodeURIComponent(id));
-        if (state.selected?.case_id === id && (state.selected.status !== updated.status ||
+        if (!locked() && state.selected?.case_id === id && (state.selected.analysis_pending ||
+            state.selected.status !== updated.status || state.selected.company_name !== updated.company_name ||
             state.selected.draft_outdated !== updated.draft_outdated)) {
           state.selected = updated; render();
         }

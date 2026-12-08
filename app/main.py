@@ -7512,6 +7512,9 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         if doc.doc_type not in intake._APPLICANT_DOCS:
             return {}
     f, text = dict(doc.fields or {}), doc.text_full or ""
+    from .routers import preassess_edition as edition
+    edition_on = edition.enabled()
+    replaceable_name = edition.company_name_pending if edition_on else _is_co_placeholder
     is_nib = doc.doc_type == "nib_business_license"
     candidates = ({k: f.get(k) for k in ("company_name", "nib", "address", "responsible_person")}
                   if is_nib else {k: f.get(k) for k in ("factory_reg_no", "factory_address")})
@@ -7570,6 +7573,13 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
     elif not is_nib and not (company_matches and intake.autofill_value_in_text("company_name", company, text)
                             or number_matches):
         reason = "ownership_unconfirmed"
+    # Account-only signup has no identity to match yet. Only the first grounded
+    # registration may establish it; number/type/conflict gates above still apply.
+    if (edition_on and is_nib and reason == "ownership_unconfirmed"
+            and replaceable_name(c.company_name) and org and replaceable_name(org.name)
+            and not names and not refs and not current_nib and not replaceable_name(company)
+            and intake.autofill_value_in_text("company_name", company, text)):
+        reason = None
 
     applied, conflicts = {}, []
     case_changes = {}
@@ -7593,6 +7603,8 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         src = source_field or field
         key = (scope + "." if scope != "case" else "") + field
         authoritative = is_nib and number_matches and scope == "case" and field in ("nib", "company_name", "address")
+        if edition_on and scope == "case" and field == "company_name":
+            authoritative = False  # An existing real name is never replaced in the edition.
         if current == value or (not authoritative and _autofill_key(current, src) == _autofill_key(value, src)):
             return
         blocked = reason
@@ -7604,7 +7616,7 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         if not blocked and changes.get(key, {}).get("status") == "reverted":
             blocked = "verify_failed"   # 실패로 회수된 후보는 사람이 확인해야 다시 반영한다.
         if (not blocked and not authoritative and current not in (None, "")
-                and not (field == "company_name" and _is_co_placeholder(current))):
+                and not (field == "company_name" and replaceable_name(current))):
             blocked = "value_conflict"
         if not blocked and not evidence(src, value, text):
             blocked = "value_not_in_text"
@@ -7650,6 +7662,12 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
     if case_changes:
         write_case(db, c, base=base_case if base_case is not None else case_snapshot(c),
                    changes=case_changes, source="owned_autofill")
+    if edition_on and is_nib and "company_name" in applied and org:
+        org = db.get(models.Org, c.org_id, populate_existing=True, with_for_update=True)
+        if (org.name or "").strip() == "My Company":
+            # Keep rollback provenance with the case name, not a second identity candidate.
+            changes["company_name"]["pe_org_name_before"] = org.name
+            org.name = applied["company_name"]
 
     # 신청 업체와 일치하는 공장만 조직 자산으로 등록한다. OEM 등은 사람이 선택한다.
     if not is_nib and reason in (None, "factory_conflict") and candidates and company_matches:
@@ -7795,6 +7813,10 @@ def _revert_failed_autofill(db, c, doc):
             change["status"] = "superseded"
             continue
         before = change.get("before")
+        if scope == "case" and field == "company_name" and "pe_org_name_before" in change:
+            org = db.get(models.Org, c.org_id, populate_existing=True, with_for_update=True)
+            if org and org.name == value:
+                org.name = change["pe_org_name_before"]
         if is_profile:
             profile = dict(case_changes.get("profile_ext", c.profile_ext or {})
                            if scope == "profile" else obj.profile_ext or {})

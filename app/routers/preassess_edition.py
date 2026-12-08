@@ -29,6 +29,12 @@ def enabled():
     return os.environ.get("GLHAC_EDITION") == "preassess"
 
 
+def company_name_pending(name):
+    # Only the registration default is replaceable; real names containing words
+    # such as "Demo" or "Test" must remain intact in this edition.
+    return (name or "").strip() in ("", "My Company")
+
+
 def require_edition():
     if not enabled():
         raise HTTPException(404, {"code": "NOT_FOUND"})
@@ -154,7 +160,7 @@ class EditionMiddleware(BaseHTTPMiddleware):
             if intake_ok or file_ok or personal:
                 await run_in_threadpool(_guard_intake, path, method, request.headers.get("authorization"))
             if (method, path) == ("POST", "/auth/register"):
-                # Mirror the public limiter, including registration attachments.
+                # Bound the original body before discarding legacy signup fields.
                 limit = (_m._PUBLIC_UPLOAD_BODY_MAX_BYTES if path in _m._PUBLIC_UPLOAD_PATHS
                          else _m._PUBLIC_BODY_MAX_BYTES)
                 too_large = JSONResponse({"detail": {"code": "REQUEST_TOO_LARGE", "max_bytes": limit}}, status_code=413)
@@ -174,11 +180,12 @@ class EditionMiddleware(BaseHTTPMiddleware):
                     body = json.loads(raw)
                 except (ValueError, TypeError):
                     body = None  # Existing validation owns malformed JSON.
-                if isinstance(body, dict) and (
-                    body.get("role", "applicant") != "applicant" or body.get("requested_role") or
-                    body.get("consultant_id") or body.get("invite_code")
-                ):
-                    return JSONResponse({"code": "NOT_IN_EDITION"}, status_code=404)
+                if isinstance(body, dict):
+                    allowed_fields = {"username", "password", "company_email", "email_consent"}
+                    request._body = json.dumps({k: v for k, v in body.items() if k in allowed_fields}).encode()
+                    request.scope["headers"] = [(k, v) for k, v in request.scope["headers"]
+                                                if k.lower() != b"content-length"] + [
+                        (b"content-length", str(len(request._body)).encode())]
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
         response = await call_next(request)
@@ -232,6 +239,13 @@ def _request_doc_types(c):
         logistics = {"logistics_scope", "warehouse_layout", "vehicle_list", "cleaning_sop"}
         types = [key for key in _m.intake.DOC_TYPES if key not in logistics]
     return list(dict.fromkeys(key for key in types if key != "other")) + ["other"]
+
+
+def _required_doc_types(c):
+    profile = c.profile_ext or {}
+    required = _m.intake.doc_requirements(c.pathway, profile.get("country"), c.is_msme,
+        c.scheme or "product", c.logistics_scope, profile.get("sector"))["required"]
+    return list(dict.fromkeys(["nib_business_license", *required]))
 
 
 def startup_warning():
@@ -373,6 +387,9 @@ def _build_draft(db, c, docs):
                                        for lang in ("ko", "en", "id")}}
             doc_issues.append(reason)
     reasons.extend(doc_issues)
+    registration_missing = not any(d.doc_type == "nib_business_license" for d in docs)
+    if registration_missing:
+        reasons.append(_ground("documents", "BUSINESS_REGISTRATION_MISSING", "business_registration_missing"))
     reasons.append(_ground("documents", "DOCUMENTS_ANALYZED", "documents_analyzed", count=len(docs)))
     blocked = any(m.screen_result == "BLOCK" for m in materials)
     quant = _m._case_quant_verdict(db, c.case_id)
@@ -396,7 +413,7 @@ def _build_draft(db, c, docs):
         reasons.append(_ground("process", "PROCESS_REVIEW", "process_review"))
     else:
         reasons.append(_ground("process", "PROCESS_EXTRACTED", "process_extracted", count=len(process_steps)))
-    verdicts = {"documents": "supplement" if doc_issues else "ready",
+    verdicts = {"documents": "supplement" if doc_issues or registration_missing else "ready",
                 "materials": material_verdict, "process": "ready" if process_ok else "supplement"}
     sections = {key: {"verdict": verdicts[key], "ok": verdicts[key] == "ready", "note": "",
                       "grounds": [r for r in reasons if r["section"] == key]}
@@ -429,15 +446,20 @@ def _case_data(db, c, user, *, detail=False):
     final = _current_result(db, c.case_id, draft)
     status = (final.payload or {})["verdict"] if final else "in_review" if draft else "draft_pending"
     asg = _assignment(db, c.case_id)
-    data = {"case_id": c.case_id, "company_name": c.company_name,
+    pending_name = company_name_pending(c.company_name)
+    data = {"case_id": c.case_id, "company_name": None if pending_name else c.company_name,
+            "company_name_pending": pending_name,
             "created_at": c.created_at.isoformat(), "status": status,
             "reviewer": asg.get("auditor_name"), "result": _event_data(final)}
     if detail:
         docs = _documents(db, c.case_id)
         data.update(scheme=c.scheme or "product", request_doc_types=_request_doc_types(c),
+                    required_doc_types=_required_doc_types(c),
                     documents=[{"document_id": d.document_id, "filename": d.filename,
                                 "doc_type": d.doc_type, "has_file": bool(d.content_b64),
                                 "analysis_pending": _busy([d]),
+                                "recognized": bool(d.doc_type in _m.intake.DOC_TYPES_ALL and d.doc_type != "other"
+                                    and not _busy([d]) and not (d.fields or {}).get("_ocr_error")),
                                 "file_url": "/documents/" + d.document_id + "/file"} for d in docs],
                     analysis_pending=_busy(docs), doc_request_history=_m._preassess_doc_requests(db, c.case_id),
                     draft_outdated=bool(draft and not final and
@@ -677,7 +699,7 @@ def report(case_id: str, lang: str = "ko", user=Depends(_m.auth.get_current_user
         blocks.append({"type": "image", "data": logo_data, "width": 90})
     verdict = data.get("verdict") or data.get("recommendation")
     blocks += [{"type": "heading", "text": tr["report"]},
-               {"type": "para", "text": c.company_name or ""},
+               {"type": "para", "text": tr["company_pending"] if company_name_pending(c.company_name) else c.company_name},
                {"type": "kv", "label": tr["result"], "value": tr[verdict]},
                {"type": "kv", "label": tr["finalized_by"], "value": data.get("finalized_by") or tr["ai_draft"]},
                {"type": "kv", "label": tr["date"], "value": formatted_time}]
