@@ -346,7 +346,9 @@ def test_identity_change_uses_renewal_without_changing_parent(client, tokens):
 
 @pytest.mark.parametrize("status", sorted(sm.TERMINAL_STATES))
 @pytest.mark.parametrize("method,path", WRITE_ROUTES, ids=[f"{method} {path}" for method, path in WRITE_ROUTES])
-def test_all_case_write_routes_reject_closed_cases(client, tokens, status, method, path):
+def test_all_case_write_routes_reject_closed_cases(client, tokens, status, method, path, monkeypatch):
+    if path.startswith("/pe/"):
+        monkeypatch.setenv("GLHAC_EDITION", "preassess")  # 전용 라우트도 활성 상태에서 같은 종결 가드 검증
     if (method, path) in getattr(m, "CLOSED_CASE_WRITE_EXCEPTIONS", {}):
         return  # 아래 예외 계약 테스트에서 별도 검증한다.
     cid = case(status)

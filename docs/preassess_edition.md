@@ -1,0 +1,263 @@
+# GL-HAC 사전심사 전용판 구현 보고
+
+작업 기준: `feat/preassess-edition`, `origin/main c48f161`. 커밋·push·배포는 하지 않았다.
+
+`GLHAC_EDITION=preassess`일 때 `/pre/` 화면과 `/pe` API를 사용한다. 환경변수가 없거나 다른 값이면 기존 요청을 ASGI에서 그대로 전달하고 `/pe`, `/pre`는 404로 처리한다. 신규 라우트는 기존 OpenAPI에도 추가하지 않는다. 기준 커밋과 변경본의 정렬된 OpenAPI JSON을 `cmp`로 대조했고 바이트가 일치했다(SHA-256 `cecac8534abe67f9129060191e5425a5d7ad858550dbcb39d3a47bdfd75be1f2`).
+
+```sh
+GLHAC_EDITION=preassess
+GLHAC_PE_REVIEWER=<기존 auditor 계정의 username>
+GLHAC_PE_ORG_NAME="Halal Pre-Assessment"
+GLHAC_PE_DEFAULT_LANG=ko
+GLHAC_PE_TZ=Asia/Seoul
+# 전용판은 2인확인 없음. GLHAC_TWO_PERSON=strict도 전용판 finalize에는 적용되지 않는다.
+# 선택: GLHAC_PE_LOGO_URL=https://기관주소/logo.png
+```
+
+담당자가 미설정·미존재·auditor 이외 역할이면 시작 시 `PE_REVIEWER_NOT_CONFIGURED` 경고를 남기고, 서류 분석 후 신청 요청은 `503 {"code":"PE_REVIEWER_NOT_CONFIGURED"}`를 반환한다. 자동 파싱·검증은 기존 `GLHAC_AUTOPARSE`, `GLHAC_DOC_VERIFY` 설정과 워커를 사용한다.
+
+## 기존 업로드·분석 API 확인
+
+정본 화면은 `app/static/v4/js/ent-apply-more.js`의 `App.entaUpload`, `ENTA_runBulk`, `ENTA_pollBulk`, `App.entaZip`이다.
+
+| 용도 | 기존 API | 전용판 사용 |
+|---|---|---|
+| 개별 서류 업로드 | `POST /cases/{case_id}/documents` | 그대로 호출. `filename`, `file_b64`, 재시도용 `upload_id` 전송. 기존 `autoparse_enqueue`가 분석 시작 |
+| 서류·분석 상태 조회 | `GET /cases/{case_id}/documents?lang=ko\|en\|id` | 그대로 폴링. `confidence`, `autoparse_queued`와 전용 상세의 검증 큐 상태를 함께 확인 |
+| ZIP/RAR/7z 인테이크 | `POST /cases/{case_id}/intake-zip-stream` | 기존 `zip_b64` 및 SSE 결과 재사용 |
+| 추출 후보 후속 확인 | `GET /cases/{case_id}/pending-extractions` | v4에서 사용. 전용판은 서버 내부 `_pending_extractions`를 초안 생성에 사용하므로 이 API는 열지 않음 |
+| 원본 미리보기 | `GET /documents/{document_id}/file` | 기존 파일 API 재사용. 현재 담당자·소유 조직·admin 권한을 추가 확인 |
+
+새 업로드·분석 엔드포인트는 만들지 않았다. v4 화면에서 부가 호출하는 체크리스트·계약·청구서·save-draft 경로도 전용 화면에는 필요 없어 허용하지 않는다.
+
+## 저장 및 검토 흐름
+
+- 케이스 생성은 기존 `create_case`를 직접 호출한다. 신청자의 토큰 조직을 사용한다.
+- 제출은 기존 케이스 잠금 안에서 분석 완료를 확인하고 `ops.auditor_assigned`를 기록한다. payload는 기존 배정과 같은 `auditor_id`, `auditor_name`이다. 같은 담당자 배정은 중복 기록하지 않는다. 업무량·데모 계정 제한과 공동 오디터 자동배정은 호출하지 않는다.
+- 문서 판독 문제 집계, `aggregate_document_fields`, `_pending_extractions`, 원재료 기존 판정, 성적서 정량 판정을 재사용한다. 모의심사 전용 `_mock_ai_report_build`의 HPAS 생성·모의심사 섹션은 호출하지 않는다. `PREASSESS_SECTIONS`의 3섹션과 ready/supplement/reject 권고·근거를 `pe.draft` 이벤트로 저장한다.
+- suspect 후보는 원문과 의심 사유를 유지하고 `needs_confirmation`, `확인 필요`로 표시한다. 초안 생성은 문서·원재료를 변경하거나 후보를 삭제하지 않는다.
+- 담당자 알림은 기존 `_notify`로 만들며 `recipient_user_id`를 지정한다.
+- 업체 응답에는 미확정 초안 필드 자체를 넣지 않는다. 현재 초안에 연결된 `pe.finalized`만 공개하며, 재제출하면 다시 `in_review`가 된다. 이전 보완요청 이력은 보존한다.
+- 전용판은 2인확인 없이 지정 담당자 1명 또는 admin의 finalize 한 번으로 즉시 업체에 공개한다. `finalize → _do_preassess_review`를 직접 호출하고, 그 안에서 케이스 잠금·`validate_finalization`·`record_finalization`을 유지한다. 일반 `/cases/{id}/preassess/review`의 `_two_person_gate`는 그대로다. 공용 `_do_preassess_doc_request`를 추출하여 기존 요청과 전용판 확정이 같은 회차·알림 처리를 사용한다.
+- 문서/원재료가 초안 작성 뒤 바뀌면 `DRAFT_OUTDATED`로 확정을 차단한다. 확정 전 초안은 업체에 공개되지 않으며 확정 즉시 결과와 보완요청을 공개한다.
+- `pe.finalized`에 결과·3섹션·사유·보완요청·확정자·초안 ID를 저장한다. PDF는 기존 `_render_pdf_rich`와 동일한 폰트 처리를 사용하며, 미확정 PDF에는 모든 페이지에 `초안 / DRAFT` 워터마크를 넣는다.
+
+## 허용 경로와 단일 담당자 확정
+
+메서드와 전체 경로를 함께 검사한다. `/cases/*` 전체를 허용하지 않는다.
+
+- `GET /health`, `/pe/*`, `/pre/*`
+- 로그인·가입·로그아웃·토큰 갱신·비밀번호 변경·공개 OCR·아이디 중복확인·`/auth/me`
+- 위 표의 업로드·폴링·압축 인테이크·원본 파일 API
+- 알림 목록/미확인 수/읽음 처리, `/me/profile`, `/me/contact`
+
+그 외 API는 `404 {"code":"NOT_IN_EDITION"}`이며 `/`, `/ui/*`는 `/pre/`로 이동한다. staff 가입, 컨설턴트 검색·초대코드 귀속·선택, handoff 로그인 경로는 차단한다. 일반 회원가입은 기존 applicant 가입만 사용한다.
+
+전용판에는 2인확인이 없다. `GLHAC_TWO_PERSON=strict` 설정이나 기존 공동 오디터 배정 여부와 관계없이 지정 담당자 또는 admin이 즉시 확정한다. 공동 오디터 배정만으로 전용판 조회·확정 권한을 부여하지 않는다.
+
+`/pe/approvals`와 승인·되돌리기 경로는 모두 404다. 화면의 승인 목록·버튼·대기 상태와 관련 3언어 키를 제거했다. 기존 승인 요청이 남아 있어도 전용판 업로드·제출을 막지 않는다. ready/reject 확정 뒤 업로드·제출 차단, supplement 보완 제출, 초안 변경 감지는 유지한다.
+
+## 변경 파일
+
+| 파일 | 변경 |
+|---|---|
+| `app/routers/preassess_edition.py` | 전용 API, 모드 제한, 권한, 집계, 제출·단일 확정·PDF·로고 |
+| `app/routers/__init__.py` | 전용 라우터·미들웨어·정적 화면 등록 |
+| `app/main.py` | 기존 보완요청 본체를 공용 함수로 추출 |
+| `app/routers/governance_sign.py` | 전용판 직접 확정의 잠금·검증·저장을 유지하고 일반 경로의 2인확인 보존 |
+| `app/static/preassess/index.html` | 독립 단일 페이지 |
+| `app/static/preassess/app.js` | 로그인·가입, 목록, 업로드·분석 대기, 초안 검토, 보완·결과·PDF |
+| `app/static/preassess/core.js` | 상태 분기, escape, 분석 대기·보완항목 변환 |
+| `app/static/preassess/i18n.json` | KO/EN/ID 공통 문구 사전 |
+| `app/static/preassess/style.css` | 독립 반응형 화면 스타일 |
+| `tests/test_preassess_edition.py` | API·권한·동시 제출/확정·PDF·전용판 단일 확정/일반 2인확인·suspect 회귀와 Node 검사 호출 |
+| `tests/preassess_edition.test.cjs` | escape·사전·상태·실제 프런트 DOM/비동기 제출 검사 |
+| `tests/test_axis_d2_workflow.py` | 신규 전용 경로도 모드를 켠 상태로 기존 종결 가드 전수 검사 |
+| `tests/run_isolated.sh` | 임시 로그도 `TMPDIR`를 존중하여 작업 폴더 안에 저장 |
+| `docs/preassess_edition.md` | 이 보고서 |
+
+최초 구현에서는 DB 테이블·컬럼, 기존 v4 코드, 기존 PDF 렌더러를 변경하지 않았다. 아래 1차 재수정에서 공용 PDF 렌더러에 전용판용 폰트·리터럴 텍스트 옵션을 추가했다. DB 테이블·컬럼과 v4 화면은 유지하며, 별도 허용목록 JSON 갱신은 필요 없었다.
+
+## 최초 구현 검증 기록
+
+아래는 변경 전 이력이다. 현재 동작과 최종 검증은 문서 끝의 최종 수정 절을 따른다.
+
+코드 생성은 지정된 cli-v2를 `--dry`로 먼저 호출했다. Port 1에서 API 키 미설정 HTTP 401 및 `[REJECT] Done`이 발생하여, 제공된 AGENTS 지침의 실패 시 fallback 규칙으로 직접 구현했다.
+
+브라우저 시각 검증은 환경 제약으로 실행하지 못했다. Playwright Chromium은 macOS sandbox의 `bootstrap_check_in ... Permission denied (1100)`로 실행이 차단됐고, CUA는 `The browser access host is unavailable`을 반환했다. 대신 실제 SPA 코드를 DOM/가짜 전송 계층에서 실행하여 XSS 문자열 표시, 업로드/분석 완료 전 제출 방지, 담당자 수정값·불가 사유 필수 검사를 수행했다. 이 검사는 실제 브라우저의 CSS·드래그앤드롭·다운로드 동작 확인을 대체하지는 않는다.
+
+PDF는 초안 및 KO/EN/ID 확정본을 생성하여 Poppler와 PyMuPDF로 렌더링했다. 한글, 기관명, 로고, 3섹션, 사유, 보완요청, 확정자·일시, 워터마크를 이미지로 확인했다. 산출물과 실행 로그는 Git에서 제외되는 `data/preassess-validation/`에 있다.
+
+LLM 총평은 선택 사항이므로 생략했다. 분석 워커가 비활성화되거나 지연되면 완료를 가장하지 않고 제출을 대기/409 처리한다. 프런트는 최대 30분 대기 후 재시도를 안내한다. 로고는 서버 설정 URL만 받아 최대 2MB/1천만 픽셀의 디코딩 가능한 래스터 이미지로 제공하며, 실패하면 기관명만 표시하고 서버에 경고를 남긴다.
+
+실행 명령과 출력 요약은 다음과 같다. Python 실행에는 `TMPDIR="$PWD/data/preassess-validation"`, `PYTHONDONTWRITEBYTECODE=1`을 함께 적용했다.
+
+```text
+$ PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871
+──────── 파일 212 · 통과 212 · 실패 0 ────────
+전 파일 통과 ✅
+▶ 정식 흐름 서버(:8870) — e2e_srs_cycle
+PASS 133 / FAIL 0
+──────── 격리 실행 rc=0 · 정식 흐름 SRS rc=0 ────────
+
+$ /Users/dany/glhac-wt-residual/.venv/bin/python -m pytest tests/test_preassess_edition.py -q
+44 passed, 8 warnings in 8.79s
+
+$ node --test tests/preassess_edition.test.cjs
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+
+$ git diff --check
+(출력 없음, exit 0)
+```
+
+최종 승인 목록 권한 보강 뒤 신규 Python 44개와 Node 9개를 재실행했다. 경고 8건은 PyMuPDF/Starlette/FastAPI의 deprecation 경고이며 테스트 실패는 없다. 전체 CI의 일반 서버에서는 정식 흐름 SRS를 의도적으로 건너뛰고, 이어서 별도 `GLHAC_FORMAL_FLOW=1` 서버에서 133개를 실행·통과했다.
+
+원문 로그: `data/preassess-validation/ci-local.log`, `edition-pytest.log`, `node-tests.log`. 검증용 서버는 종료했다.
+
+## 1차 재수정 — 검수 A/B/C 반영 (2026-12-08)
+
+이 절은 당시 검증 이력이다. 2인확인·승인 대기 관련 동작/테스트는 최종 요구사항 R로 교체되었다.
+
+이 절은 위 최초 구현 보고 이후의 재수정 결과다. 기존 미커밋 변경 위에서 작업했으며 커밋·push·배포를 하지 않았다. 소스, 테스트, 로그와 PDF 검증 파일은 모두 `/Users/dany/glhac-wt-preassess-ed` 안에 저장했다.
+
+지정된 cli-v2를 이번 요청으로 `--dry` 호출했으나 Port 1에서 API 키 미설정 HTTP 401, trace `e627cdaf`, `[REJECT] Done`으로 종료했다. 제공된 AGENTS의 실패 시 fallback 규칙에 따라 직접 수정했다.
+
+### 항목별 수정 및 회귀 테스트
+
+아래 경로는 저장소 루트 기준이다. Python 테스트는 `tests/test_preassess_edition.py`, Node 테스트는 `tests/preassess_edition.test.cjs`에 추가·수정했다.
+
+| 항목 | 수정 파일:줄 | 테스트명 / 검증 내용 | 결과 |
+|---|---|---|---|
+| A1 | `app/routers/preassess_edition.py:242`, `:89`, `:440`; `app/main.py:101`, `:172` | `test_final_results_block_submit_and_both_uploads_after_lock`(ready/reject × submit/documents/intake-zip-stream), `test_upload_rechecks_finalization_at_write_boundary`, `test_upload_and_resubmit_remain_available_before_terminal_verdict`, 기존 `test_finalize_validation_and_supplement_resubmit`, `test_submit_guards_then_idempotent_assignment_and_new_drafts` | 통과. 잠금 뒤 최신 확정 상태 확인, 저장 직전 경합도 재검사. supplement/in_review 재제출 유지 |
+| A2 | `app/routers/governance_sign.py:94` | `test_approval_locks_before_validation_and_blocks_uploads` | 통과. 실제 approve API에서 lock → validate 순서 검사 |
+| A3 | `app/routers/preassess_edition.py:120` | `test_middleware_rejects_ambiguous_segments_before_routing` | 통과. dot/dotdot/빈 세그먼트, 단일·이중 퍼센트 인코딩, root prefix 조합을 raw ASGI scope로 검사 |
+| A4 | `app/routers/preassess_edition.py:465`, `:505` | `test_document_requests_are_bounded_and_minimized`; Node `supplement rows preserve custom names and emit only bounded public fields` | 통과. ready/reject 빈 배열, supplement 50개 상한·두 키만 저장·100/1000자 제한 |
+| A5 / C2 | `app/routers/preassess_edition.py:74`, `:419` | `test_empty_organization_cannot_list_or_access_cases` | 통과. 빈 문자열/None/누락 조직은 빈 목록·접근 거절 |
+| B1 | `app/routers/preassess_edition.py:477`; `app/static/preassess/app.js:38`, `:411`; `app/static/preassess/core.js:32`; `app/static/preassess/i18n.json:102`(KO), `:233`(EN), `:364`(ID) | `test_ready_requires_every_section_ok`(각 3섹션), `test_checker_revalidates_section_consistency`; Node `real ${lang} UI prevents inconsistent ready then accepts all three corrected sections`(KO/EN/ID) | 통과. 직접 확정·2인승인·프런트 모두 검사, 오류는 422 SECTIONS_NOT_OK |
+| B2 | `app/main.py:12090`; `app/routers/preassess_edition.py:628`, `:640` | `test_pdf_revision_table_labels_spacing_and_metadata`(3언어 × 3판정), `test_report_timezone_is_configurable_to_minute`, `test_report_long_section_comments_continue_on_pages`; PDF 이미지 확인 | 통과. 정상 글자 폭, 표, 분 단위 일시, 빈 의견의 별도 행/대시 생략, 빈 보완 제목 생략, 짧은 문서번호·해시 메타데이터 |
+| B3 | `app/static/preassess/core.js:33`; `app/static/preassess/app.js:146`, `:235` | Node `dates use configured local time to minutes including fractional offsets and date rollover`, `applicant result and history resolve document labels without exposing internal codes` | 통과. 목록·결과에 설정 시간대 적용, 초·마이크로초·원시 T 문자열 제거 |
+| B4 | `app/routers/preassess_edition.py:207`, `:640`; `app/static/preassess/app.js:223`, `:426`; `app/static/preassess/core.js:24`, `:29` | `test_config_static_auth_personal_and_redirects`, `test_pdf_revision_table_labels_spacing_and_metadata`; Node `real ${lang} request rows use labels, support custom names and publish labels`, `applicant result and history resolve document labels without exposing internal codes` | 통과. 기존 도메인 DOC 사전 드롭다운·기타 자유입력, 업체 화면·이력·PDF 언어별 라벨 |
+| B5 | `app/intake.py:4006`, `:4019`; `app/routers/preassess_edition.py:274`; `app/static/preassess/app.js:368` | `test_draft_groups_suspects_retains_blank_and_cleans_process_delimiters`, `test_suspect_candidates_are_retained_without_mutating_sources`; Node `real material UI separates suspects, retains placeholder and presents translated risk badges` | 통과. 실제 원재료와 suspect 분리, 위험·국가/회사/인증번호/빈값 배지, `-` 및 빈 문자열 보존, 원본 불변 |
+| B6 | `app/routers/preassess_edition.py:344` | `test_draft_groups_suspects_retains_blank_and_cleans_process_delimiters`; Node 원재료/공정 표시 테스트 | 통과. 앞뒤 파이프·빈 표 셀 제거, 내부 셀은 ` · `로 연결 |
+| B7 | `app/static/preassess/app.js:239`; `app/static/preassess/style.css:5`; `app/static/preassess/i18n.json:126`, `:257`, `:388` | Node `real ${lang} file chooser uses a hidden native input and translated selection count`(KO/EN/ID) | 통과. native input 숨김, 번역 버튼·미선택 안내·선택 개수 표시 |
+| C1 | `app/routers/preassess_edition.py:382`, `:242`; `app/static/preassess/core.js:10`; `app/static/preassess/app.js:194` | `test_changed_documents_expose_resubmission_and_clear_after_submit`, `test_upload_endpoint_is_reused_and_finalize_rejects_stale_document`, `test_approval_locks_before_validation_and_blocks_uploads`; Node `real stale-draft applicant UI exposes resubmit and reviewer UI waits for new draft`, `real pending-approval UI hides uploads even if the draft is outdated` | 통과. 업체 재제출·담당자 대기 안내, 승인 대기 중 양 업로드 API 409 APPROVAL_PENDING |
+| C3 | `app/routers/preassess_edition.py:159` | `test_registration_body_bound_checks_headers_before_reading_and_counts_chunks`, `test_signup_with_two_megabyte_business_document_succeeds` | 통과. Content-Length 선검사, 누락/축소/잘못된 헤더에도 스트리밍 상한 적용, 실제 2MiB 첨부 보존·가입 성공 |
+| C4 | `app/main.py:12108`; `app/routers/preassess_edition.py:640` | `test_pdf_html_shaping_escapes_title_heading_kv_and_table`, `test_pdf_revision_table_labels_spacing_and_metadata` | 통과. org/title·heading·kv·para·table HTML 셰이핑 입력 escape, 확정 섹션은 section_ok/section_issue |
+| C5 | `app/routers/preassess_edition.py:120`, `:574`, `:585` | `test_middleware_uses_route_path_under_edition_named_root`, `test_logo_retries_failure_and_caches_only_success`, `test_logo_checks_header_dimensions_before_decoding` | 통과. get_route_path 기준, 실패 로고 재시도, 이미지 헤더 크기 확인 후 디코딩 |
+
+### PDF 이미지 검증
+
+기존 운영 재무 PDF와 공용 rich PDF는 PyMuPDF의 `korea` 폰트를 사용한다. 같은 폰트를 유지하면서 전용판 호출에 한해 `fitz.Font("korea").buffer`를 `pe-korea` 이름으로 명시 등록하고 실제 glyph advance로 줄 너비를 계산했다. 별칭으로 찍었을 때 414pt였던 재현 문장 `사전심사 결과서 Pre-assessment`가 명시 등록 시 약 262.6pt로 정상화됐다. 자동 검사도 출력 bbox와 폰트의 실제 text_length가 0.2pt 이내로 일치하는지 확인한다. 공용 렌더러의 기존 호출은 기본 인자를 유지한다.
+
+- KO/EN/ID × ready/reject/supplement 총 9개 PDF와 PyMuPDF 이미지 생성: `data/preassess-revision/{판정}-{언어}.pdf`, `{판정}-{언어}-1.png`.
+- ready 3언어를 Poppler로도 별도 렌더링: `data/preassess-revision/ready-{언어}-poppler.png`.
+- KO/EN/ID ready 이미지를 두 렌더러에서 확인했다. 한글·영문·인니어 자간 정상, 표 셀 겹침 없음, 일시는 `2026-12-08 10:50 (UTC+9)`, 별도 빈 의견 행/대시·빈 보완 항목 제목 없음, 하단은 짧은 문서번호만 표시한다.
+- KO reject 이미지에서 `확인·보완 필요` 섹션 판정을 확인했고, ID supplement 이미지에서 `Sertifikat halal pemasok` 라벨을 확인했다. 코드 `halal_certificate`는 표시되지 않는다.
+- 긴 섹션 의견도 여러 페이지에 걸쳐 이어지며 표 머리글을 반복한다. 6천 자 의견의 마지막 문구까지 보존되고 페이지 밖으로 잘리지 않는지 회귀 검사했다.
+- 전체 SHA-256은 PDF `keywords` 메타데이터에 `sha256:…`로 보존한다. `subject`에는 문서번호를 저장한다.
+- `PE Co <script>`는 escape 회귀용 업체명이며 PDF에서 문자 그대로 표시되는 것을 확인했다.
+
+```sh
+# 결과서와 화면에서 사용하는 기관 시간대. IANA 시간대명, 기본값 Asia/Seoul.
+GLHAC_PE_TZ=Asia/Seoul
+# 예: Asia/Jakarta, Asia/Kolkata, America/New_York
+```
+
+가입 본문 상한은 `_PUBLIC_UPLOAD_PATHS` 정책을 따른다. `/auth/register`는 사업자등록증 첨부가 있으므로 일반 공개 인증 요청의 64KiB 대신 업로드용 상한(20MiB 원본의 base64 크기 + 64KiB)을 적용한다. 전용판도 같은 상한을 사용하여 기존 미들웨어보다 먼저 과다 버퍼링하지 않는다.
+
+### 재수정 검증 실행 결과
+
+```text
+$ TMPDIR="$PWD/data/preassess-revision" PYTHONDONTWRITEBYTECODE=1 \
+  GLHAC_PE_QA_DIR="$PWD/data/preassess-revision" \
+  /Users/dany/glhac-wt-residual/.venv/bin/python -m pytest tests/test_preassess_edition.py -q
+91 passed, 8 warnings in 20.26s
+
+$ node --test tests/preassess_edition.test.cjs
+24 tests / 24 pass / 0 fail
+```
+
+전체 CI도 212개 파일 모두 통과했으며 정식 흐름 SRS는 133 PASS / 0 FAIL이었다. 실행 종료 코드는 0이고 두 검증 서버는 종료했다. 신규 로그 위치는 `data/preassess-revision/pytest.log`, `node.log`, `ci-local.log`다. Python 경고 8건은 기존 PyMuPDF/Starlette/FastAPI deprecation 경고다. 화면 검증은 실제 SPA 코드를 실행한 DOM/전송 계층 회귀 테스트다. 실제 브라우저도 재시도했으나 CUA 브라우저 호스트가 `The browser access host is unavailable`을 반환하여 브라우저 시연은 완료하지 못했다.
+
+
+```text
+$ TMPDIR="$PWD/data/preassess-revision" PYTHONDONTWRITEBYTECODE=1 \
+  PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871
+──────── 파일 212 · 통과 212 · 실패 0 ────────
+전 파일 통과 ✅
+▶ 정식 흐름 서버(:8870) — e2e_srs_cycle
+PASS 133 / FAIL 0
+──────── 격리 실행 rc=0 · 정식 흐름 SRS rc=0 ────────
+종료 코드: 0
+
+$ git diff --check
+(출력 없음, exit 0)
+```
+
+일반 서버에서 의도적으로 생략하는 정식 흐름 SRS는 이어서 `GLHAC_FORMAL_FLOW=1`인 별도 서버에서 실행되어 통과했다. 전체 CI에도 최종 전용판 91개 테스트와 그 안의 Node 24개 테스트가 포함됐다. 새 코드가 통과한 뒤 PDF 검증 파일만 최종 코드로 다시 생성했다. 긴 의견의 페이지 분할 이미지도 `data/preassess-revision/long-comments-{1,2,3}.png`에서 확인했다.
+
+최종 PDF 재생성 검증: `python -m pytest tests/test_preassess_edition.py -q -k "pdf_revision_table_labels_spacing_and_metadata or report_long_section_comments"` — 10 passed / 81 deselected. 로그: `data/preassess-revision/pdf-final.log`.
+
+## 최종 수정 — 요구사항 R 및 경미 결함 M1–M6 (2026-12-08)
+
+기존 미커밋 변경을 유지하여 작업 폴더 안에서만 수정했다. 커밋·push는 하지 않았다. 지정 cli-v2 파이프라인을 `--dry`로 호출했으나 Port 1이 API 키 미설정 HTTP 401로 REJECT(trace `8a803230`)를 반환하여, 제공된 AGENTS의 실패 시 fallback 규칙으로 직접 수정했다.
+
+- **R:** 전용판은 **2인확인 없음**. 지정 담당자 또는 admin의 finalize 한 번으로 결과·보완요청·PDF를 즉시 공개한다. `_do_preassess_review` 내부 잠금 → 검증 → 저장을 유지하며, 일반 경로의 2인확인은 변경하지 않았다. 전용판 승인 API/화면/대기 차단/공동 오디터 권한과 불용 3언어 키를 제거했다.
+- **M1:** 기타 선택 시 `custom` 직접입력이 필요하다. 프런트에서 빈값을 차단하고 백엔드는 422 `CUSTOM_REQUIRED`를 반환한다. 저장할 때 직접입력을 문서명으로 정규화하여 공개 필드는 기존 `doc_type`, `note` 두 개만 유지한다. 기존 데이터의 `doc_type=other`는 기타/Other/Lainnya로 표시한다.
+- **M2:** `GLHAC_PE_TZ`를 ZoneInfo로 검증한다. 미설정·빈값·잘못된 값은 Asia/Seoul을 사용하며 화면도 Intl 예외를 잡아 같은 시간대로 복구한다.
+- **M3:** 초안 PDF suspect의 None/빈 문자열은 각 언어의 `empty_value`로 표시하고 `-` 원문은 보존한다.
+- **M4:** 케이스 상세의 `scheme`과 `request_doc_types`로 선택 목록을 구성한다. 제품 인증에서는 물류 전용 4종을 제외하며, 물류는 서비스 범위별 서류와 품질 인증서를 제공한다. 기타는 맨 끝에 한 번만 나온다.
+- **M5:** 원재료명·할랄 인증번호 헤더가 명확한 같은 표 행만 연결한다. 원재료에 `인증번호 기재됨(확인 필요)` 및 번호를 표시하고 `할랄인증 없음` 배지를 제거한다. 번호는 suspect에도 보존한다. 원본 필드·기존 원재료 판정·증빙 상태는 바꾸지 않으며 인증 유효성은 판정하지 않는다. 모호한 복수 이름/번호 열은 자동 연결하지 않는다.
+- **M6:** 전용판 PDF의 제목·결과 라벨·본문·표가 너비 계산에 쓰는 동일한 `fitz.Font` 객체를 TextWriter로 사용한다. 일반 PDF 호출의 기본 렌더링은 유지한다.
+
+운영 설정은 문서 상단 예시를 사용한다. 공동 오디터 배정이나 TWO_PERSON 설정은 전용판 운영에 필요하지 않다. 환경을 공유하는 일반판을 위해 `GLHAC_TWO_PERSON=strict`를 유지해도 전용판 확정 동작에는 영향이 없다. 시간대는 `Asia/Seoul`, `Asia/Jakarta`, `Asia/Kolkata`, `America/New_York` 등 유효한 IANA 이름을 지정할 수 있다.
+
+### 최종 항목별 변경 및 테스트
+
+아래 경로는 저장소 루트 기준이다. Python 테스트 파일은 `tests/test_preassess_edition.py`, 프런트 테스트 파일은 `tests/preassess_edition.test.cjs`다.
+
+| 항목 | 수정 파일:줄 | 회귀 테스트 및 결과 |
+|---|---|---|
+| R | `app/routers/preassess_edition.py:74`, `:254`, `:418`, `:455`, `:540`; `app/routers/governance_sign.py:89`; `app/static/preassess/app.js:126`, `:380`; `app/static/preassess/core.js:10`; `app/static/preassess/i18n.json:1` | Python `:258` strict/공동 오디터 유무 × reviewer/admin × 3판정 즉시 공개, `:281` 일반 경로 2인확인 유지, `:302` 승인 API 404, `:321` 공동 오디터 권한 없음, `:405` lock→validate→record, `:435` 동시 확정 1회, `:841` 이전 승인 요청이 있어도 업로드/제출 가능. Node `:16` 불용 키 제거·3언어 키 일치, `:275` 승인 API 호출 없이 즉시 결과 표시. 모두 통과 |
+| M1 | `app/routers/preassess_edition.py:218`, `:561`; `app/static/preassess/core.js:24`, `:33`; `app/static/preassess/app.js:37`, `:429`; `app/static/preassess/i18n.json:126`, `:253`, `:380` | Python `:727` 누락/빈값/공백/비문자 custom 422, `:737` 길이 제한·공개 필드 최소화·기타 번역. Node `:226` KO/EN/ID 빈 입력 차단 및 입력 후 제출, `:305` 기존 other 라벨. 모두 통과 |
+| M2 | `app/routers/preassess_edition.py:195`, `:207`, `:635`; `app/static/preassess/core.js:39` | Python `:749` 빈값·잘못된 시간대 설정 및 PDF 폴백, 기존 `:594` 정상 시간대. Node `:199` 잘못된 값/빈값/미설정 폴백·분 단위·날짜 경계. 모두 통과 |
+| M3 | `app/routers/preassess_edition.py:697` | Python `:761` 3언어 PDF None/빈 문자열 라벨 및 `-`/숫자 원문, Node `:335` 화면 동일 표시. 모두 통과 |
+| M4 | `app/routers/preassess_edition.py:226`, `:429`; `app/static/preassess/core.js:37`; `app/static/preassess/app.js:414` | Python `:778` product/logistics/유통 범위별 목록·현지화 기타 1개, Node `:321` 케이스 목록 반영·기타 맨 끝 1개. 모두 통과 |
+| M5 | `app/intake.py:1502`, `:4064`, `:4079`; `app/routers/preassess_edition.py:317`, `:350`, `:687`; `app/static/preassess/app.js:352`; `app/static/preassess/i18n.json:127`, `:254`, `:381` | Python `:801` KO/EN/ID 인증번호 헤더·파이프/탭/CSV·인접 행 오연결 방지·번호 suspect 보존·원본/판정 불변·PDF, `:866` 두 열 표·다른 인증 종류/자리표시자/비정형 문장 미연결. Node `:335` 3언어 번호 배지 및 suspect 유지. 모두 통과 |
+| M6 | `app/main.py:12108` | Python `:602` KO/EN/ID × 3판정에서 기관명/결과서 제목/결과 라벨/본문의 동일 폰트 및 실제 폭 검사(오차 <0.2pt). 긴 의견 페이지 나눔·Arabic literal 회귀도 통과. Poppler와 PyMuPDF 이미지 확인 완료 |
+
+```text
+$ TMPDIR="$PWD/data/preassess-final" PYTHONDONTWRITEBYTECODE=1 \
+  GLHAC_PE_QA_DIR="$PWD/data/preassess-final" \
+  /Users/dany/glhac-wt-residual/.venv/bin/python -m pytest tests/test_preassess_edition.py -q
+141 passed, 8 warnings in 42.46s
+
+$ node --test tests/preassess_edition.test.cjs
+28 tests / 28 pass / 0 fail
+```
+
+PDF 결과물은 `data/preassess-final/{ready,reject,supplement}-{ko,en,id}.pdf`와 각 페이지 PNG에 저장했다. KO 적합, EN 불가, ID 보완 결과를 Poppler로도 렌더링하여 확인했다. 한글 제목·결과 라벨·본문과 3언어 표에 글자 깨짐·겹침·잘림이 없다. 화면 회귀는 실제 SPA를 DOM/전송 하네스에서 실행한 검사이며 실제 브라우저에서 수행한 검사는 아니다. Python 경고 8건은 기존 PyMuPDF/Starlette/FastAPI deprecation 경고다.
+
+```text
+$ TMPDIR="$PWD/data/preassess-final" PYTHONDONTWRITEBYTECODE=1 \
+  PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871
+──────── 파일 212 · 통과 212 · 실패 0 ────────
+전 파일 통과 ✅
+▶ 정식 흐름 서버(:8870) — e2e_srs_cycle
+PASS 133 / FAIL 0
+──────── 격리 실행 rc=0 · 정식 흐름 SRS rc=0 ────────
+종료 코드: 0
+
+$ git diff --check
+(출력 없음, exit 0)
+```
+
+전체 CI에는 최종 `tests/test_preassess_edition.py` 141개와 그 안에서 호출하는 Node 28개 검사도 포함된다. 마지막에 추가한 숫자형 suspect 보존 검사까지 통과했다. 일반 서버에서 생략되는 정식 흐름 SRS는 `GLHAC_FORMAL_FLOW=1` 별도 서버에서 133개 모두 실행·통과했다.
+
+로그는 `data/preassess-final/pytest.log`, `node.log`, `ci-local.log`다. 검증용 8871/8870 서버는 종료했다. 변경 요약·운영 설정·항목별 수정 위치와 테스트 결과를 이 절에 반영했으며 작업 폴더 밖 수정·커밋·push는 하지 않았다.

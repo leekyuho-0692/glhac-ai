@@ -1499,6 +1499,10 @@ _ID_NAME_HDR_RE = re.compile(
 _ID_NO_HDR_RE = re.compile(r"^\s*(no|번호)\.?\s*$", re.I)
 # 이름 열 아래 언어 하위헤더(KOR/ENG). 원재료명으로 새어들면 목록 맨 앞에 박힌다.
 _ID_SUB_HDR_RE = re.compile(r"^(kor|eng|ko|en|한글|영문|국문)$", re.I)
+_HALAL_NUMBER_HDR_RE = re.compile(
+    r"할랄\s*인증(?:서)?\s*번호|(?:no\.?|nomor|number)\s*(?:sertifikat|sert\.?|certificate)\s*halal|"
+    r"(?:sertifikat\s*halal|halal\s*cert(?:ificate)?)[\s.\-]*(?:no\.?|nomor|number|번호)|"
+    r"^\s*sertifikat\s*halal\s*$", re.I)
 
 
 def _hdr_first_line(cell):
@@ -1606,7 +1610,7 @@ def _id_material_rows(rows, seen=None):
     return None
 
 
-def _xlsx_ingredient_table(wb, pending=None):
+def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None):
     """전성분표 구조가 감지되면 (products, materials) 반환, 아니면 None.
     - 제품명 = 각 시트 1행의 첫 비어있지 않은 셀(완제품 1개/시트)
     - 원재료 = '원료명' 헤더가 있는 열들의 데이터 값만(INS No.·용도 열 제외)"""
@@ -1622,6 +1626,10 @@ def _xlsx_ingredient_table(wb, pending=None):
         if seen.get("matrix"):
             matrix_seen = True
             continue
+        if certificate_mentions is not None:
+            for mention in _material_certificate_row_mentions(rows):
+                if mention not in certificate_mentions:
+                    certificate_mentions.append(mention)
         uncertain = seen.get("pending", [])
         if id_mats or uncertain:
             detected = True
@@ -1862,8 +1870,8 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                 # 신뢰할 수 없는 dimension 속성으로 거대한 빈 셀 범위를 생성하지 않는다.
                 for ws in wb.worksheets:
                     ws.reset_dimensions()
-                pending = []
-                ing = _xlsx_ingredient_table(wb, pending)
+                pending, certificate_mentions = [], []
+                ing = _xlsx_ingredient_table(wb, pending, certificate_mentions=certificate_mentions)
                 matrix_note = MATRIX_MARK if ing == "matrix" else ""
                 if ing and not matrix_note:
                     prods, mats = ing
@@ -1873,9 +1881,12 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                     parsed = _bounded_office_text(parts, min(60000, OFFICE_MAX_TEXT_CHARS))
                     if pending:
                         parsed.parse_fields["_material_pending"] = list({item["value"]: item for item in pending}.values())
-                    return parsed
-                return _bounded_office_text(_xlsx_parts(wb, matrix_note),
-                                            min(20000, OFFICE_MAX_TEXT_CHARS))
+                else:
+                    parsed = _bounded_office_text(_xlsx_parts(wb, matrix_note),
+                                                  min(20000, OFFICE_MAX_TEXT_CHARS))
+                if certificate_mentions:
+                    parsed.parse_fields["_material_cert_mentions"] = certificate_mentions
+                return parsed
             finally:
                 wb.close()
     except (CancelledError, ArchiveError):
@@ -4007,11 +4018,12 @@ _MATERIAL_COMPANY = re.compile(
     r"(?:P\.?\s*T|C\.?\s*V)\.?\s+[^()\n]+|"
     r"(?:\(\s*주\s*\)|주식회사|유한회사)\s*[^()\n]+|"
     r"[^()\n]+?\s*(?:\(\s*주\s*\)|주식회사|유한회사)|"
-    r"[^()\n]+?\s+(?:Co\.?\s*,?\s*Ltd\.?|Inc\.?|Incorporated|Limited|Ltd\.?|LLC|Corp\.?|Corporation)", re.I)
+    r"[^()\n]+?\s+(?:Co\.?\s*,?\s*Ltd\.?|Inc\.?|Incorporated|Limited|Ltd\.?|LLC|Corp\.?|Corporation|AG|GmbH)", re.I)
 _MATERIAL_SUSPECT_REASONS = {
     "country": "원산지로 보임", "company": "공급사·법인명으로 보임",
     "category": "분류명으로 보임", "header": "표 머리글로 보임",
     "non_name_column": "원재료명 이외의 열에서 추출됨",
+    "certificate": "인증번호로 보임", "empty": "빈값 또는 자리표시자로 보임",
 }
 
 
@@ -4020,7 +4032,11 @@ def _material_suspicion(value, *, non_name_column=False):
     name = unicodedata.normalize("NFKC", str(value)).strip()
     key = _norm_key(name)
     suspect = None
-    if key in _MATERIAL_COUNTRIES:
+    if value is None or name.lower() in ("", "-", "--", "—", "–", "n/a", "null", "none"):
+        suspect = "empty"
+    elif re.fullmatch(r"(?:ID[\s-]*\d[\w./-]*|(?:LPPOM|MUI|BPJPH)[\s-]*\d[\w./-]*)", name, re.I):
+        suspect = "certificate"
+    elif key in _MATERIAL_COUNTRIES:
         suspect = "country"
     elif _MATERIAL_COMPANY.fullmatch(name):
         suspect = "company"
@@ -4053,18 +4069,68 @@ def _material_pending_items(fields, text=""):
     return list(items.values())
 
 
+def _material_text_rows(text, *, allow_halal_header=False):
+    # 운영 후보 경로는 origin/main의 문서 단위 판정을 유지한다. 인증번호 연결만
+    # 빈 줄로 나뉜 표마다 구분자를 판정해 이웃 표의 열 경계를 보존한다.
+    blocks = re.split(r"\n[ \t\r]*\n", text) if allow_halal_header else [text]
+    all_rows = []
+    for block in blocks:
+        if all_rows:
+            all_rows.append([])
+        rows = [_table_cells(line.replace("｜", "|")) for line in block.splitlines()]
+        # CSV는 셀 내부 쉼표(Co.,Ltd 등)를 보존한다.
+        if any(len(row) == 1 and "," in row[0] for row in rows):
+            try:
+                csv_rows = list(csv.reader(io.StringIO(block)))
+            except csv.Error:
+                csv_rows = []  # 비정상/과대 셀은 표로 확정하지 않고 일반 후보 필터로 검토한다.
+            if any(any(_ID_NAME_HDR_RE.match(cell.strip()) for cell in row) and
+                   (sum(bool(_ID_ATTR_HDR_RE.search(cell)) for cell in row) >= 2 or
+                    (allow_halal_header and any(_HALAL_NUMBER_HDR_RE.search(cell) for cell in row)))
+                   for row in csv_rows):
+                rows = csv_rows
+        all_rows.extend(rows)
+    return all_rows
+
+
+def _material_certificate_mentions(text):
+    """명시적 이름/할랄 인증번호 열의 같은 행만 연결한다. 증빙 검증·자동등록은 하지 않는다."""
+    return _material_certificate_row_mentions(_material_text_rows(text, allow_halal_header=True))
+
+
+def _material_certificate_row_mentions(rows):
+    """텍스트/스프레드시트의 셀 경계로만 연결하며 운영 후보 목록에는 관여하지 않는다."""
+    mentions, name_cols, cert_cols, width = [], [], [], 0
+    for row in rows:
+        row = [str(cell).strip() if cell is not None else "" for cell in row]
+        groups = _material_name_column_groups(row)
+        headers = [j for j, cell in enumerate(row) if _HALAL_NUMBER_HDR_RE.search(cell)]
+        if groups or headers:
+            # Multiple independent names/number columns cannot be paired safely.
+            name_cols = (groups[0] if len(groups) == 1 and len(headers) == 1
+                         and headers[0] not in groups[0] else [])
+            cert_cols, width = headers, len(row)
+            continue
+        if not any(cell.strip() for cell in row):
+            name_cols = []
+            continue
+        if not name_cols or len(row) != width:
+            continue
+        name = next((row[j].strip() for j in name_cols if row[j].strip()), "")
+        number = row[cert_cols[0]].strip()
+        if (not name or _material_suspicion(name) or not number or
+                _material_suspicion(number).get("suspect") == "empty" or
+                number.lower() in {"없음", "미기재", "해당없음", "tidak ada", "belum ada"}):
+            continue
+        mention = {"name": name, "value": number}
+        if mention not in mentions:
+            mentions.append(mention)
+    return mentions
+
+
 def _material_table_names(text, pending=None):
     """텍스트 표도 기존 이름 열 파서를 사용한다. 알려진 이웃 헤더 2개가 있어야 한다."""
-    rows = [_table_cells(line.replace("｜", "|")) for line in text.splitlines()]
-    # CSV는 셀 내부 쉼표(Co.,Ltd 등)를 보존한다.
-    if any(len(row) == 1 and "," in row[0] for row in rows):
-        try:
-            csv_rows = list(csv.reader(io.StringIO(text)))
-        except csv.Error:
-            csv_rows = []  # 비정상/과대 셀은 표로 확정하지 않고 일반 후보 필터로 검토한다.
-        if any(any(_ID_NAME_HDR_RE.match(cell.strip()) for cell in row)
-               and sum(bool(_ID_ATTR_HDR_RE.search(cell)) for cell in row) >= 2 for row in csv_rows):
-            rows = csv_rows
+    rows = _material_text_rows(text)
     names, other_columns = [], []
     found, complete = False, True
     for i, row in enumerate(rows):

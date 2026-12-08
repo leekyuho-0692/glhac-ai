@@ -4,6 +4,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 PY="${PYTHON:-.venv/bin/python}"
+# 호출자가 지정한 작업 폴더 안에 임시 로그를 둘 수 있다.
+ISO_OUT="${TMPDIR:-/tmp}/glhac_iso_out"
 # 파일별 격리 실행 공통 env — 데모 계정 시드 + 레이트리밋 무력화(조합/파일별 안전) + 강한 테스트 시크릿.
 export GLHAC_DEV="${GLHAC_DEV:-1}"
 export GLHAC_RATE_LIMIT_PER_MIN="${GLHAC_RATE_LIMIT_PER_MIN:-0}"
@@ -17,8 +19,8 @@ fi
 pass=0; fail=0; failed=()
 echo "▶ pytest 테스트 (conftest 세션 신선 DB · RL=$GLHAC_RATE_LIMIT_PER_MIN)"
 for f in $(ls tests/test_*.py 2>/dev/null | grep -v conftest); do
-  if $PY -m pytest "$f" -q $COV_ARGS >/tmp/glhac_iso_out 2>&1; then pass=$((pass+1)); echo "  ✅ $(basename $f)"
-  else fail=$((fail+1)); failed+=("$(basename $f)"); echo "  ❌ $(basename $f)"; tail -3 /tmp/glhac_iso_out; fi
+  if $PY -m pytest "$f" -q $COV_ARGS >"$ISO_OUT" 2>&1; then pass=$((pass+1)); echo "  ✅ $(basename $f)"
+  else fail=$((fail+1)); failed+=("$(basename $f)"); echo "  ❌ $(basename $f)"; tail -3 "$ISO_OUT"; fi
 done
 if [ "${GLHAC_COV:-0}" = "1" ]; then
   echo "▶ 커버리지 리포트 (라인)"; $PY -m coverage report 2>/dev/null | tail -30 || true
@@ -51,8 +53,8 @@ for f in $(ls tests/e2e_s*.py tests/e2e.py 2>/dev/null); do
   if [ "$is_quarantined" = true ]; then
     quarantine_count=$((quarantine_count+1)); echo "  ⏸ $fname — 격리($quarantine_reason)"; continue
   fi
-  if GLHAC_DEV=1 GLHAC_SECRET=$(printf 'x%.0s' {1..40}) $PY "$f" >/tmp/glhac_iso_out 2>&1; then pass=$((pass+1)); echo "  ✅ $fname"
-  else fail=$((fail+1)); failed+=("$fname"); echo "  ❌ $fname"; tail -3 /tmp/glhac_iso_out; fi
+  if GLHAC_DEV=1 GLHAC_SECRET=$(printf 'x%.0s' {1..40}) $PY "$f" >"$ISO_OUT" 2>&1; then pass=$((pass+1)); echo "  ✅ $fname"
+  else fail=$((fail+1)); failed+=("$fname"); echo "  ❌ $fname"; tail -3 "$ISO_OUT"; fi
 done
 if [ "$quarantine_count" -gt 0 ]; then
   # ${...} 필수 — "$var건" 은 bash 가 뒤따르는 한글 바이트를 변수명에 포함시켜 unbound variable 이 된다.

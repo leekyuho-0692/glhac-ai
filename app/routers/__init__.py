@@ -51,3 +51,6 @@ def register_domain_routers(app):
                 openapi_extra=r.openapi_extra,
                 generate_unique_id_function=r.generate_unique_id_function,
             )
+    # 독립 전용판: 기존 추출 라우터의 export 이름/등록 순서는 그대로 둔다.
+    from . import preassess_edition
+    preassess_edition.install(app)

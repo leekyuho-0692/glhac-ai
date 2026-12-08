@@ -23,6 +23,7 @@ FIELD_POLICIES = {
     "_classification": "replace",
     "_rule_omissions": "replace",
     "_material_pending": "replace",
+    "_material_cert_mentions": "replace",
     "_measurement_excluded": "replace",
     "_rejected_identifiers": "replace",
     "_missing_fields": "replace",

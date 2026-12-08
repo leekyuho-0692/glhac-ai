@@ -98,6 +98,10 @@ def _recheck_case_writes(db, *args):
     다시 검사한다. 현재 트랜잭션에서 _close_case가 승인한 종결만 예외다.
     """
     database.lock_cases(db, db.info.get("case_write_ids", ()))
+    for case_id in sorted(db.info.get("pe_intake_ids", ())):
+        from .routers import preassess_edition as pe
+        with db.no_autoflush:
+            pe.guard_submission(db, case_id, locked=True)
     for case_id in sorted(db.info.get("case_write_ids", ())):
         status = (db.query(models.CaseApplication.status).filter_by(case_id=case_id)
                   .scalar())
@@ -162,6 +166,10 @@ def _case_write_guard_sync(request, db, body):
         return
     user = auth.get_current_user(request.headers.get("authorization"), db)
     path = request.scope["route"].path
+    if path in {"/cases/{case_id}/documents", "/cases/{case_id}/intake-zip-stream"}:
+        from .routers import preassess_edition as pe
+        if pe.enabled():
+            db.info.setdefault("pe_intake_ids", set()).update(case_ids)
     allow_closed = ((request.method, path) in CLOSED_CASE_WRITE_EXCEPTIONS or
                     (isinstance(resource, models.ApprovalRequest)
                      and resource.action_type == "certificate.revoke"
@@ -12079,7 +12087,7 @@ def _has_arabic(s):
     return any("\u0600" <= ch <= "\u06ff" for ch in str(s or ""))
 
 
-def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
+def _render_pdf_rich(title, blocks, subtitle=None, footer=None, *, fontbuffer=None, literal_text=False):
     """리치 문서 렌더러(§7 확장) — heading/para/kv/table/image/signature/static_pdf 블록 지원.
     기존 _render_pdf(텍스트 전용)는 그대로 유지하고, 사진·표·서명·정적PDF가 필요한 문서에 사용."""
     import fitz
@@ -12087,13 +12095,60 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
     margin, fs, lh = 56, 10.5, 15.5
     font, maxw = "korea", (W - 2 * margin)
     doc = fitz.open()
+    # Edition uses the operational CJK face, explicitly embedded so PDF /Widths
+    # match its real glyph advances (the built-in CID alias forces Latin fullwidth).
+    metric_font = fitz.Font(fontbuffer=fontbuffer) if fontbuffer else None
+    if metric_font:
+        font = "pe-korea"
+
+    def text_width(text, size):
+        return (metric_font.text_length(text, fontsize=size) if metric_font else
+                fitz.get_text_length(text, fontname=font, fontsize=size))
+
+    def put(page, point, text, *, width=None, **kw):
+        if literal_text and _has_arabic(text) and os.path.exists(_ARABIC_FONT):
+            import html as html_text
+            size = kw.get("fontsize", fs)
+            css = ("@font-face{font-family:ar;src:url('%s')} "
+                   "*{font-family:ar;font-size:%spx} body{margin:0}" % (_ARABIC_FONT, size))
+            page.insert_htmlbox(fitz.Rect(point[0], point[1] - size,
+                point[0] + (width or W - margin - point[0]), point[1] + size * .6),
+                html_text.escape(str(text)), css=css)
+        elif metric_font:
+            # Headings, labels, body and tables all paint with the very Font
+            # object used by text_width; no CID alias or separate width cache.
+            writer = fitz.TextWriter(page.rect, color=kw.get("color", (0, 0, 0)))
+            writer.append(point, str(text), font=metric_font, fontsize=kw.get("fontsize", fs))
+            writer.write_text(page)
+        else:
+            page.insert_text(point, str(text), **kw)
 
     def wrap(text, fsize, width):
+        if metric_font:
+            lines = []
+            for paragraph in str(text).split("\n"):
+                line = ""
+                for word in paragraph.split(" "):
+                    candidate = line + (" " if line else "") + word
+                    if text_width(candidate, fsize) <= width:
+                        line = candidate
+                        continue
+                    if line:
+                        lines.append(line.rstrip())
+                        line = ""
+                    # Preserve word boundaries; split only an over-wide token.
+                    for char in word:
+                        if line and text_width(line + char, fsize) > width:
+                            lines.append(line)
+                            line = ""
+                        line += char
+                lines.append(line.rstrip())
+            return lines or [""]
         words = str(text).split()
         lines, line = [], ""
         for w in words:
             test = line + (" " if line else "") + w
-            if fitz.get_text_length(test, fontname=font, fontsize=fsize) > width and line:
+            if text_width(test, fsize) > width and line:
                 lines.append(line)
                 line = w
             else:
@@ -12115,10 +12170,10 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
             y = margin
 
     # Title / subtitle / rule
-    pg.insert_text((margin, y + 18), title, fontname=font, fontsize=18)
+    put(pg, (margin, y + 18), title, fontname=font, fontsize=18)
     y += 30
     if subtitle:
-        pg.insert_text((margin, y + 10), subtitle, fontname=font, fontsize=10, color=(0.5, 0.5, 0.5))
+        put(pg, (margin, y + 10), subtitle, fontname=font, fontsize=10, color=(0.5, 0.5, 0.5))
         y += 16
     pg.draw_line((margin, y), (W - margin, y), color=(0.7, 0.7, 0.7), width=0.5)
     y += 12
@@ -12132,13 +12187,13 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
             fsize, gap = (14, 6) if block.get("level", 1) == 1 else (12, 4)
             need(fsize + gap * 2)
             y += gap
-            pg.insert_text((margin, y + fsize), text, fontname=font, fontsize=fsize, color=(0.15, 0.15, 0.15))
+            put(pg, (margin, y + fsize), text, fontname=font, fontsize=fsize, color=(0.15, 0.15, 0.15))
             y += fsize + gap
         elif t == "para":
             text = block.get("text", "")
             if not text:
                 continue
-            if _has_arabic(text) and os.path.exists(_ARABIC_FONT):
+            if not literal_text and _has_arabic(text) and os.path.exists(_ARABIC_FONT):
                 # 아랍어(bismillah 등) — insert_htmlbox로 shaping+RTL(내장 korea 폰트는 아랍어 미지원)
                 need(28)
                 _css = ("@font-face{font-family:ar;src:url('%s')} "
@@ -12152,14 +12207,14 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
                     pass
             for line in wrap(text, fs, maxw):
                 need(lh)
-                pg.insert_text((margin, y + fs), line, fontname=font, fontsize=fs)
+                put(pg, (margin, y + fs), line, fontname=font, fontsize=fs)
                 y += lh
             y += 4
         elif t == "kv":
             label, value = block.get("label", ""), block.get("value", "")
             # 라벨이 길면 값과 겹침(내장 CJK 폰트가 라틴도 전각폭 취급) — 실폭 상한(글자수×fs)으로 값 시작점 보정
             label_s = str(label) + ": "
-            lw = max(fitz.get_text_length(label_s, fontname=font, fontsize=fs), len(label_s) * fs * 0.95)
+            lw = max(text_width(label_s, fs), 0 if metric_font else len(label_s) * fs * 0.95)
             # 상한을 넘길 만큼 라벨이 길면 겹쳐 찍지 말고 값을 다음 줄로 내린다.
             stacked = lw + 6 > maxw * 0.55
             val_x = margin + (16 if stacked else max(140, min(lw + 6, maxw * 0.55)))
@@ -12169,10 +12224,10 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
             val_lines = wrap(value, fs, val_w)
             nl = max(len(val_lines), 1)
             need((nl + (1 if stacked else 0)) * lh + 4)
-            pg.insert_text((margin, y + fs), str(label) + ": ", fontname=font, fontsize=fs, color=(0.45, 0.45, 0.45))
+            put(pg, (margin, y + fs), str(label) + ": ", fontname=font, fontsize=fs, color=(0.45, 0.45, 0.45))
             y0 = y + (lh if stacked else 0)
             for i, vl in enumerate(val_lines):
-                pg.insert_text((val_x, y0 + fs + i * lh), vl, fontname=font, fontsize=fs)
+                put(pg, (val_x, y0 + fs + i * lh), vl, width=val_w, fontname=font, fontsize=fs)
             y += (nl + (1 if stacked else 0)) * lh + 4
         elif t == "spacer":
             h = int(block.get("h", 0))
@@ -12201,6 +12256,30 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
 
             def draw_row(cells, fill=None):
                 nonlocal y, pg
+                if metric_font:
+                    # A reviewed section can have several pages of comments.
+                    # Split its cell lines together and repeat column headings.
+                    lines = [wrap(str(cell), t_fs, max(col_w[i] - 6, 10)) for i, cell in enumerate(cells)]
+                    total, offset = max(map(len, lines)), 0
+                    while offset < total:
+                        available = int((H - margin - 20 - y - 4) // t_lh)
+                        if available < 1:
+                            need(H)
+                            if fill is None:
+                                draw_row(headers, fill=(0.94, 0.95, 0.98))
+                            available = int((H - margin - 20 - y - 4) // t_lh)
+                        count = min(available, total - offset)
+                        rh, x0 = count * t_lh + 4, margin
+                        for i, cell_lines in enumerate(lines):
+                            x1 = x0 + col_w[i]
+                            pg.draw_rect((x0, y, x1, y + rh), fill=fill, color=(0.7, 0.7, 0.7), width=0.3)
+                            for j, line in enumerate(cell_lines[offset:offset + count]):
+                                put(pg, (x0 + 3, y + t_fs + 2 + j * t_lh), line, width=col_w[i] - 6,
+                                    fontname=font, fontsize=t_fs)
+                            x0 = x1
+                        y += rh
+                        offset += count
+                    return
                 rh = row_h(cells)
                 need(rh)
                 x0 = margin
@@ -12211,7 +12290,7 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
                     else:
                         pg.draw_rect((x0, y, x1, y + rh), color=(0.7, 0.7, 0.7), width=0.3)
                     for j, line in enumerate(wrap(str(cell), t_fs, max(col_w[i] - 4, 10))):
-                        pg.insert_text((x0 + 3, y + t_fs + 2 + j * t_lh), line, fontname=font, fontsize=t_fs)
+                        put(pg, (x0 + 3, y + t_fs + 2 + j * t_lh), line, width=col_w[i] - 6, fontname=font, fontsize=t_fs)
                     x0 = x1
                 y += rh
 
@@ -12232,13 +12311,13 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
                 y += img_h + 2
                 cap = block.get("caption")
                 if cap:
-                    pg.insert_text((margin, y + 8), cap, fontname=font, fontsize=8, color=(0.5, 0.5, 0.5))
+                    put(pg, (margin, y + 8), cap, fontname=font, fontsize=8, color=(0.5, 0.5, 0.5))
                     y += 14
                 else:
                     y += 4
             except Exception:
                 need(lh)
-                pg.insert_text((margin, y + fs), "[이미지 로드 실패]", fontname=font, fontsize=fs, color=(0.5, 0.5, 0.5))
+                put(pg, (margin, y + fs), "[이미지 로드 실패]", fontname=font, fontsize=fs, color=(0.5, 0.5, 0.5))
                 y += lh + 4
         elif t == "signature":
             slots = block.get("slots", [])
@@ -12257,13 +12336,13 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
                 # 긴 role은 " · " 기준 줄분리 — 내장 CJK 폰트가 라틴도 전각폭이라 한 줄로 찍으면 옆 슬롯과 겹침(SJPH 표지 Audited/Reviewed by)
                 role_lines = [p for p in str(slot.get("role", "")).split(" · ") if p][:2]
                 for k, rl in enumerate(role_lines):
-                    pg.insert_text((x, y + 9 + k * 11), rl, fontname=font, fontsize=9, color=(0.3, 0.3, 0.3))
-                pg.insert_text((x, y + 38), str(slot.get("name", "")), fontname=font, fontsize=9)
+                    put(pg, (x, y + 9 + k * 11), rl, fontname=font, fontsize=9, color=(0.3, 0.3, 0.3))
+                put(pg, (x, y + 38), str(slot.get("name", "")), fontname=font, fontsize=9)
                 pg.draw_line((x, y + 42), (x + slot_w - 8, y + 42), color=(0.5, 0.5, 0.5), width=0.5)
                 if slot.get("signed"):
-                    pg.insert_text((x, y + 54), "✔ 서명완료", fontname=font, fontsize=8, color=(0, 0.5, 0))
+                    put(pg, (x, y + 54), "✔ 서명완료", fontname=font, fontsize=8, color=(0, 0.5, 0))
                 else:
-                    pg.insert_text((x, y + 54), "(미서명)", fontname=font, fontsize=8, color=(0.5, 0.5, 0.5))
+                    put(pg, (x, y + 54), "(미서명)", fontname=font, fontsize=8, color=(0.5, 0.5, 0.5))
             y += row_h_sig + 6
         elif t == "static_pdf":
             data = block.get("data")
@@ -12278,13 +12357,13 @@ def _render_pdf_rich(title, blocks, subtitle=None, footer=None):
                 y = margin
             except Exception:
                 need(lh)
-                pg.insert_text((margin, y + fs), "[정적 PDF 삽입 실패]", fontname=font, fontsize=fs, color=(0.5, 0.5, 0.5))
+                put(pg, (margin, y + fs), "[정적 PDF 삽입 실패]", fontname=font, fontsize=fs, color=(0.5, 0.5, 0.5))
                 y += lh + 4
 
     # doc.insert_pdf()가 기존 Page 참조를 무효화하므로 stale한 pages 리스트 대신 현재 문서 페이지를 순회
     if footer:
         for p in doc:
-            p.insert_text((margin, H - margin + 4), footer, fontname=font, fontsize=8, color=(0.5, 0.5, 0.5))
+            put(p, (margin, H - margin + 4), footer, fontname=font, fontsize=8, color=(0.5, 0.5, 0.5))
     return doc.tobytes()
 
 
@@ -15525,6 +15604,12 @@ def preassess_doc_request(case_id: str, body: schemas.PreassessDocRequestReq,
                           db: Session = Depends(get_db)):
     """② 추가/부족 요청 서류 생성·전송 — round 누적 + 클라이언트 알림."""
     c = _get_case(db, case_id, user)
+    return _do_preassess_doc_request(db, c, user, body)
+
+
+def _do_preassess_doc_request(db, c, user, body, *, commit=True):
+    """기존 요청과 전용판 확정이 같은 회차·알림 로직을 사용한다."""
+    case_id = c.case_id
     items = body.items or []
     if not items:
         raise HTTPException(422, {"code": "ITEMS_REQUIRED"})
@@ -15538,7 +15623,8 @@ def preassess_doc_request(case_id: str, body: schemas.PreassessDocRequestReq,
                     {"items": items, "message": msg, "round": rnd})
     _notify(db, c, "preassess.doc_request", body=msg, role="applicant",
             msg=("preassess.doc_request", {}))
-    db.commit()
+    if commit:
+        db.commit()
     return {"ok": True, "round": rnd, "items": len(items)}
 
 

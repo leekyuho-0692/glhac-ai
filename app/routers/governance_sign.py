@@ -87,15 +87,23 @@ def _two_person_gate(db, c, user, action_type, payload):
 
 
 def _do_preassess_review(db, c, actor, body):
+    # 전용판 finalize는 gate 없이 이 함수를 호출하며, 잠금 뒤 검증·공개한다.
+    from . import preassess_edition as pe
+    edition_review = pe.enabled() and bool(body.get("pe_draft_id"))
+    if edition_review:
+        c = _m._lock_case(db, c.case_id)
+        pe.validate_finalization(db, c, actor, body)
     verdict = body["verdict"]
     sections = body.get("sections") or {}
     sm.record_event(db, c, c.status, c.status, "preassess.review", actor["role"], actor["uid"],
                     {"sections": sections, "verdict": verdict, "note": (body.get("note") or "").strip()})
     advanced = False
-    if verdict == "reject":   # SRS PRE-10: 불가 → 사유 통지, 보완 후 재신청(새 사전심사 건)
+    if edition_review:
+        pe.record_finalization(db, c, actor, body)
+    elif verdict == "reject":   # SRS PRE-10: 불가 → 사유 통지, 보완 후 재신청(새 사전심사 건)
         for _r in ("client", "consultant"):
             _m._notify(db, c, "preassess.reject", "AI 사전심사 결과 — 불가", body="사유: " + (body.get("note") or ""), role=_r)
-    if verdict == "ready":
+    if verdict == "ready" and not edition_review:
         advanced = _m._auto_advance(db, c, "consultant_review", actor, "preassess.review.auto")
     db.commit()
     return {"ok": True, "verdict": verdict,
