@@ -105,7 +105,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
       sections: Object.fromEntries(PE.sections.map(key => [key, {ok: false, verdict: 'supplement',
         grounds: [{text: '<script>alert(1)</script>'}], confirmation_needed: [{value: 'Korea'}]}]))};
   }
-  const calls = [], xhrs = [], timers = [], intervals = [];
+  const calls = [], xhrs = [], timers = [], intervals = [], retryTimers = [];
   const responses = new Map();
   let docs = [];
   const fetch = async (url, options = {}) => {
@@ -165,11 +165,13 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     window: {addEventListener() {}}, sessionStorage: {getItem: () => role ? 'token' : null, setItem() {}, removeItem() {}},
     localStorage: {getItem: () => lang, setItem() {}}, fetch, AbortController, DOMException,
     FileReader: Reader, XMLHttpRequest: XHR, crypto: require('node:crypto').webcrypto,
-    setInterval(callback) {intervals.push(callback);}, setTimeout(callback, ms) {if (ms === 2500) timers.push(callback);}, URL};
+    setInterval(callback) {intervals.push(callback);}, setTimeout(callback, ms) {
+      if (ms === 2500) timers.push(callback); else retryTimers.push({callback, ms});
+    }, clearTimeout() {}, URL};
   const configOptions = options;
   await vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context);
   const click = text => {const node = all().find(n => n.tagName === 'button' && n.textContent === text); assert.ok(node, text); return node.fire('click');};
-  return {all, get, click, calls, xhrs, timers, intervals, model, company, responses,
+  return {all, get, click, calls, xhrs, timers, retryTimers, intervals, model, company, responses,
     completeAnalysis() {docs.forEach(d => {d.confidence = .99;}); model.analysis_pending = false;
       model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
@@ -572,12 +574,15 @@ for (const lang of ['ko', 'en', 'id']) {
       });
     }
   }
-  test(`real ${lang} busy uploads offer retry`, async () => {
+  test(`real ${lang} busy uploads retry automatically before offering manual retry`, async () => {
     const app = await appHarness('applicant', lang, 200); await app.click(app.company);
     const input = app.all().find(n => n.type === 'file');
     input.files = [{name: 'evidence.pdf', size: 3}]; await input.fire('change'); await tick();
-    app.xhrs[0].status = 429; app.xhrs[0].responseText = JSON.stringify({detail: {code: 'BUSY'}});
-    app.xhrs[0].onload(); app.xhrs[0].onloadend(); await tick();
+    for (let i = 0; i <= 5; i++) {
+      app.xhrs[i].status = 429; app.xhrs[i].responseText = JSON.stringify({detail: {code: 'BUSY'}});
+      app.xhrs[i].onload(); app.xhrs[i].onloadend(); await tick();
+      if (i < 5) {const timer = app.retryTimers.shift(); assert.equal(timer.ms, 5000); timer.callback(); await tick();}
+    }
     assert.equal(app.get('message').textContent, dict[lang].busy);
     assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].upload_retry));
   });
@@ -1148,5 +1153,28 @@ for (const lang of ['ko', 'en', 'id']) {
         assert.ok(!card.textContent.includes(dict[lang].intake_notice_pending));
       }
     }
+  });
+}
+
+for (const archive of [false, true]) {
+  test(`BUSY retries ${archive ? 'archive' : 'document'} upload at retry_after at most five times`, async () => {
+    const app = await appHarness(); await app.click(app.company);
+    const input = app.all().find(n => n.type === 'file');
+    input.files = [{name: archive ? 'source.zip' : 'source.pdf', size: 100}];
+    await input.fire('change'); await tick();
+    for (let i = 0; i <= 5; i++) {
+      assert.equal(app.xhrs.length, i + 1);
+      const xhr = app.xhrs[i];
+      xhr.status = 429; xhr.responseText = JSON.stringify({detail: {code: 'BUSY', retry_after: 3}});
+      xhr.onload(); xhr.onloadend(); await tick();
+      if (i < 5) {
+        const timer = app.retryTimers.shift(); assert.ok(timer); assert.equal(timer.ms, 3000);
+        timer.callback(); await tick();
+        assert.deepEqual(app.xhrs[i + 1].body, app.xhrs[0].body);
+      }
+    }
+    assert.equal(app.retryTimers.length, 0);
+    assert.equal(app.xhrs.length, 6);
+    assert.ok(uploadRows(app).some(row => row.textContent.includes(dict.en.failed)));
   });
 }

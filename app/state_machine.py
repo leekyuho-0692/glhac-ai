@@ -431,9 +431,7 @@ def pending_extractions(db, case_id):
                        for group in agg.get("product_aliases", [])
                        for name in [group["name"]] + group["aliases"]]
         scan = fields.get("_tail_screening") or {}
-        # Applicant records, layouts and process diagrams are not ingredient lists.
-        # Keep their stored scan diagnostics, but never invent material candidates.
-        risks = scan.get("risk_hits", scan.get("haram_hits", [])) if doc.doc_type in intake._MATERIAL_SRC else []
+        risks = scan.get("risk_hits", scan.get("haram_hits", []))
         # 사전 표준명과 원문 별칭(Pork/Pork (swine))을 별도 확인 건으로 중복시키지 않는다.
         represented = ({risk_uid(name) for name in have["material_names"]}
                        | {risk_uid(name) for kind, name in handled | seen if kind == "material_names"}

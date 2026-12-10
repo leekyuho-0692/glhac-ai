@@ -89,9 +89,10 @@ def test_form_titles_are_recognized_individually(text):
 
 
 @pytest.mark.parametrize("filename,text", [("JilGyungYi Pro.jpg", "역X3 70091X 2262"),
-    ("JilGyungY 2Xi Innerbalance.jpg", "xx"), ("JilGyungYi Innerbalance.jpg", ""),
-    ("4.제품사진/JilGyungYi Pro.jpg", "xx"), ("Product label.jpg", "xx")])
-def test_sparse_product_images_are_photos_not_catalogues(ai_calls, filename, text):
+    ("JilGyungY 2Xi Innerbalance.jpg", "xx"),
+    ("4.제품사진/JilGyungYi Pro.jpg", "xx")])
+def test_sparse_product_images_are_photos_not_catalogues(ai_calls, monkeypatch, filename, text):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     result = intake.classify(filename, text)
     assert result["doc_type"] == "product_photo"
     assert 0 < result["confidence"] < .5

@@ -69,9 +69,12 @@ def source_group(doc):
 _SOURCE_CHECK = re.compile(r"collagen|콜라겐|gelatin|젤라틴|stear|스테아|glycer|글리세|\bebs\b|"
     r"acrawax|아크라왁스|zn[ -]?st|peptone|펩톤|배지|배양|유산균|lacto|ferment|발효|"
     r"ethanol|ethyl\s*alcohol|\balcohol\b|에탄올|알코올|주정|animal|동물|porcine|pork|돼지|"
-    r"tallow|beef|bovine|blood|혈액|hemoglobin|casein|카제인|enzyme|효소", re.I)
+    r"tallow|beef|bovine|blood|혈액|hemoglobin|casein|카제인|enzyme|효소|"
+    r"lard|돈지|라드|우지|swine|rennet|레넷|whey|유청|유당|cysteine|시스테인|"
+    r"chondroitin|콘드로이틴|squalane|스쿠알란|lanolin|라놀린|keratin|케라틴|"
+    r"carmine|카민|cochineal|코치닐|wine|와인|shellac|셸락|쉘락", re.I)
 _SYNTHETIC = {_key(n) for n in (
-    "Polyethylene", "Polyethylene terephthalate (PET)", "Butylene Glycol", "Polypropylene", "PP",
+    "Polyethylene", "Polyethylene terephthalate (PET)", "Polypropylene", "PP",
     "PVC", "PVDC", "Polyvinyl chloride", "Polyvinylidene chloride", "HDPE", "LDPE", "LLDPE",
     "1-Butene polymer with ethene", "폴리염화비닐", "폴리염화비닐리덴", "MEK", "Methyl ethyl ketone",
     "Ethyl acetate", "초산에틸", "Aluminium", "Aluminum", "Al foil", "알루미늄", "Lead chromate", "크롬산 연")}
@@ -85,18 +88,21 @@ def classify_row(row):
     names = row["original_names"]
     if row.get("blocked"):
         return "needs_confirmation", ["blocked"]
-    if row.get("animal_source") or any(_SOURCE_CHECK.search(n) for n in names):
+    if any(a.get("screen_result") not in ("PASS", "CLEARED") or not a.get("source_known")
+           for a in row.get("registered_assessments", [])):
+        return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
+    canonical = row["name"]
+    if (row.get("animal_source") or any(_SOURCE_CHECK.search(n) or _PLANTS.fullmatch(n)
+            or re.search(r"추출물|\bextract\b", n, re.I) or identity(n)[1] == "Butylene Glycol"
+            for n in [canonical, *names])):
         return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
     if row.get("certificates"):
         # Receipt linkage is not a validity decision. The label deliberately says linked.
         return "certificate_linked", ["certificate_document_linked"]
-    canonical = row["name"]
-    if _key(canonical) in _SYNTHETIC or _PLANTS.fullmatch(canonical):
-        return "low_risk", ["synthetic_or_plant"]
     try:
-        result = screening.screen_merged(canonical)
-        if intake._material_screening_safe(result):
-            return "low_risk", ["low_risk_identity"]
+        if names and all(intake._material_screening_safe(screening.screen_merged(n))
+                         for n in dict.fromkeys([canonical, *names])):
+            return "low_risk", ["synthetic_or_plant" if _key(canonical) in _SYNTHETIC else "low_risk_identity"]
     except Exception:
         pass
     return "needs_confirmation", ["source_check"]
@@ -156,7 +162,7 @@ def certificate_facts(doc):
 def _document_scan(text, ontology_token):
     """Polling the receipt and draft must not rescan unchanged long MSDS bodies."""
     scan = screening.screen_text(intake._material_scan_text(text))
-    hits = [h for h in scan["ontology_hits"] if h["status"] == "haram" or h["severity"] == "high"]
+    hits = [h for h in scan["ontology_hits"] if h["status"] in ("haram", "mushbooh") or h["severity"] == "high"]
     return scan, {h["uid"]: screening.risk_evidence(text, h["uid"]) for h in hits}
 
 
@@ -167,20 +173,21 @@ def project(sources):
     by_doc = {d.document_id: d for d in docs}
     rows, suspects, findings, declarations = {}, [], [], []
     raw, seen_raw = [], set()
-    # A numbered bilingual name cell is stronger evidence than a translation
-    # guess. Conflicting pairs stay separate instead of merging transitively.
-    sheet_aliases = {}
+    # Only names on the same numbered row are bilingual aliases. A shared generic
+    # name on another row must not connect two different substances transitively.
+    sheet_rows, sheet_names, canonical_rows = {}, {}, {}
     for doc in docs:
         for form in (doc.fields or {}).get("_sheet_forms", []):
             for material in form.get("materials", []):
-                names = material["names"]
+                names = [n for n in material["names"] if not intake._blank_material_name(n)]
+                if not names:
+                    continue
                 canonical = next((_IDENTITIES[_key(n)] for n in names if _key(n) in _IDENTITIES), names[0])
+                location = (doc.document_id, form["sheet"], material["row"])
+                sheet_rows[location] = identity(canonical)
+                canonical_rows.setdefault(identity(canonical)[0], set()).add(location)
                 for name in names:
-                    sheet_aliases.setdefault(_key(name), set()).add(canonical)
-
-    def row_identity(name):
-        aliases = sheet_aliases.get(_key(name), set())
-        return identity(next(iter(aliases)) if len(aliases) == 1 else name)
+                    sheet_names.setdefault((doc.document_id, _key(name)), set()).add(location)
 
     def remember(item):
         value = item.get("value", item.get("name"))
@@ -213,16 +220,21 @@ def project(sources):
                     (fields.get("_tail_screening") or {}).get("haram_hits", []))
         current_hits = scan.get("risk_hits", scan.get("haram_hits", []) if not can_scan else
                                 [h for h in scan.get("ontology_hits", [])
-                                 if h["status"] == "haram" or h["severity"] == "high"])
+                                 if h["status"] in ("haram", "mushbooh") or h["severity"] == "high"])
         current = {h["uid"] for h in current_hits}
+        negated = {item.ingredient_uid for declaration in scan.get("negated_hits", [])
+                   for alias, item in screening._CACHE["by_alias"].items()
+                   if screening._contains_alias(screening._norm_key(declaration["declaration"]), alias, item)}
         for hit in [*current_hits, *[h for h in old_hits if h["uid"] not in current]]:
             missing_context = not can_scan or fields.get("_truncated") or fields.get("_truncations")
-            disposition = ("non_material_document" if doc.doc_type not in intake._MATERIAL_SRC else
+            resolved = not missing_context and hit["uid"] in negated and hit["uid"] not in current
+            disposition = ("negative_declaration" if resolved else
                            "evidence_unavailable" if missing_context and (not can_scan or hit["uid"] not in current) else
                            "not_reproduced" if hit["uid"] not in current else "risk_keyword")
             findings.append({**hit, "document_id": doc.document_id, "filename": doc.filename,
                 "evidence": evidence.get(hit["uid"]) or screening.risk_evidence(text, hit["uid"]), "disposition": disposition,
-                "needs_confirmation": disposition in ("risk_keyword", "evidence_unavailable")})
+                "needs_confirmation": not resolved and (hit.get("status") in ("haram", "mushbooh")
+                                                        or hit.get("severity") == "high")})
         declarations.extend({**item, "document_id": doc.document_id, "filename": doc.filename}
                             for item in scan.get("negated_hits", []))
 
@@ -242,8 +254,17 @@ def project(sources):
                 findings.append({"name": name, "document_id": item.get("document_id"),
                     "filename": doc.filename if doc else item.get("filename"), "evidence": [],
                     "disposition": "evidence_unavailable" if unavailable else "not_reproduced",
-                    "needs_confirmation": bool(unavailable)})
+                    "needs_confirmation": True})
             continue
+        if intake._blank_material_name(name):
+            continue
+        location = (item.get("document_id"), item.get("sheet"), item.get("row"))
+        if location not in sheet_rows:
+            locations = sheet_names.get((item.get("document_id"), _key(name)), set())
+            if locations:
+                # Flat field/pending copies have no row identity; numbered rows below
+                # already preserve each occurrence and its exact bilingual pair.
+                continue
         flags = intake._material_suspicion(name)
         if item.get("suspect"):
             flags = {**flags, "suspect": item["suspect"], "suspect_reason": item.get("suspect_reason")
@@ -256,8 +277,9 @@ def project(sources):
             if suspect not in suspects:
                 suspects.append(suspect)
             continue
-        key, canonical = row_identity(name)
-        row = rows.setdefault(key, {"normalized_name": key, "name": canonical, "value": canonical,
+        key, canonical = sheet_rows.get(location, identity(name))
+        storage_key = (key, location) if location in sheet_rows and len(canonical_rows[key]) > 1 else key
+        row = rows.setdefault(storage_key, {"normalized_name": key, "name": canonical, "value": canonical,
             "document_id": item.get("document_id"),
             "original_names": [], "sources": [], "groups": [], "material_ids": [], "risk_reasons": [],
             "registered_assessments": [],
@@ -301,7 +323,8 @@ def project(sources):
                 continue
             explicit = any(doc.material_id == mid or (doc.document_id, mid) in sources["certificate_links"]
                            for mid in row["material_ids"])
-            matches = [name for name in products if row_identity(name)[0] == row["normalized_name"]]
+            row_names = {identity(n)[0] for n in row["original_names"]}
+            matches = [name for name in products if identity(name)[0] in row_names]
             if matches or explicit:
                 row["certificates"].append({**facts, "matched_names": matches,
                                             "link_basis": "explicit_link" if explicit else facts["link_basis"]})

@@ -15,7 +15,29 @@ def form_number(line):
 
 
 def is_application_form(text):
-    return any(form_number(cell) for line in (text or "").splitlines() for cell in line.split("|"))
+    lines = (text or "").splitlines()
+    if not any(form_number(cell) for line in lines[:40] for cell in line.split("|")):
+        return False
+    # Combined applications must still pass through ingredient/process extraction.
+    return not any(re.match(r"\s*[\[(]?\s*(?:(?:시트/제품명|제품/시트)\s*:\s*)?"
+                            r"(?:form\s*[. -]?\s*[3-5]\b|전성분|공정|(?:manufacturing\s+)?process\b)",
+                            cell.strip()[:200], re.I) for line in lines for cell in line.split("|"))
+
+
+def field_format_ok(key, value):
+    """Label matching proves ownership; contact and numeric fields also need syntax checks."""
+    if not isinstance(value, str) or len(value) > 200:
+        return False
+    if key == "email" or key.endswith("_email"):
+        return bool(re.fullmatch(r"[^\s@]+@[^\s@.]+(?:\.[^\s@.]+)+", value))
+    if key == "phone" or key.endswith("_phone"):
+        return bool(re.fullmatch(r"\+?[\d() .-]+", value) and 7 <= len(re.sub(r"\D", "", value)) <= 15)
+    if key in ("employee_count", "product_count", "annual_revenue"):
+        return bool(re.fullmatch(r"\d+" if key.endswith("_count") else r"\d+(?:\.\d+)?", value))
+    # Capacity may carry a unit and separate production lines, but must contain a quantity.
+    if key == "production_capacity":
+        return bool(re.search(r"\d", value))
+    return True
 
 
 # Bilingual labels are consumed together, so captions never become field values.
@@ -68,7 +90,10 @@ def parse_fields(text):
         value = " ".join(dict.fromkeys(values)).strip()
         if key in _CHOICES:
             value = re.sub(r"\([^)]*\)", "", value).strip()
-        if value and value.casefold() not in ("n/a", "na", "-", "—", "none"):
+        if re.search(r"[□☐☑☒✓✔]|\[[ xX]\]", value):
+            value = " ".join(m[1].strip() for m in re.finditer(
+                r"(?:[☑☒✓✔]|\[[xX]\])\s*(.*?)(?=[□☐☑☒✓✔]|\[[ xX]\]|$)", value))
+        if value and len(value) <= 200 and value.casefold() not in ("n/a", "na", "-", "—", "none", "해당없음"):
             fields.setdefault(key, value)
 
     for line in (text or "").splitlines():
@@ -101,6 +126,4 @@ def parse_fields(text):
                 if key:
                     values.append(cell)
     finish()
-    if not fields.get("company_name") and fields.get("factory_company_name"):
-        fields["company_name"] = fields["factory_company_name"]
     return fields

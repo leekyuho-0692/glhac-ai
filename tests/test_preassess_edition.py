@@ -1064,11 +1064,13 @@ def test_late_registration_is_applied_after_verification_only_in_edition(late_re
             assert doc.fields["_autofill"] == before
 
 
-@pytest.mark.parametrize("guard", [None, "real_name", "verify_fail", "number_conflict"])
+@pytest.mark.parametrize("guard", [None, "real_name", "verify_fail", "verify_missing", "verify_unknown", "number_conflict"])
 def test_submit_recovers_registration_only_for_pending_company(client, late_registration, guard):
     cid, did, headers = late_registration
     with SessionLocal() as db:
         case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+        if guard != "verify_missing":
+            doc.fields = {**doc.fields, "_verify": {"verdict": "unknown" if guard == "verify_unknown" else "ok"}}
         if guard == "real_name":
             case.company_name = "Existing Company"
         elif guard == "verify_fail":
@@ -1466,7 +1468,7 @@ def test_signup_ignores_large_attachment_only_in_edition(client, monkeypatch, ed
             assert len(docs) == 1 and len(base64.b64decode(docs[0].content_b64)) == 2 * 1024 * 1024
 
 
-def test_draft_groups_suspects_retains_blank_and_cleans_process_delimiters(client, actors):
+def test_draft_groups_suspects_excludes_blank_and_cleans_process_delimiters(client, actors):
     cid = create(client, actors); did = documents(cid)
     values = ["Germany", "Indonesia", "PT Bogasari", "Gelita AG", "ID00112345", "LPPOM-0012", "-", ""]
     with SessionLocal() as db:
@@ -1482,7 +1484,7 @@ def test_draft_groups_suspects_retains_blank_and_cleans_process_delimiters(clien
     assert submit(client, actors, cid).status_code == 200
     draft = events(cid, "pe.draft")[0]; section = draft["sections"]["materials"]
     suspects = {p["value"]: p["suspect"] for p in section["suspect_candidates"]}
-    assert suspects == dict(zip(values, ["country", "country", "company", "company", "certificate", "certificate", "empty", "empty"]))
+    assert suspects == dict(zip(values[:6], ["country", "country", "company", "company", "certificate", "certificate"]))
     assert not any(p["value"] in suspects for p in section["confirmation_needed"])
     assert ({p["value"] for p in section["confirmation_needed"]} |
             {p["name"] for p in section["materials"]}) >= {"Gelatin", "Gula Pasir"}
@@ -1663,7 +1665,7 @@ def test_invalid_timezone_falls_back_in_config_and_pdf(client, actors, monkeypat
 
 
 @pytest.mark.parametrize("lang", ["ko", "en", "id"])
-def test_draft_pdf_uses_empty_value_for_null_and_blank_suspects(client, actors, lang):
+def test_draft_pdf_excludes_null_and_blank_suspects(client, actors, lang):
     cid = create(client, actors); documents(cid)
     with SessionLocal() as db:
         db.add(models.DocumentAsset(case_id=cid, filename="blank.pdf", doc_type="material_list", confidence=.99,
@@ -1675,8 +1677,8 @@ def test_draft_pdf_uses_empty_value_for_null_and_blank_suspects(client, actors, 
     assert response.status_code == 200, response.text[:100]
     with fitz.open(stream=response.content, filetype="pdf") as pdf:
         text = "".join(page.get_text() for page in pdf)
-        assert text.count(pe._dictionary()[lang]["empty_value"]) == 2
-        assert "None" not in text and "- · " in text and "12345" in text
+        assert pe._dictionary()[lang]["empty_value"] not in text
+        assert "None" not in text and "- · " not in text and "12345" in text
 
 
 @pytest.mark.parametrize("scheme, scope", [("product", []), ("logistics", []), ("logistics", ["pendistribusian"])])
@@ -1808,7 +1810,7 @@ def test_unknown_files_and_photos_need_staff_review_not_reupload(client, actors,
         docs = [models.DocumentAsset(case_id=cid, filename=name, doc_type=kind, text_full=text,
             confidence=confidence, fields={}) for name, kind, text, confidence in [
                 ("unclassified.pdf", "other", "Readable unknown", .2),
-                ("JilGyungYi Pro.jpg", "product_photo", "", .3),
+                ("JilGyungYi Pro.jpg", "product_photo", "Product", .3),
                 ("empty.pdf", "other", "", 0)]]
         db.add_all(docs); db.commit()
         check = pe._intake_check(db, case, lang)
@@ -1866,12 +1868,16 @@ def test_sparse_photo_upload_and_reprocess_uses_photo_status(client, actors, mon
         case = db.get(models.CaseApplication, cid)
         doc = db.query(models.DocumentAsset).filter_by(case_id=cid).one()
         result = m._reprocess_doc(db, doc, case)
-        assert result["doc_type"] == "product_photo" and result["confidence"] == .3
-        assert not result["fields"].get("_empty")
-        assert pe._document_data(doc, "ko")["status"] == "attached"
-        before = copy.deepcopy(doc.fields)
-        m._verify_doc(db, doc, case)
-        assert doc.fields == before
+        if text:
+            assert result["doc_type"] == "product_photo" and result["confidence"] == .3
+            assert not result["fields"].get("_empty")
+            assert pe._document_data(doc, "ko")["status"] == "attached"
+            before = copy.deepcopy(doc.fields)
+            m._verify_doc(db, doc, case)
+            assert doc.fields == before
+        else:
+            assert result["confidence"] == 0 and result["fields"]["_empty"]
+            assert pe._document_data(doc, "ko")["status"] == "unreadable"
 
 
 def test_photo_linking_preserves_manual_links_and_leaves_ambiguous_names(client, actors):
@@ -2004,7 +2010,7 @@ def test_xlsx_same_row_certificate_survives_upload_parse_and_draft(client, actor
         m._reprocess_doc(db, doc, db.get(models.CaseApplication, cid), keep_doc_type=True)
         db.refresh(doc)
         assert doc.fields["_material_cert_mentions"] == [{"name": "Perisa Vanila", "value": "LPPOM-0012"}]
-        assert m.intake._material_certificate_mentions(doc.text_full) == []
+        assert m.intake._material_certificate_mentions(doc.text_full) == doc.fields["_material_cert_mentions"]
         before = copy.deepcopy(doc.fields)
         material = db.query(models.Material).filter_by(case_id=cid, name="Perisa Vanila").one()
         material_before = (material.cert, material.screen_result, material.screen_status, material.evidence_provided)
@@ -2194,9 +2200,9 @@ def test_intake_supplement_notice_lists_missing_unreadable_and_suspect_items(cli
     assert any(row["value"] == "Korea" for row in events(cid, "pe.draft")[-1]["sections"]["materials"]["suspect_candidates"])
     mail = intake_mail[0]["text"]
     assert "Korea" not in mail and tr["intake_reason_country"] not in mail
-    # Water is retained, but its low-risk identity no longer requests a certificate.
-    assert tr["intake_evidence_not_requested"] in mail
-    assert tr["intake_reason_certificate_missing"] not in mail
+    # Receipt reports the missing link, without a risk-based exemption promise.
+    assert tr["intake_reason_certificate_missing"] in mail
+    assert not any(a["code"] == "material_evidence" for a in check["actions"])
     assert tr["intake_resubmit"] in mail and "https://example.test/pre/" in mail
     assert pe._doc_labels(lang)["nib_business_license"] in mail
     assert "<script>alert(1)</script>.pdf" in mail  # Literal plain text, never markup.
@@ -2580,10 +2586,10 @@ def test_intake_check_retains_all_suspect_candidates_and_uses_existing_certifica
         row = check["materials"]["registered"][0]
         assert row["certificate_linked"] and row["certificate_numbers"] == ["ID0012345"]
         assert check["materials"]["needs_confirmation"] == []
-        assert check["materials"]["reviewer_confirmation_count"] == 7
+        assert check["materials"]["reviewer_confirmation_count"] == 6
         assert all(action["code"] == "missing_document" for action in check["actions"])
         draft = pe._build_draft(db, c, pe._documents(db, cid))
-        assert set(values + ["Column value"]) <= {row["value"] for row in draft["sections"]["materials"]["suspect_candidates"]}
+        assert set(values[:5] + ["Column value"]) == {row["value"] for row in draft["sections"]["materials"]["suspect_candidates"]}
         assert candidates.fields["_material_pending"][-2]["value"] is None
         assert_receipt_only(check)
 

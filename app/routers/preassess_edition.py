@@ -413,7 +413,8 @@ def _build_draft(db, c, docs, *, sources=None):
     doc_issues = []
     for doc in docs:
         status = attachment_status(doc.filename)
-        if doc.doc_type == "product_photo" and not (doc.fields or {}).get("_ocr_error"):
+        reading_status = _document_data(doc, "ko")["status"]
+        if doc.doc_type == "product_photo" and reading_status == "attached":
             continue
         if status == "attached":
             continue
@@ -422,11 +423,14 @@ def _build_draft(db, c, docs, *, sources=None):
                                         filename=doc.filename), "document_id": doc.document_id,
                                "filename": doc.filename})
             continue
-        if _document_data(doc, "ko")["status"] == "unrecognized":
+        if reading_status == "unrecognized":
             doc_issues.append({**_ground("documents", "UNRECOGNIZED_DOCUMENT", "intake_action_unrecognized",
                                         filename=doc.filename), "document_id": doc.document_id,
                                "filename": doc.filename})
-        for issue in _m._problem_document_reasons(doc):
+        problems = _m._problem_document_reasons(doc)
+        if reading_status == "unreadable" and not problems:
+            problems = [{"code": "EMPTY_TEXT", "params": {}}]
+        for issue in problems:
             reason = {"section": "documents", "code": issue["code"],
                       "document_id": doc.document_id, "filename": doc.filename,
                       "text": _m._problem_document_explanation(issue, "ko"),
@@ -441,8 +445,7 @@ def _build_draft(db, c, docs, *, sources=None):
     blocked = any(row.get("blocked") for row in material_rows)
     measurements = _m._worst_measurements(db, c.case_id)
     halal_parameters = {"ethanol_pct", "pork_dna"}
-    quant_verdicts = [_m._measurement_verdict(row) for key, row in measurements.items() if key in halal_parameters]
-    quant = max(quant_verdicts, key=_m._QUANT_RANK.get) if quant_verdicts else "unknown"
+    quant = _m._case_quant_verdict(db, c.case_id)
     material_verdict = "reject" if blocked or quant == "fail" else "ready"
     if material_verdict == "ready" and (not material_rows or presentation["suspects"] or
             any(r["needs_confirmation"] or r.get("certificate_review_required")
@@ -500,13 +503,14 @@ def _document_data(doc, lang):
     """One reading status for the checklist, file list, receipt and email."""
     tr = _dictionary()[_intake_lang(lang)]
     status = attachment_status(doc.filename)
-    if doc.doc_type == "product_photo" and not (doc.fields or {}).get("_ocr_error"):
+    text = doc.text_full if doc.text_full is not None else doc.text_excerpt
+    if (doc.doc_type == "product_photo" and (text or "").strip()
+            and not (doc.fields or {}).get("_ocr_error") and not (doc.fields or {}).get("_empty")):
         status = "attached"
     if not status:
-        text = doc.text_full if doc.text_full is not None else doc.text_excerpt
         if _busy([doc]):
             status = "pending"
-        elif (doc.fields or {}).get("_ocr_error") or not (text or "").strip():
+        elif (doc.fields or {}).get("_ocr_error") or (doc.fields or {}).get("_empty") or not (text or "").strip():
             status = "unreadable"
         else:
             status = ("recognized" if doc.doc_type in _m.intake.DOC_TYPES_ALL and doc.doc_type != "other"
@@ -547,20 +551,19 @@ def _intake_check(db, c, lang, *, sources=None):
         # Public receipt only: no screen verdicts, source sentences or staff judgments.
         row = {key: candidate[key] for key in ("name", "original_names", "group", "groups",
                                                "certificate_linked", "certificate_numbers")}
-        row["evidence_request_needed"] = candidate["status"] != "low_risk" and not row["certificate_linked"]
         row["certificate_issuers"] = list(dict.fromkeys(c["issuer"] for c in candidate["certificates"]))
-        needs_evidence = row["evidence_request_needed"]
+        needs_evidence = candidate["needs_confirmation"] and not row["certificate_linked"]
         if needs_evidence:
             evidence_needed.append(row["name"])
         if candidate["registered"]:
             registered.append({"material_id": candidate["material_id"], **row})
         else:
-            codes = (["name_confirmation"] if candidate["needs_confirmation"] else [])
+            codes = []
             if needs_evidence:
                 codes.append("certificate_missing")
             confirmation.append({**row, "reason_codes": codes,
                                  "reasons": [tr["intake_reason_" + code] for code in codes]})
-            if codes:
+            if "name_confirmation" in codes:
                 name_needed.append(row["name"])
     if name_needed:
         actions.append({"code": "material_confirmation", "text": tr["intake_action_material_names"].format(
@@ -596,14 +599,14 @@ def _intake_mail(case_id, check):
             lines.append(tr["intake_access"].format(url=url))
     lines.extend(["", tr["files"]])
     lines.extend(f"- {row['filename']} · {row['label']} · {row['status_label']}" for row in check["documents"])
-    lines.extend(["", tr["intake_registered"]])
-    for row in check["materials"]["registered"]:
-        certificate = (tr["intake_certificate_linked"].format(numbers=", ".join(row["certificate_numbers"]))
-                       if row["certificate_linked"] else tr["intake_evidence_not_requested"]
-                       if row.get("evidence_request_needed") is False else tr["intake_reason_certificate_missing"])
-        lines.append(f"- {row['name']} · {certificate}")
-    if not check["materials"]["registered"]:
-        lines.append(tr["intake_none"])
+    for key, title in (("registered", "intake_registered"), ("needs_confirmation", "intake_confirmation")):
+        lines.extend(["", tr[title]])
+        for row in check["materials"][key]:
+            certificate = (tr["intake_certificate_linked"].format(numbers=", ".join(row["certificate_numbers"]))
+                           if row["certificate_linked"] else tr["intake_reason_certificate_missing"])
+            lines.append(f"- {row['name']} · {certificate}")
+        if not check["materials"][key]:
+            lines.append(tr["intake_none"])
     if count := check["materials"].get("reviewer_confirmation_count"):
         lines.extend(["", tr["intake_reviewer_values"].format(count=count)])
     return subject, "\n".join(lines)
@@ -909,7 +912,7 @@ def submit(case_id: str, background_tasks: BackgroundTasks, body: SubmitRequest 
     if company_name_pending(c.company_name):
         for doc in docs:
             verification = (doc.fields or {}).get("_verify") or {}
-            if (doc.doc_type == "nib_business_license" and verification.get("verdict") != "fail"
+            if (doc.doc_type == "nib_business_license" and verification.get("verdict") in ("ok", "warn")
                     and verification.get("doc_type_ok") is not False):
                 _m._apply_owned_autofill(db, c, doc)
                 if not company_name_pending(c.company_name):

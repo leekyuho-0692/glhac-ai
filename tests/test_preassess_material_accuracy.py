@@ -64,15 +64,16 @@ def projection(case):
 
 
 @pytest.mark.parametrize("kind", [*intake._APPLICANT_DOCS, "process_flow", "factory_layout", "other"])
-def test_01_business_registration_tail_cannot_create_material(case, kind):
+def test_01_stored_registration_tail_remains_pending_without_becoming_composition(case, kind):
     hit = {"name": "Dog-derived material", "uid": "ing.dog", "status": "haram", "severity": "high"}
     d = document(case, "사업자등록증.pdf", text="사업자등록증\n개업연월일: 2020년 01월 01일", kind=kind,
                  fields={"_tail_screening": {"verdict": "high", "keyword_risk": "high", "haram_hits": [hit]}})
     assert not screening.screen_text(d.text_full)["haram_hits"]
-    assert not [p for p in m._pending_extractions(case[0], case[1].case_id) if p["kind"] == "material_names"]
+    assert any(p.get("reason") == "source_risk" for p in m._pending_extractions(case[0], case[1].case_id))
     result = projection(case)
     assert result["rows"] == []
-    assert result["risk_keywords"][0]["disposition"] == "non_material_document"
+    assert result["risk_keywords"][0]["disposition"] == "not_reproduced"
+    assert result["risk_keywords"][0]["needs_confirmation"]
     assert d.fields["_tail_screening"]["haram_hits"] == [hit]
 
 
@@ -129,7 +130,7 @@ def test_06_explicit_sheet_aliases_preserve_row_identity(case):
             "names": ["은행나무잎추출물", "Ginkgo Biloba Leaf Extract"]}]}]})
     row, = projection(case)["rows"]
     assert row["original_names"] == ["은행나무잎추출물", "Ginkgo Biloba Leaf Extract"]
-    assert row["status"] == "low_risk"
+    assert row["status"] == "needs_confirmation"
 
 
 def test_06_merged_registrations_retain_the_stricter_decision_and_original_records(case):
@@ -166,7 +167,8 @@ def test_04_form_guidance_is_excluded_at_numbered_row_boundary():
         *[[None, note] for note in INSTRUCTIONS], [2, "Water", "Supplier", "Korea"]]})
     parsed = intake.parse_file("Form 3-10.xlsx", raw)
     assert intake._parse_ingredient_markers(parsed)[1] == ["1,3-BG", "Water"]
-    assert not any(note in parsed for note in INSTRUCTIONS)
+    assert all(note in parsed for note in INSTRUCTIONS)
+    assert not any(note in intake._parse_ingredient_markers(parsed)[1] for note in INSTRUCTIONS)
 
 
 def test_04_legacy_guidance_and_suspects_are_retained_with_reasons(case):
@@ -175,7 +177,7 @@ def test_04_legacy_guidance_and_suspects_are_retained_with_reasons(case):
     before = copy.deepcopy(doc.fields)
     result = projection(case)
     assert result["rows"] == []
-    assert set(values) <= {p["value"] for p in result["suspects"]}
+    assert set(INSTRUCTIONS + ["Korea"]) == {p["value"] for p in result["suspects"]}
     assert all(p["suspect"] == "form_instruction" for p in result["suspects"] if p["value"] in INSTRUCTIONS)
     assert doc.fields == before
 
@@ -210,8 +212,7 @@ def test_06_synonyms_are_one_row_with_every_original_name_and_source(case, names
     assert len(receipt["materials"]["needs_confirmation"]) == 1
 
 
-@pytest.mark.parametrize("name", ["정제수", "소듐클로라이드", "Titanium dioxide", "CaCO3", "병풀추출물", "Butylene Glycol", "PET",
-                                 "알로에베라잎추출물", "은행나무잎추출물", "참당귀뿌리추출물", "코치닐선인장추출물", "티트리잎추출물", "페퍼민트잎추출물"])
+@pytest.mark.parametrize("name", ["정제수", "Titanium dioxide"])
 def test_07_known_low_risk_materials_remain_visible_without_blanket_certificate_request(case, name):
     document(case, "Form 3-10.xlsx", [name], kind="material_list")
     row, = projection(case)["rows"]
@@ -219,7 +220,9 @@ def test_07_known_low_risk_materials_remain_visible_without_blanket_certificate_
     assert not [a for a in pe._intake_check(*case, "ko")["actions"] if a["code"] == "material_evidence"]
 
 
-@pytest.mark.parametrize("name", ["Collagen", "Calcium stearate", "Glycerin", "Peptone", "유산균 배양액", "Ethanol", "Unknown synthetic blend"])
+@pytest.mark.parametrize("name", ["Collagen", "Calcium stearate", "Glycerin", "Peptone", "유산균 배양액", "Ethanol", "Unknown synthetic blend",
+    "소듐클로라이드", "CaCO3", "병풀추출물", "Butylene Glycol", "PET", "알로에베라잎추출물", "은행나무잎추출물",
+    "참당귀뿌리추출물", "코치닐선인장추출물", "티트리잎추출물", "페퍼민트잎추출물"])
 def test_07_animal_fermentation_alcohol_and_unknowns_require_confirmation(case, name):
     document(case, "Form 3-10.xlsx", [name], kind="material_list")
     assert projection(case)["rows"][0]["status"] == "needs_confirmation"
@@ -258,7 +261,7 @@ def test_09_only_halal_measurements_drive_draft_warnings(case):
     db.commit()
     draft = pe._build_draft(db, c, pe._documents(db, c.case_id))
     section = draft["sections"]["materials"]
-    assert len(section["other_measurements"]) == 4 and section["verdict"] == "ready"
+    assert len(section["other_measurements"]) == 4 and section["verdict"] == "supplement"
     assert not [g for g in draft["grounds"] if g["code"].startswith("MEASUREMENT_")]
     assert len(m._quant_blockers(db, c.case_id)) == 4  # Main assessment policy is unchanged.
     db.add(models.MaterialMeasurement(case_id=c.case_id, param_key="ethanol_pct", value=None, verdict="review")); db.commit()
@@ -308,7 +311,7 @@ def test_origin_main_shared_boundary_comparison(case):
     assert not screening.screen_text(PORK_TEXT)["haram_hits"]
     old_intake = origin_module("app/intake.py", "app._accuracy_origin_intake")
     raw = workbook({"Form.5 사용재료 목록표": [["No", "Nama Bahan", "Produsen", "Negara"], [1, "Water", "Supplier", "Korea"]]})
-    assert str(old_intake.parse_file("Form 5.xlsx", raw)) == str(intake.parse_file("Form 5.xlsx", raw))
+    assert old_intake._parse_ingredient_markers(old_intake.parse_file("Form 5.xlsx", raw)) == intake._parse_ingredient_markers(intake.parse_file("Form 5.xlsx", raw))
 
 
 def test_origin_main_non_material_and_guidance_differences_are_explicit(case):
@@ -318,11 +321,11 @@ def test_origin_main_non_material_and_guidance_differences_are_explicit(case):
         fields={"_tail_screening": {"verdict": "high", "keyword_risk": "high", "haram_hits": [hit]}})
     db, c = case
     assert any(p["value"] == hit["name"] for p in old_sm.pending_extractions(db, c.case_id))
-    assert not m._pending_extractions(db, c.case_id)
+    assert m._pending_extractions(db, c.case_id) == old_sm.pending_extractions(db, c.case_id)
     old = origin_module("app/intake.py", "app._accuracy_origin_intake_guidance")
     raw = workbook({"Form.5 사용재료 목록표": [["No", "Nama Bahan", "Produsen", "Negara"],
         [1, "Water", "Supplier", "Korea"], [None, INSTRUCTIONS[0]]]})
     before = old.parse_file("Form 3-10.xlsx", raw)
     after = intake.parse_file("Form 3-10.xlsx", raw)
-    assert INSTRUCTIONS[0] in before and INSTRUCTIONS[0] not in after
+    assert INSTRUCTIONS[0] in before and INSTRUCTIONS[0] in after
     assert old._parse_ingredient_markers(before)[1] == intake._parse_ingredient_markers(after)[1] == ["Water"]

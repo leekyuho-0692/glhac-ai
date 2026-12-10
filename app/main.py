@@ -206,7 +206,7 @@ _docs_enabled = _os.environ.get("GLHAC_DEV") == "1" or _os.environ.get("GLHAC_AP
 
 
 class _UploadMemoryGuardMiddleware:
-    """확장 한도에서만 수신·JSON 파싱·저장/스트리밍 전체를 프로세스당 2건으로 제한한다."""
+    """20MB 초과·크기 미상 요청은 2슬롯. ZIP 스트리밍은 본문 수신까지만 점유한다."""
     def __init__(self, app):
         self.app = app
         self.slots = threading.BoundedSemaphore(2)
@@ -220,33 +220,49 @@ class _UploadMemoryGuardMiddleware:
             return await self.app(scope, receive, send)
         limit = (_UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
         detail = {"code": "UPLOAD_TOO_LARGE", "max_bytes": _UPLOAD_MAX_BYTES}
+        declared = None
         for key, value in scope.get("headers", []):
             if key.lower() == b"content-length":
                 try:
-                    if int(value) > limit:
+                    declared = int(value)
+                    if declared > limit:
                         return await JSONResponse(status_code=413, content={"detail": detail})(scope, receive, send)
+                    if declared < 0:
+                        declared = None
                 except ValueError:
                     pass
-        if not self.slots.acquire(blocking=False):
+        large = declared is None or declared > _PUBLIC_UPLOAD_MAX_BYTES
+        held = large and self.slots.acquire(blocking=False)
+        if large and not held:
             return await JSONResponse(status_code=429, headers={"Retry-After": "5"}, content={"detail": {
                 "code": "BUSY", "message": "업로드 처리 중입니다. 잠시 후 다시 시도하세요.",
                 "retry_after": 5}})(scope, receive, send)
         size = 0
+        # A forged small Content-Length cannot bypass the large-body slot.
+        receive_limit = min(limit, declared) if declared is not None else limit
+
+        def release():
+            nonlocal held
+            if held:
+                self.slots.release()
+                held = False
 
         async def bounded_receive():
             nonlocal size
             message = await receive()
             if message["type"] == "http.request":
                 size += len(message.get("body", b""))
-                if size > limit:
+                if size > receive_limit:
                     # FastAPI의 HTTP 예외 처리로 전달한다. 별도 본문 복사/버퍼는 만들지 않는다.
                     raise HTTPException(413, detail)
+                if not message.get("more_body", False) and path.endswith("/intake-zip-stream"):
+                    release()
             return message
 
         try:
             await self.app(scope, bounded_receive, send)
         finally:
-            self.slots.release()
+            release()
 
 
 app = FastAPI(
@@ -8115,7 +8131,7 @@ def _link_product_photos(db, c):
             if key:
                 keys.setdefault(key, set()).add(product.product_id)
     for photo in (db.query(models.DocumentAsset).filter_by(case_id=c.case_id, doc_type="product_photo",
-                  product_id=None).populate_existing().with_for_update()):
+                  product_id=None).order_by(models.DocumentAsset.document_id).populate_existing().with_for_update()):
         name = os.path.splitext(os.path.basename(photo.filename or ""))[0]
         matches = keys.get(intake._norm_key(name), set())
         if len(matches) == 1:
@@ -8364,14 +8380,24 @@ def _autoparse_recover_pending():
     """재시작으로 사라진 메모리 큐를 DB의 미분석 원본으로 복구한다(한 번에 최대 500건)."""
     if not _AUTOPARSE or _autoparse_q is None:
         return 0
+    from .routers.preassess_edition import attachment_status
+    pending = []
     with SessionLocal() as db:
-        pending = (
-            db.query(models.DocumentAsset.document_id, models.DocumentAsset.doc_type)
+        candidates = (
+            db.query(models.DocumentAsset.document_id, models.DocumentAsset.doc_type,
+                     models.DocumentAsset.filename, models.DocumentAsset.fields)
             .join(models.CaseApplication, models.CaseApplication.case_id == models.DocumentAsset.case_id)
             .filter(~models.CaseApplication.status.in_(sm.TERMINAL_STATES),
                     models.DocumentAsset.confidence.is_(None),
                     models.DocumentAsset.content_b64.isnot(None), models.DocumentAsset.content_b64 != "")
-            .order_by(models.DocumentAsset.created_at, models.DocumentAsset.document_id).limit(500).all())
+            .order_by(models.DocumentAsset.created_at, models.DocumentAsset.document_id).yield_per(100))
+        for doc in candidates:
+            fields = doc.fields or {}
+            if attachment_status(doc.filename) or any(fields.get(k) for k in ("_ocr_error", "_empty", "_llm_error")):
+                continue
+            pending.append((doc.document_id, doc.doc_type))
+            if len(pending) == 500:
+                break
     # 미분류 업로드는 다시 분류하고, 이미 지정된 문서 유형은 보존한다.
     queued = sum(1 for doc_id, doc_type in pending
                  if autoparse_enqueue(doc_id, keep_doc_type=doc_type not in (None, "other")))
@@ -8419,7 +8445,7 @@ def _verify_doc(db, d, c):
     # LLM 대기 중 사람의 저장·확인이 끝났을 수 있다. 최신 값과 출처를 다시 읽는다.
     _lock_autofill_cases(db, case_id)
     c = _lock_case(db, case_id)
-    if c is None or sm.is_terminal(c.status):
+    if c is None or sm.is_terminal(c.status) or edition._latest(db, case_id, "pe.finalized"):
         # 검증 결과/자동 반영 이력도 종결 기록이다. LLM 대기 중 종결되면 모두 보존.
         db.rollback()
         return
@@ -10146,7 +10172,7 @@ def parse_file_ep(case_id: str, body: schemas.ParseFileReq,
                                 and r.get("doc_type") == "other"))):
         mismatch = {"selected": body.doc_type, "detected": det, "reason": why}
         eff_type = det
-        r = parse_typed_text(det, body.filename, text)
+        r = parse_typed_text(det, body.filename, text, fields=r.get("fields"))
         text = r.pop("text", "")
     f = dict(r.get("fields") or {})
     # 재처리와 동일한 출처를 문서에 보관해야 LLM 목록이 확인 대기에 나타난다.

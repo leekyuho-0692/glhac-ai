@@ -58,6 +58,8 @@
     const error = codeError(status === 413 ? 'TOO_LARGE' : detail.code || fallback,
       detail.message || detail.code || String(status));
     if (Number.isFinite(detail.max_bytes) && detail.max_bytes > 0) error.maxBytes = detail.max_bytes;
+    error.status = status;
+    if (Number.isFinite(detail.retry_after) && detail.retry_after >= 0) error.retryAfter = detail.retry_after;
     return error;
   }
   async function errorResponse(response) {
@@ -266,12 +268,13 @@
     const groupName = row => row.group ? t('material_group_' + row.group) + ' · ' : '';
     rows('intake_registered', check.materials.registered.map(row => groupName(row) + row.name + ' · ' + (row.certificate_linked
       ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
-      : row.evidence_request_needed === false ? t('intake_evidence_not_requested') : t('intake_reason_certificate_missing'))));
+      : t('intake_reason_certificate_missing'))));
     rows('intake_confirmation', check.materials.needs_confirmation.map(row =>
       groupName(row) + (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' +
-      (row.certificate_linked ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', ')) + ' · ' : '') +
-      (row.certificate_issuers || []).join(' · ') + (row.reasons.length ? row.reasons.join(' · ') :
-        row.evidence_request_needed === false && !row.certificate_linked ? t('intake_evidence_not_requested') : '')));
+      (row.certificate_linked ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
+        : t('intake_reason_certificate_missing')) +
+      (row.certificate_issuers?.length ? ' · ' + row.certificate_issuers.join(' · ') : '') +
+      ((row.reasons || []).length ? ' · ' + row.reasons.join(' · ') : '')));
     if (check.materials.reviewer_confirmation_count) {
       details.append(el('p', t('intake_reviewer_values').replace('{count}', check.materials.reviewer_confirmation_count)));
     }
@@ -476,12 +479,12 @@
       reader.onerror = () => reject(codeError('UPLOAD_FAILED')); reader.readAsDataURL(file);
     });
   }
-  function xhrUpload(path, body, item, archive) {
+  function xhrUpload(path, body, item, archive, signal) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest(); xhr.open('POST', path); xhr.timeout = archive ? 1800000 : 120000;
       xhr.setRequestHeader('Content-Type', 'application/json'); xhr.setRequestHeader('Authorization', 'Bearer ' + state.token);
-      const abort = () => xhr.abort(); state.controller.signal.addEventListener('abort', abort, {once: true});
-      xhr.onloadend = () => state.controller.signal.removeEventListener('abort', abort);
+      const abort = () => xhr.abort(); signal.addEventListener('abort', abort, {once: true});
+      xhr.onloadend = () => signal.removeEventListener('abort', abort);
       xhr.upload.onprogress = event => {if (event.lengthComputable) updateUpload(item, 'uploading', 95 * event.loaded / event.total);};
       xhr.onerror = () => reject(codeError('NETWORK')); xhr.ontimeout = () => reject(codeError('TIMEOUT'));
       xhr.onabort = () => reject(new DOMException('Aborted', 'AbortError'));
@@ -501,8 +504,25 @@
         }
         resolve();
       };
+      if (signal.aborted) {reject(new DOMException('Aborted', 'AbortError')); return;}
       xhr.send(JSON.stringify(body));
     });
+  }
+  async function uploadWithRetry(path, body, item, archive) {
+    const signal = state.controller.signal;
+    for (let attempt = 0; ; attempt++) {
+      try {return await xhrUpload(path, body, item, archive, signal);}
+      catch (error) {
+        if (signal.aborted || error.status !== 429 || error.code !== 'BUSY' || attempt >= 5) throw error;
+        await new Promise((resolve, reject) => {
+          const abort = () => {clearTimeout(timer); reject(new DOMException('Aborted', 'AbortError'));};
+          const timer = setTimeout(() => {signal.removeEventListener('abort', abort); resolve();},
+            (error.retryAfter ?? 5) * 1000);
+          signal.addEventListener('abort', abort, {once: true});
+          if (signal.aborted) abort();
+        });
+      }
+    }
   }
   async function runUploads(items) {
     const cid = encodeURIComponent(state.selected.case_id);
@@ -511,7 +531,7 @@
         if (item.file.size > uploadMaxMb() * 1024 * 1024) throw codeError('TOO_LARGE');
         updateUpload(item, 'uploading', 0);
         const b64 = await fileBase64(item.file), archive = /\.(zip|rar|7z)$/i.test(item.file.name);
-        await xhrUpload('/cases/' + cid + (archive ? '/intake-zip-stream' : '/documents'), archive ? {zip_b64: b64} :
+        await uploadWithRetry('/cases/' + cid + (archive ? '/intake-zip-stream' : '/documents'), archive ? {zip_b64: b64} :
           {filename: item.file.webkitRelativePath || item.file.name, file_b64: b64, upload_id: item.id}, item, archive);
         updateUpload(item, 'uploaded', 100);
       } catch (error) {updateUpload(item, 'failed', item.progress); showError(error);}

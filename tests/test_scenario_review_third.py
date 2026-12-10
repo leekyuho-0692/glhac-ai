@@ -193,7 +193,10 @@ def test_d02_bilingual_subcolumns_upload_keeps_one_name_per_material(http, case_
     assert not any(pending.get(name, {}).get("suspect") == "non_name_column"
                    for name in ("Lard", "Gelatin"))
     if kind == "xlsx":
-        assert not {"Lard", "Gelatin"} & pending.keys()
+        # Raw bilingual cells remain screening input, without becoming extra composition rows.
+        assert pending["Lard"]["reason"] == "source_risk"
+        assert all(pending[name]["reason"] == "source_risk"
+                   for name in ("Lard", "Gelatin") if name in pending)
     if sequence != "1":
         assert not expected & materials
         assert all(pending[name]["reason"] == "incomplete_table" for name in expected)

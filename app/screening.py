@@ -124,7 +124,8 @@ def _norm_key(s, one="i"):
     """유니코드·발음 기호·혼동문자·철자 숫자를 접되 E 번호는 보존한다."""
     # PDF line wrapping must not split the verb in a negative declaration.
     # Other line/sentence boundaries still stop negation propagation.
-    s = re.sub(r"\b(not)[ \t]*\r?\n[ \t]*(contain(?:ing)?\b)", r"\1 \2", s or "", flags=re.I)
+    s = re.sub(r"\b((?:does|do|is|are|was|were|that|which)[ \t]+not)[ \t]*\r?\n[ \t]*"
+               r"(contain(?:ing)?\b)", r"\1 \2", s or "", flags=re.I)
     s = re.sub(r"[\r\n]+", ";", _fold_unicode(s))
     for a, b in (("\u201c", '"'), ("\u201d", '"'), ("\u2018", "'"), ("\u2019", "'"),
                  ("\u00a0", " ")):

@@ -96,7 +96,7 @@ def test_expanded_upload_body_rejected_before_json(upload_client, monkeypatch, e
 
 
 @pytest.mark.parametrize("mb, path, guarded", [
-    (200, "/cases/test/documents", True), (200, "/cases/test/intake-zip-stream/", True),
+    (200, "/cases/test/documents", True), (200, "/cases/test/intake-zip-stream/", False),
     (20, "/cases/test/documents", False), (200, "/cases/test/save-draft", False)])
 def test_two_upload_slots_cover_receive_and_stream_until_response_ends(monkeypatch, mb, path, guarded):
     monkeypatch.setattr(m, "_UPLOAD_MAX_BYTES", mb * MB)

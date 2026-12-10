@@ -1406,7 +1406,7 @@ def _parsed_result(result, text):
             _merge_tail_scan(fields, value)
         else:
             fields[key] = value
-    if not (text or "").strip() and doc_type != "product_photo":
+    if not (text or "").strip():
         fields["_empty"] = True
         result["confidence"] = 0.0
     if fields.get("_ocr_error"):
@@ -1533,6 +1533,11 @@ def _is_form_instruction(value):
     return bool(text.startswith("※") or re.match(r"^[＊*]\s*(?:작성|참고|주의|비고|note|instruction)", text, re.I)
                 or re.match(r"^\d+[.)]\s*(?:모든\s*자료|재료\s*유형\s*[:：]|증빙\s*서류|"
                             r"작성\s*(?:시|방법)|please\b|all\s+(?:data|documents)\b)", text, re.I))
+
+
+def _blank_material_name(value):
+    return str(value or "").strip().casefold() in ("", "-", "–", "—", "n/a", "none", "해당없음")
+
 # 원재료표임을 뒷받침하는 이웃 헤더 — 'Nama' 한 단어만으로 판단하면 아무 표나 걸린다.
 _ID_ATTR_HDR_RE = re.compile(
     r"jenis\s*bahan|produsen|negara|supplier|pemasok|lembaga|sertifikat|no\.?\s*sert|"
@@ -1606,19 +1611,19 @@ def _id_material_rows(rows, seen=None):
         span = {j for group in name_groups for j in group}
         out = []
         for row2 in rows[i + 1:]:
-            if any(_is_form_instruction(cell) for cell in row2):
-                continue
             values = []
             for group in name_groups:
                 value = next((str(row2[j]).strip() for j in group
-                              if j < len(row2) and row2[j] is not None and str(row2[j]).strip()), "")
+                              if j < len(row2) and not _blank_material_name(row2[j])
+                              and not _is_form_instruction(row2[j])), "")
                 if value:
                     values.append(value)
             if seen is not None:
                 seen.setdefault("other_columns", []).extend(
                     str(cell).strip() for j, cell in enumerate(row2)
                     if j not in span and cell is not None
-                    and str(cell).strip() and not str(cell).strip().isdigit())
+                    and not _blank_material_name(cell) and not _is_form_instruction(cell)
+                    and not str(cell).strip().isdigit())
             if no_col is not None:
                 seq = row2[no_col] if no_col < len(row2) else None
                 seq = "" if seq is None else str(seq).strip().rstrip(".")
@@ -1653,7 +1658,6 @@ def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None, sheet
             if sheet_forms is not None:
                 sheet_forms.append(form)
             if form["form"] == 3:
-                detected = True
                 products.extend(n for row in form["products"] for n in row["names"] if n not in products)
                 continue
             if form["form"] != 5:
@@ -1698,12 +1702,10 @@ def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None, sheet
         if prod and prod not in products:
             products.append(prod)
         for row in rows[hdr + 1:]:
-            if any(_is_form_instruction(cell) for cell in row):
-                continue
             for j in name_cols:
                 if j < len(row) and row[j]:
                     v = str(row[j]).strip()
-                    if v:
+                    if not _blank_material_name(v) and not _is_form_instruction(v):
                         if (_ING_SKIP_RE.match(v)
                                 or _norm_key(v) in _MATERIAL_CATEGORIES | _MATERIAL_HEADERS):
                             if pending is not None:
@@ -1748,13 +1750,14 @@ def _xlsx_form_sheet(title, rows):
                 break
     for row_no, row in enumerate(rows[index + 1:], index + 2):
         seq = str(row[no_col] or "").strip().rstrip(".") if no_col < len(row) else ""
-        if not seq.isdigit() or any(_is_form_instruction(c) for c in row):
+        if not seq.isdigit():
             continue
         if not any(c is not None and str(c).strip() for j, c in enumerate(row) if j != no_col):
             continue
         result["row_count"] += 1
         names = list(dict.fromkeys(str(row[j]).strip() for j in columns
-                                  if j < len(row) and row[j] is not None and str(row[j]).strip()))
+                                  if j < len(row) and not _blank_material_name(row[j])
+                                  and not _is_form_instruction(row[j])))
         if names and number in (3, 4, 5):
             result["products" if number == 3 else "materials"].append({"row": row_no, "names": names})
     return result
@@ -1788,27 +1791,29 @@ def _bounded_office_text(parts, limit):
 
 def _docx_parts(document):
     from .application_form import is_application_form
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
     formal = any(is_application_form(cell.text) for table in document.tables
                  for row in table.rows for cell in row.cells)
-    if formal:
-        # These forms put labels and values in paragraphs within merged cells.
-        # Keep their boundaries and emit each XML cell once, including vertical merges.
-        for table in document.tables:
+    # Preserve paragraph/table order, including statements below application forms.
+    for element in document.element.body.iterchildren():
+        if element.tag.endswith("}p"):
+            paragraph = Paragraph(element, document)
+            if paragraph.text.strip():
+                yield paragraph.text
+        elif element.tag.endswith("}tbl"):
+            table = Table(element, document)
             seen = set()
             for row in table.rows:
-                for cell in row.cells:
-                    if cell._tc not in seen:
-                        seen.add(cell._tc)
-                        yield cell.text
-        return
-    for paragraph in document.paragraphs:
-        if paragraph.text.strip():
-            yield paragraph.text
-    for table in document.tables:
-        for row in table.rows:
-            # 빈 셀도 보존해야 Sample|Control 헤더와 결과 열이 어긋나지 않는다.
-            yield " | ".join(" ".join(p.text for p in cell.paragraphs).strip()
-                             for cell in row.cells)
+                if formal:
+                    for cell in row.cells:
+                        if cell._tc not in seen:
+                            seen.add(cell._tc)
+                            yield cell.text
+                else:
+                    # Empty cells preserve Sample/Control measurement columns.
+                    yield " | ".join(" ".join(p.text for p in cell.paragraphs).strip()
+                                     for cell in row.cells)
 
 
 def _xlsx_parts(wb, matrix_note):
@@ -1975,19 +1980,24 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                 pending, certificate_mentions, sheet_forms = [], [], []
                 ing = _xlsx_ingredient_table(wb, pending, certificate_mentions=certificate_mentions, sheet_forms=sheet_forms)
                 matrix_note = MATRIX_MARK if ing == "matrix" else ""
+                from itertools import chain
+                product_rows = [row for form in sheet_forms for row in form["products"]]
+                product_labels = [label + name for row in product_rows if len(row["names"]) == 2
+                                  for label, name in zip(("제품명(국문): ", "Product name (English): "), row["names"])]
                 if ing and not matrix_note:
                     prods, mats = ing
                     parts = (["[전성분표]"] + ["[제품/시트: %s]" % p for p in prods]
-                             + [label + name for form in sheet_forms for row in form["products"]
-                                if len(row["names"]) == 2 for label, name in zip(
-                                    ("제품명(국문): ", "Product name (English): "), row["names"])]
+                             + product_labels
                              + (["[원재료 확인대기]"] + [item["value"] for item in pending] if pending else [])
                              + ["[원재료목록]"] + mats)
-                    parsed = _bounded_office_text(parts, min(60000, OFFICE_MAX_TEXT_CHARS))
+                    parsed = _bounded_office_text(chain(parts, ["[원문 시트]"], _xlsx_parts(wb, "")),
+                                                  min(60000, OFFICE_MAX_TEXT_CHARS))
                     if pending:
                         parsed.parse_fields["_material_pending"] = list({item["value"]: item for item in pending}.values())
                 else:
-                    parsed = _bounded_office_text(_xlsx_parts(wb, matrix_note),
+                    parts = (["[제품목록]"] + ["[제품/시트: %s]" % name for row in product_rows for name in row["names"]]
+                             + product_labels) if product_rows and not matrix_note else []
+                    parsed = _bounded_office_text(chain(parts, _xlsx_parts(wb, matrix_note)),
                                                   min(20000, OFFICE_MAX_TEXT_CHARS))
                 if certificate_mentions:
                     parsed.parse_fields["_material_cert_mentions"] = certificate_mentions
@@ -2123,7 +2133,7 @@ def _title_lines(text):
 def _korean_business_registration(text):
     """NTS notices can precede the title in PDF/OCR reading order."""
     text = (text or "")[:12000]
-    if not re.search(r"(?m)^\s*사\s*업\s*자\s*등\s*록\s*증(?:\s*명(?:\s*원)?)?[ \t]*$", text):
+    if not re.search(r"(?m)^\s*사\s*업\s*자\s*등\s*록\s*증(?:\s*명(?:\s*원)?)?[ \t\r]*$", text):
         return False
     compact = re.sub(r"\s+", "", text)
     # A mention in a checklist is insufficient: require the registration form's labels.
@@ -2389,9 +2399,9 @@ def _parse_ingredient_markers(text):
     prods = [m.strip() for m in re.findall(r'\[제품/시트:\s*([^\]]+)\]', text) if m.strip()]
     mats = []
     if "[원재료목록]" in text:
-        body = text.split("[원재료목록]", 1)[1]
+        body = text.split("[원재료목록]", 1)[1].split("[원문 시트]", 1)[0]
         mats = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith("[")
-                and not _is_form_instruction(ln)]
+                and not _is_form_instruction(ln) and not _blank_material_name(ln)]
     return list(dict.fromkeys(prods)), list(dict.fromkeys(mats))
 
 
@@ -3426,17 +3436,27 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
 
 def _form_or_photo(name, text):
     from .application_form import is_application_form
+    if "[제품목록]" in (text or "") and "[전성분표]" not in text and MATRIX_MARK not in text:
+        names = list(dict.fromkeys(n.strip() for n in re.findall(r"\[제품/시트:\s*([^\]]+)\]", text) if n.strip()))
+        if names:
+            return {"doc_type": "product_list", "confidence": .95, "decided_by": "structural",
+                    "fields": {"product_names": names, "_sources": {"product_names": "structural"}},
+                    "field_sources": {"product_names": "structural"}}
     if is_application_form(text):
         fields = _deterministic_fields("application_form", text)
         fields["_sources"] = {key: "structural" for key in fields}
         fields["_classification"] = {"source": "rule", "review": False, "rule_type": "application_form"}
         return {"doc_type": "application_form", "confidence": .99, "fields": fields,
                 "field_sources": fields["_sources"], "decided_by": "rule"}
-    if (name.lower().rsplit(".", 1)[-1] in _IMG and len(re.sub(r"\s+", "", text or "")) < 40
+    if (os.environ.get("GLHAC_EDITION") == "preassess"
+            and name.lower().rsplit(".", 1)[-1] in _IMG
+            and 0 < len(re.sub(r"\s+", "", text or "")) < 40
+            and not re.search(r"성분|원료|재료|인증|등록|라벨|ingredient|composition|material|"
+                              r"certif|halal|registr|label|bahan|sertifikat", text or "", re.I)
             and not getattr(text, "parse_fields", {}).get("_ocr_error")):
         rule_type, reason = refine_doctype_reason(name, None, text)
         if reason and rule_type != "product_photo" and not (
-                rule_type == "other" and ("전용 유형 없음" in reason or "제품 라벨" in reason)):
+                rule_type == "other" and "전용 유형 없음" in reason):
             return None  # Preserve identified documents, including operational records.
         return {"doc_type": "product_photo", "confidence": .3, "decided_by": "rule",
                 "fields": {"_classification": {"source": "rule", "review": True,
@@ -3818,9 +3838,13 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
     for key, value in candidates:
         if key in ("measurements", "measurements_meta"):
             continue
-        grounded = (isinstance(value, str) and key in form_rules and
-                    normalized_text(value) == normalized_text(form_rules[key])) if form_rules is not None else (
-                        _field_value_grounded(key, value, text))
+        if form_rules is not None:
+            from .application_form import field_format_ok
+            grounded = (isinstance(value, str) and key in form_rules and len(value) <= 200
+                        and normalized_text(value) == normalized_text(form_rules[key])
+                        and field_format_ok(key, value))
+        else:
+            grounded = _field_value_grounded(key, value, text)
         if not grounded and not any(x["field"] == key for x in issues):
             issues.append({"field": key, "code": "ungrounded_value", "issue": "원문 값·역할·형식 대조 불일치"})
     for key, value in (fields or {}).get("_rejected_identifiers", {}).items():
@@ -3917,9 +3941,11 @@ def parse_typed(doc_type, filename, data):
     return parse_typed_text(doc_type, filename, text)
 
 
-def parse_typed_text(doc_type, filename, text):
+def parse_typed_text(doc_type, filename, text, *, fields=None):
     """확보한 본문에서 해당 유형의 필드만 추출 — 칸 교정 때 파일·OCR을 다시 읽지 않는다."""
     filename = _nfc(filename)
+    if (fields or {}).get("_ocr_error"):
+        text = _ParsedText(text or "", {**getattr(text, "parse_fields", {}), "_ocr_error": fields["_ocr_error"]})
     special = _form_or_photo(filename, text)
     if special is not None and (special["doc_type"] != "product_photo" or
                                 doc_type in (None, "other", "product_photo")):
@@ -4304,6 +4330,10 @@ def _material_certificate_row_mentions(rows):
 
 def _material_table_names(text, pending=None):
     """텍스트 표도 기존 이름 열 파서를 사용한다. 알려진 이웃 헤더 2개가 있어야 한다."""
+    ing = _parse_ingredient_markers(text)
+    if ing is not None:
+        # Raw sheets are retained for risk screening, not a second lossy table parse.
+        return ing[1], [], True
     rows = _material_text_rows(text)
     names, other_columns = [], []
     found, complete = False, True
