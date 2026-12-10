@@ -77,7 +77,7 @@ test('real renderer uses text nodes and no HTML or inline event sinks', () => {
 
 // Run the actual SPA against a minimal DOM and controlled transport. No browser
 // installation is required in CI; async upload/analysis boundaries stay explicit.
-async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20) {
+async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, options = {}) {
   const vm = require('node:vm');
   class Element {
     constructor(tag) {this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this._text = ''; this.classList = {add() {}, remove() {}};}
@@ -106,9 +106,14 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20) {
         grounds: [{text: '<script>alert(1)</script>'}], confirmation_needed: [{value: 'Korea'}]}]))};
   }
   const calls = [], xhrs = [], timers = [], intervals = [];
+  const responses = new Map();
   let docs = [];
   const fetch = async (url, options = {}) => {
     calls.push({url, method: options.method, body: options.body ? JSON.parse(options.body) : null});
+    if (responses.has(url)) {
+      const response = responses.get(url);
+      return new Response(response.body, {status: response.status});
+    }
     let data;
     if (url === '/pe/config') data = {upload_max_mb: uploadMaxMb, org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', factory_registration: '공장등록증', material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', factory_registration: 'Factory registration', material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', factory_registration: 'Registrasi pabrik', material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
     else if (url === '/pre/i18n.json') data = dict;
@@ -130,6 +135,10 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20) {
     }
     else if (url === '/pe/cases/case1' || url.startsWith('/pe/cases/case1?lang=')) data = model;
     else throw new Error('Unexpected request: ' + url);
+    if (url === '/pe/config') {
+      if (configOptions.fail) throw new Error('Config unavailable');
+      if (Object.hasOwn(configOptions, 'data')) data = configOptions.data;
+    }
     return new Response(JSON.stringify(data), {headers: {'Content-Type': 'application/json'}});
   };
   class XHR {
@@ -157,9 +166,10 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20) {
     localStorage: {getItem: () => lang, setItem() {}}, fetch, AbortController, DOMException,
     FileReader: Reader, XMLHttpRequest: XHR, crypto: require('node:crypto').webcrypto,
     setInterval(callback) {intervals.push(callback);}, setTimeout(callback, ms) {if (ms === 2500) timers.push(callback);}, URL};
+  const configOptions = options;
   await vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context);
   const click = text => {const node = all().find(n => n.tagName === 'button' && n.textContent === text); assert.ok(node, text); return node.fire('click');};
-  return {all, get, click, calls, xhrs, timers, intervals, model, company,
+  return {all, get, click, calls, xhrs, timers, intervals, model, company, responses,
     completeAnalysis() {docs.forEach(d => {d.confidence = .99;}); model.analysis_pending = false;
       model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
@@ -172,7 +182,7 @@ for (const lang of ['ko', 'en', 'id']) {
       assert.ok(app.get('main').textContent.includes(dict[lang].formats.replace('{mb}', mb)));
       assert.ok(!app.get('main').textContent.includes('{mb}'));
       const input = app.all().find(n => n.type === 'file');
-      input.files = [{name: 'allowed.pdf', size: (mb === 20 ? 20 : 25) * 1024 * 1024},
+      input.files = [{name: 'allowed.pdf', size: mb * 1024 * 1024},
         {name: 'too-large.pdf', size: (mb === 20 ? 25 : 201) * 1024 * 1024},
         {name: 'boundary.zip', size: mb * 1024 * 1024}];
       await input.fire('change'); await tick();
@@ -195,6 +205,61 @@ for (const lang of ['ko', 'en', 'id']) {
       app.xhrs[0].onload(); app.xhrs[0].onloadend(); await tick();
       assert.equal(app.get('message').textContent, dict[lang].too_large.replace('{mb}', 200));
     }
+  });
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  for (const [name, mb, options] of [
+    ['missing', undefined, {data: {}}], ['null', null, {}], ['string', '200', {}],
+    ['zero', 0, {}], ['over cap', 201, {}], ['1025', 1025, {}],
+    ['null config', undefined, {data: null}], ['config failure', undefined, {fail: true}]
+  ]) {
+    test(`real ${lang} upload limit falls back to 20MB for ${name}`, async () => {
+      const app = await appHarness('applicant', lang, mb, options); await app.click(app.company);
+      assert.ok(app.get('main').textContent.includes(dict[lang].formats.replace('{mb}', 20)));
+      const input = app.all().find(n => n.type === 'file');
+      input.files = [{name: 'over.pdf', size: 21 * 1024 * 1024}];
+      await input.fire('change'); await tick();
+      assert.equal(app.xhrs.length, 0);
+      assert.equal(app.get('message').textContent, dict[lang].too_large.replace('{mb}', 20));
+      const freshInput = app.all().find(n => n.type === 'file');
+      freshInput.files = [{name: 'allowed.pdf', size: 20 * 1024 * 1024}];
+      await freshInput.fire('change'); await tick();
+      assert.equal(app.xhrs.length, 1);
+      app.xhrs[0].finish(); await tick();
+    });
+  }
+  for (const [name, body, expected] of [
+    ['server limit', JSON.stringify({detail: {code: 'UPLOAD_TOO_LARGE', max_bytes: 5 * 1024 * 1024}}), 5],
+    ['unknown JSON code', JSON.stringify({detail: {code: 'PROXY_LIMIT'}}), 200],
+    ['HTML proxy', '<html>Request Entity Too Large</html>', 200],
+    ['null JSON', 'null', 200],
+    ['invalid max_bytes', JSON.stringify({detail: {max_bytes: 0}}), 200]
+  ]) {
+    for (const transport of ['xhr', 'fetch']) {
+      test(`real ${lang} ${transport} 413 uses too_large for ${name}`, async () => {
+        const app = await appHarness('applicant', lang, 200); await app.click(app.company);
+        if (transport === 'xhr') {
+          const input = app.all().find(n => n.type === 'file');
+          input.files = [{name: 'evidence.zip', size: 3}]; await input.fire('change'); await tick();
+          app.xhrs[0].status = 413; app.xhrs[0].responseText = body;
+          app.xhrs[0].onload(); app.xhrs[0].onloadend(); await tick();
+        } else {
+          app.responses.set('/notifications?lang=' + lang, {status: 413, body});
+          await app.click(dict[lang].notification);
+        }
+        assert.equal(app.get('message').textContent, dict[lang].too_large.replace('{mb}', expected));
+      });
+    }
+  }
+  test(`real ${lang} busy uploads offer retry`, async () => {
+    const app = await appHarness('applicant', lang, 200); await app.click(app.company);
+    const input = app.all().find(n => n.type === 'file');
+    input.files = [{name: 'evidence.pdf', size: 3}]; await input.fire('change'); await tick();
+    app.xhrs[0].status = 429; app.xhrs[0].responseText = JSON.stringify({detail: {code: 'BUSY'}});
+    app.xhrs[0].onload(); app.xhrs[0].onloadend(); await tick();
+    assert.equal(app.get('message').textContent, dict[lang].busy);
+    assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].retry));
   });
 }
 

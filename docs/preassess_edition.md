@@ -6,7 +6,7 @@
 
 ```sh
 GLHAC_EDITION=preassess
-GLHAC_UPLOAD_MAX_MB=200  # 정수 MB(1~1024), 미설정/잘못된 값은 기존 20MB; 변경 후 재시작
+GLHAC_UPLOAD_MAX_MB=200  # 정수 MB(1~200), 미설정은 20MB, 잘못된 값/범위 밖은 경고 후 20MB; 변경 후 재시작
 GLHAC_PE_REVIEWER=admin
 # 기존 admin 또는 auditor 계정의 username을 지정한다.
 GLHAC_PE_ORG_NAME="Halal Pre-Assessment"
@@ -15,6 +15,20 @@ GLHAC_PE_TZ=Asia/Seoul
 # 전용판은 2인확인 없음. GLHAC_TWO_PERSON=strict도 전용판 finalize에는 적용되지 않는다.
 # 선택: GLHAC_PE_LOGO_URL=https://기관주소/logo.png
 ```
+
+업로드 MB는 기존처럼 `1024 * 1024`바이트 기준이다. `GLHAC_UPLOAD_MAX_MB`는 인증 업로드·원본 보관에 적용하며, 공개 `/auth/ocr-extract`·`/auth/register`의 원본 한도는 설정과 무관하게 **20MB**다. 공개 본문은 20MB의 base64 길이 + 64KiB만 허용한다. 범위 밖 값(예: 201, 1024)은 200으로 클램프하지 않고 경고 후 20MB로 복귀한다.
+
+설정이 20MB를 초과할 때 인증 파일 업로드(`documents`, `intake-zip`, `intake-zip-stream`, `parse-file`, 원재료 증빙·라벨)의 수신부터 응답 종료까지 **프로세스당 동시 2건**으로 제한한다. 초과 요청은 본문을 읽기 전에 `429 BUSY`, `Retry-After: 5`로 응답하므로 잠시 후 재시도한다. 실제 수신 본문도 원본 한도의 base64 길이 + 64KiB로 제한한다(Content-Length 누락/축소에도 적용). 기본 20MB 이하에서는 이 추가 미들웨어가 그대로 통과한다. 멀티워커는 워커마다 2건이며, 이 제한이 JSON/base64·DB 인라인 저장의 단일 요청 메모리 사용까지 없애지는 않는다.
+
+nginx `client_max_body_size`는 **원본 한도 × 4/3 + JSON 여유**로 설정해야 한다. 원본 200MB 설정의 예시는 다음과 같다. 원본 한도와 같은 `200m`으로 두면 base64 요청 본문이 프록시에서 413으로 차단된다.
+
+```nginx
+client_max_body_size 280m;  # 원본 200MB → base64 약 267MB + 여유
+```
+
+압축 해제 방어는 업로드 상한과 독립적으로 유지한다. 기본 총/단일 해제 상한은 `GLHAC_ZIP_MAX_UNCOMPRESSED=200000000`바이트(약 190.7MiB), `GLHAC_ZIP_MAX_SINGLE_FILE`은 같은 값이며, 엔트리 200개·압축비 100·중첩 깊이 2 제한도 유지한다. 해제 기한은 `GLHAC_ARCHIVE_DEADLINE=300`초, 전체 처리 기한은 `GLHAC_INTAKE_TOTAL_DEADLINE=1800`초다. 업로드 한도를 200MB로 올려도 이러한 방어를 자동으로 늘리지 않으므로 압축 해제 결과가 상한을 넘는 묶음은 별도로 나누어야 한다.
+
+기동 시 검증 큐를 준비한 뒤 자동 파싱 큐를 시작하고, 미종결 케이스의 `confidence IS NULL` 및 원본이 있는 문서를 오래된 순(`created_at`, `document_id`)으로 최대 500건 복구한다. 조회는 ID·유형만 가져오고 기존 `_autoparse_inflight`로 프로세스 내 중복 투입을 막는다. 미분류 문서는 다시 분류하고, 지정된 유형은 보존한다. 분석 완료 문서는 재기동 때 제외되며 완료 전 다시 중단된 문서는 다음 기동에서 재시도한다. `GLHAC_AUTOPARSE=0`이면 복구하지 않는다. 500건 초과 잔여분은 다음 기동 또는 기존 `reprocess-pending`으로 투입한다. 같은 메모리 큐를 쓰는 일반판에도 동일한 유실 버그가 있어 공통 기동 경로에 적용한다.
 
 담당자는 기존 계정의 역할이 `auditor` 또는 `admin`이면 유효하다. 미설정·미존재 또는 그 외 역할(`applicant`, `consultant` 등)이면 시작 시 `PE_REVIEWER_NOT_CONFIGURED` 경고(`existing auditor or admin`)를 남기고, 서류 분석 후 신청 요청은 `503 {"code":"PE_REVIEWER_NOT_CONFIGURED"}`를 반환한다. 자동 파싱·검증은 기존 `GLHAC_AUTOPARSE`, `GLHAC_DOC_VERIFY` 설정과 워커를 사용한다.
 
@@ -354,3 +368,48 @@ PASS 133 / FAIL 0
 CI에서 `test_intake_cost.py`, `test_no_ai_mode.py`, `test_parse_failures_screening.py`는 사진 추정이 파일명으로 식별한 문서를 덮는 회귀를 잡았다. `test_package_autofill.py`는 Form 제목 정규식이 20만 자 공백에서 지연되는 회귀를 잡았다. 기존 문서 분류와 명시 유형을 유지하고, 제목 비교 구간을 200자로 제한해 수정했다. 명시 유형 보존과 긴 공백의 추가 재현 4건도 수정 전 실패를 확인했다(`ci-followup-red.log`).
 
 수정 후 실패 4개 파일 전체 1,583개, 새 파서 17개, 전용판 전체 354개로 총 1,954개 테스트가 통과했다. 프런트는 77개 통과했다. 요청대로 전체 CI는 다시 실행하지 않았으며, 후속 개별 실행은 `recheck-summary.log`, `recheck-*.log`, `recheck.exit`(0)에 남겼다. 8871/8870 테스트 서버는 종료했다.
+
+## 2026-12-10 업로드 한도 재검수와 재시작 분석 복구
+
+이번 변경의 작업 기준 HEAD는 `a83356b`다. 업로드 한도 도입 커밋 `0a1249d`의 Gemini 검수 원문을 읽고 아래 범위를 수정했다. 작업 시작 시 미커밋 변경은 없었으며 커밋하지 않았다. 지정 cli-v2 `--dry`는 Port 1 API 키 누락 HTTP 401/REJECT(trace `81571765`)로 실패하여 제공된 AGENTS의 fallback 규칙으로 수정했다.
+
+공개 업로드 20MB 고정, 인증 업로드 1~200MB와 잘못된 값의 경고/20MB 복귀, 확장 한도에서만 동시 2건/수신 본문 제한, ZIP 두 경로의 디코드 후 재검사, 프런트 설정 fallback 및 413/429 안내를 반영했다. 기동 복구는 미분석 원본을 최대 500건 조회해 기존 큐로 넣는다. 일반판과 전용판에서 복구·완료·중복 방지·처리 중단 후 재기동을 검사했다. `origin/main 1c99df6`도 빈 메모리 큐만 시작하고 복구 조회가 없어 같은 버그이며, 공통 기동 경로 수정이 적절하다. 메인 소스 확인 원문은 `data/preassess-validation/upload-limit-review/main-recovery-source.txt`에 보존했다.
+
+| 변경 파일:줄 | 내용 |
+|---|---|
+| `app/intake.py:34` | 환경변수 1~200MB 검증과 경고 후 20MB 복귀 |
+| `app/main.py:208`, `:324`, `:841`, `:3214`, `:3303`, `:3398` | 확장 업로드 동시 2건/본문 보호, 공개 한도 분리, 디코드 전 길이 검사, 공개 OCR/가입 검증 |
+| `app/main.py:1130`, `:8363`, `:9388`, `:9509` | 후속 검증 큐 준비, 기동 시 대기 문서 복구, ZIP 디코드 후 바이트 검사 |
+| `app/static/preassess/app.js:9`, `:43`, `:55`, `:359`, `:541` | 설정 방어, 필요한 번역만 MB 치환, 응답 한도 우선, JSON/HTML 413 및 BUSY 처리 |
+| `app/static/preassess/i18n.json:79`, `:274`, `:469` | 한국어·영어·인도네시아어 재시도 안내 |
+| `tests/test_preassess_edition.py:134`, `:149` | 환경 범위, 실제 20/200MB 암호화 저장·다운로드, HTTP max+1바이트, 공개 21MB 및 축소 헤더 검사 |
+| `tests/test_upload_limit_safety.py:21`, `:56`, `:83`, `:101`, `:144` | 신규 프로세스 invalid env, ZIP 경계/다중 엔트리, 수신 상한, 동시 2건 및 기본값 불변, 실패·취소 슬롯 반환 |
+| `tests/test_autoparse_recovery.py:56`, `:87`, `:114`, `:126` | 양 에디션 기동 훅·실제 워커 저장, 중단 후 재시도, 오래된 순/500건/비활성, 지정 유형 보존 |
+| `tests/test_perfection_hardening.py:64` | 공개 OCR 레이트리밋 검사 mock에 명시적인 `max_bytes` 인자 반영 |
+| `tests/preassess_edition.test.cjs:80`, `:217`, `:240`, `:255` | 누락/null/문자열/0/201/1025/설정 실패, XHR·fetch 413, BUSY 재시도 |
+| `docs/preassess_edition.md:9`, `:19`, `:23`, `:31` | 운영 범위, nginx 280m, 독립된 압축 해제 방어, 복구 상한과 공통 적용 |
+
+### 검수 원문에서 반영하지 않은 제안과 조회 위험
+
+- **목록·상세의 원본 로딩:** `app/main.py:10222`의 `list_documents`는 모든 `DocumentAsset` 컬럼을 조회하며 `:10204`의 크기 계산과 `has_file`에 원본을 사용한다. `app/routers/preassess_edition.py:299`의 `_documents`도 원본 전체를 조회하고 상세 응답 `:850`에서 존재 여부만 사용한다. 큰 원본을 여러 개 올리면 조회/폴링 중 메모리가 커질 수 있다. 요청대로 보고만 하며 수정하지 않았다. 현재 접근 코드를 둔 채 `defer`만 추가하면 해당 필드 접근 때 다시 원본을 읽게 된다.
+- **multipart·외부 저장소 전환:** JSON/base64·DB 인라인 구조를 유지하라는 범위를 넘으므로 미반영했다. 동시 2건 제한은 수신/파싱/저장 경합을 줄이는 조치이며 단일 요청의 메모리 상한 측정이나 여러 워커 전체의 부하 보증은 아니다.
+- **압축 해제 상한·엔트리·데드라인 자동 확대:** 압축폭탄/장시간 처리 방어를 약화시키므로 미반영했다. 현재 별도 환경변수와 기본 상한을 운영 메모에 명시했다. 200MB 단일 파일의 저장과 200MB 압축 해제 허용은 같은 계약이 아니다. ZIP은 두 엔트리 경계 및 25MB 원본 저장을 실제 HTTP로 확인한다.
+- **일반판 화면의 동적 한도 연동:** 이번 요청이 지정한 프런트는 `/pre/`이므로 v4 화면은 수정하지 않았다. `app/static/v4/js/ent-apply-more.js:35`, `:311`, `:467`의 안내·선검사는 여전히 20MB다. 일반판 화면에서 20MB를 초과하는 업로드 안내/허용은 별도 작업이다.
+- **줄바꿈 MIME base64 지원 확대:** 현재 프런트의 FileReader 전송 형식은 줄바꿈 없는 base64다. 입력 형식 변경은 이번 범위에서 제외하고, 기존 길이 검사와 디코드 뒤 실제 바이트 검사를 함께 유지했다.
+
+검증 원문은 `data/preassess-validation/upload-limit-review/`에 보존한다. `focused.log`는 관련 Python 392개 통과, `node.log`는 실제 SPA DOM/전송 하네스 134개 통과 결과다. 실제 브라우저나 nginx를 구동한 검사는 아니다. 최종 HTTP 경계 및 전체 CI 결과는 아래에 기록한다.
+
+추가한 실제 HTTP max+1바이트 검사까지 포함한 경계 테스트는 `2 passed, 353 deselected, 8 warnings in 47.16s`였다(`http-boundaries.log`). 첫 전체 CI는 파일 217 / 통과 216 / 실패 1, 정식 흐름 SRS 133 PASS / 0 FAIL이었다(`ci-8871-initial.log`, 종료 코드 `ci-8871-initial.exit`의 1). 실패 원인은 공개 OCR 레이트리밋 테스트의 mock이 새로 명시한 `max_bytes` 인자를 받지 못한 `TypeError`였다. 테스트 mock 한 줄을 호출 규약에 맞추고 해당 파일 4개 검사 통과를 확인했다(`hardening.log`). 실제 레이트리밋 동작이나 관련 제품 코드는 추가로 변경하지 않았다.
+
+최종 전체 CI를 같은 명령으로 처음부터 다시 실행했다. 아래는 최종 출력의 마지막 결과 부분이며, 전체 원문은 `data/preassess-validation/upload-limit-review/ci-8871.log`에 있다.
+
+```text
+$ PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871
+──────── 파일 217 · 통과 217 · 실패 0 ────────
+전 파일 통과 ✅
+▶ 정식 흐름 서버(:8870) — e2e_srs_cycle
+PASS 133 / FAIL 0
+──────── 격리 실행 rc=0 · 정식 흐름 SRS rc=0 ────────
+```
+
+최종 종료 코드는 `ci-8871.exit`의 **0**이다. 업로드 경계·설정 fallback·기동 복구·수정된 레이트리밋 mock이 모두 이 최종 실행에 포함됐다. `git diff --check`도 통과했다. 변경 파일은 위 표에 있는 제품 코드·문서·테스트뿐이며 커밋하지 않았다.

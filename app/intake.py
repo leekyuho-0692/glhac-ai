@@ -35,15 +35,15 @@ def _upload_max_bytes():
     value = os.environ.get("GLHAC_UPLOAD_MAX_MB", "20")
     try:
         mb = int(value)
-        if not 1 <= mb <= 1024:
+        if not 1 <= mb <= 200:
             raise ValueError
     except ValueError:
-        log.warning("Invalid GLHAC_UPLOAD_MAX_MB=%r; expected an integer from 1 to 1024, using 20MB", value)
+        log.warning("Invalid GLHAC_UPLOAD_MAX_MB=%r; expected an integer from 1 to 200, using 20MB", value)
         mb = 20
     return mb * 1024 * 1024
 
 
-# 기본 20MB (SRS NFR-05). 검증·요청 본문·원본 보관이 기동 시 같은 상수를 사용한다.
+# 기본 20MB (SRS NFR-05). 인증 업로드의 검증·요청 본문·원본 보관이 기동 시 같은 상수를 사용한다.
 UPLOAD_MAX_BYTES = _upload_max_bytes()
 # ZIP 추출 상한 — 압축폭탄 방어
 PDF_MAX_PAGES = 40          # PDF OCR/LLM 최대 처리 쪽수(native text 사전 스캔은 전체)

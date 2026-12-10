@@ -7,10 +7,13 @@
     uploads: [], uploadTask: null, submitting: false, controller: new AbortController(), editor: null,
     loading: false};
   const uploadMaxMb = () => {
-    const mb = state.config.upload_max_mb;
-    return Number.isInteger(mb) && mb >= 1 && mb <= 1024 ? mb : 20;
+    const mb = state.config?.upload_max_mb;
+    return Number.isInteger(mb) && mb >= 1 && mb <= 200 ? mb : 20;
   };
-  const t = key => ((state.dictionary[state.lang] || {})[key] || key).replace(/\{mb\}/g, String(uploadMaxMb()));
+  const t = (key, mb) => {
+    const text = (state.dictionary[state.lang] || {})[key] || key;
+    return text.includes('{mb}') ? text.replace(/\{mb\}/g, () => String(mb ?? uploadMaxMb())) : text;
+  };
   const companyName = c => c.company_name_pending ? t('company_pending') : c.company_name || t('company_pending');
   const detailPath = id => '/pe/cases/' + encodeURIComponent(id) + '?lang=' + state.lang;
   const locked = () => !!state.uploadTask || state.submitting || state.loading;
@@ -45,17 +48,24 @@
       DRAFT_OUTDATED: 'stale_draft', NO_DOCUMENTS: 'no_files', TIMEOUT: 'timeout',
       UPLOAD_FAILED: 'upload_failed', TOO_LARGE: 'too_large', ARCHIVE_INCOMPLETE: 'archive_incomplete',
       UPLOAD_TOO_LARGE: 'too_large', ZIP_TOO_LARGE: 'too_large',
-      SESSION_EXPIRED: 'session_expired', NETWORK: 'network'}[error.code];
-    message(key ? t(key) : t('error') + (error.message ? ' ' + error.message : ''));
+      BUSY: 'busy', SESSION_EXPIRED: 'session_expired', NETWORK: 'network'}[error.code];
+    message(key ? t(key, key === 'too_large' && error.maxBytes ? error.maxBytes / (1024 * 1024) : undefined) :
+      t('error') + (error.message ? ' ' + error.message : ''));
+  }
+  function httpError(status, data, fallback) {
+    const detail = data?.detail || data || {};
+    const error = codeError(status === 413 ? 'TOO_LARGE' : detail.code || fallback,
+      detail.message || detail.code || String(status));
+    if (Number.isFinite(detail.max_bytes) && detail.max_bytes > 0) error.maxBytes = detail.max_bytes;
+    return error;
   }
   async function errorResponse(response) {
     let data = {}; try { data = await response.json(); } catch (_) { /* No JSON response. */ }
-    const detail = data.detail || data;
     if (response.status === 401 && state.user) {
       state.token = null; state.user = null; sessionStorage.removeItem('pe.token'); render();
       return codeError('SESSION_EXPIRED');
     }
-    return codeError(detail.code || 'HTTP_' + response.status, detail.message || detail.code || String(response.status));
+    return httpError(response.status, data, 'HTTP_' + response.status);
   }
   async function api(path, method = 'GET', body, options = {}) {
     let response;
@@ -346,7 +356,7 @@
       xhr.onload = () => {
         if (xhr.status < 200 || xhr.status >= 300) {
           let data = {}; try {data = JSON.parse(xhr.responseText);} catch (_) { /* HTTP failure. */ }
-          const detail = data.detail || data; reject(codeError(detail.code || 'UPLOAD_FAILED')); return;
+          reject(httpError(xhr.status, data, 'UPLOAD_FAILED')); return;
         }
         if (archive) {
           const events = xhr.responseText.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => {
@@ -528,8 +538,9 @@
   }
   window.addEventListener('beforeunload', event => {if (locked()) {event.preventDefault(); event.returnValue = '';}});
   try {
-    [state.config, state.dictionary] = await Promise.all([json('/pe/config'), json('/pre/i18n.json')]);
-    if (!Object.hasOwn(state.dictionary, state.lang)) state.lang = state.config.default_lang;
+    [state.config, state.dictionary] = await Promise.all([json('/pe/config').catch(() => ({})), json('/pre/i18n.json')]);
+    state.config ||= {};
+    if (!Object.hasOwn(state.dictionary, state.lang)) state.lang = state.config.default_lang || 'ko';
     if (state.token) {
       try {state.user = await json('/auth/me');} catch (_) {state.token = null; sessionStorage.removeItem('pe.token');}
     }

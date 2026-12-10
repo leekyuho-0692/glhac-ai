@@ -203,6 +203,52 @@ async def _case_write_guard(request: Request, db: Session = Depends(get_db)):
 import os as _os
 # 운영 노출 차단: 개발 모드가 아니면 docs 비활성화 (A7)
 _docs_enabled = _os.environ.get("GLHAC_DEV") == "1" or _os.environ.get("GLHAC_API_DOCS") == "1"
+
+
+class _UploadMemoryGuardMiddleware:
+    """확장 한도에서만 수신·JSON 파싱·저장/스트리밍 전체를 프로세스당 2건으로 제한한다."""
+    def __init__(self, app):
+        self.app = app
+        self.slots = threading.BoundedSemaphore(2)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "").rstrip("/")
+        if (scope["type"] != "http" or scope.get("method") != "POST"
+                or _UPLOAD_MAX_BYTES <= _PUBLIC_UPLOAD_MAX_BYTES
+                or not re.fullmatch(r"/cases/[^/]+/(?:documents|intake-zip(?:-stream)?|parse-file|"
+                                    r"materials/(?:[^/]+/evidence|from-label-b64))", path)):
+            return await self.app(scope, receive, send)
+        limit = (_UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
+        detail = {"code": "UPLOAD_TOO_LARGE", "max_bytes": _UPLOAD_MAX_BYTES}
+        for key, value in scope.get("headers", []):
+            if key.lower() == b"content-length":
+                try:
+                    if int(value) > limit:
+                        return await JSONResponse(status_code=413, content={"detail": detail})(scope, receive, send)
+                except ValueError:
+                    pass
+        if not self.slots.acquire(blocking=False):
+            return await JSONResponse(status_code=429, headers={"Retry-After": "5"}, content={"detail": {
+                "code": "BUSY", "message": "업로드 처리 중입니다. 잠시 후 다시 시도하세요.",
+                "retry_after": 5}})(scope, receive, send)
+        size = 0
+
+        async def bounded_receive():
+            nonlocal size
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > limit:
+                    # FastAPI의 HTTP 예외 처리로 전달한다. 별도 본문 복사/버퍼는 만들지 않는다.
+                    raise HTTPException(413, detail)
+            return message
+
+        try:
+            await self.app(scope, bounded_receive, send)
+        finally:
+            self.slots.release()
+
+
 app = FastAPI(
     dependencies=[Depends(_case_write_guard)],
     title="GL-HAC AI Dual-Pathway API",
@@ -211,6 +257,9 @@ app = FastAPI(
     redoc_url="/redoc" if _docs_enabled else None,
     openapi_url="/openapi.json" if _docs_enabled else None
 )
+
+# receive 예외가 FastAPI에 직접 도달하도록 가장 안쪽 사용자 미들웨어로 등록한다.
+app.add_middleware(_UploadMemoryGuardMiddleware)
 
 # GZip 압축 — 451KB index.html 등 정적/JSON 응답 전송 최적화(1KB 이상만 압축).
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -269,10 +318,11 @@ _RL_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _RL_WRITE_HITS = {}   # actor_key -> [timestamps] (인메모리·단일프로세스)
 _RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract"}
 
-# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 업로드 상한 원본의
+# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 고정 20MB 원본의
 # base64 팽창과 JSON/data-URL 여유를 허용하고, 일반 공개 인증 요청은 64KiB로 제한한다.
 _PUBLIC_BODY_MAX_BYTES = 64 * 1024
-_PUBLIC_UPLOAD_BODY_MAX_BYTES = (intake.UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
+_PUBLIC_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+_PUBLIC_UPLOAD_BODY_MAX_BYTES = (_PUBLIC_UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
 _PUBLIC_UPLOAD_PATHS = {"/auth/ocr-extract", "/auth/register"}
 
 
@@ -793,6 +843,8 @@ def _validate_upload(file_b64, filename, max_bytes=_UPLOAD_MAX_BYTES):
     if not isinstance(file_b64, str) or (filename is not None and not isinstance(filename, str)):
         raise HTTPException(400, {"code": "BAD_UPLOAD"})
     b64 = file_b64.split(",")[-1]
+    if len(b64) > (max_bytes + 2) // 3 * 4:
+        raise HTTPException(413, {"code": "UPLOAD_TOO_LARGE", "max_bytes": max_bytes})
     try:
         raw = base64.b64decode(b64, validate=True)
     except Exception:  # noqa: BLE001
@@ -1075,8 +1127,10 @@ def _startup():
         screening.load_ontology(db)
     finally:
         db.close()
-    _autoparse_start()
+    # 복구 문서가 즉시 분석을 마쳐도 후속 검증 큐가 준비되어 있어야 한다.
     _verify_start()
+    _autoparse_start()
+    _autoparse_recover_pending()
     from .routers import preassess_edition as edition
     if os.environ.get("GLHAC_NOTIFY_WORKER") == "1" and not edition.enabled():
         import threading
@@ -3157,7 +3211,7 @@ def _check_public_ocr_rate_limit(request: Request):
 def auth_ocr_extract(body: schemas.OCRExtractReq, request: Request):
     """공개 자동채움: AI 전체 추출 → 원문/규칙 검산. AI 불가 시에만 규칙 후보 사용."""
     _check_public_ocr_rate_limit(request)
-    raw = base64.b64decode(_validate_upload(body.image_b64, None))
+    raw = base64.b64decode(_validate_upload(body.image_b64, None, max_bytes=_PUBLIC_UPLOAD_MAX_BYTES))
     result = _cached_auth_ocr_extract(raw, request=request)
     return {k: v for k, v in result.items() if k != "signup_document"}
 
@@ -3246,7 +3300,7 @@ def _save_signup_document(db, case, user, body):
     """등록증을 서류로만 보존한다. 가입 폼·서명 영수증으로 정한 케이스 값은 건드리지 않는다."""
     import hashlib
     filename = intake._nfc(body.biz_doc_filename or "")
-    b64 = _validate_upload(body.biz_doc_b64, filename)
+    b64 = _validate_upload(body.biz_doc_b64, filename, max_bytes=_PUBLIC_UPLOAD_MAX_BYTES)
     raw = base64.b64decode(b64)
     filename = filename or "upload." + _upload_kind(raw)
     result = _cached_auth_ocr_extract(raw, filename=filename)
@@ -3344,6 +3398,13 @@ def search_signup_consultants(request: Request, q: str = Query(..., min_length=2
 def register(body: schemas.RegisterReq, db: Session = Depends(get_db)):
     if not body.email_consent:
         raise HTTPException(422, {"code": "EMAIL_CONSENT_REQUIRED"})
+    if body.biz_doc_b64:
+        try:
+            _validate_upload(body.biz_doc_b64, body.biz_doc_filename, max_bytes=_PUBLIC_UPLOAD_MAX_BYTES)
+        except HTTPException as exc:
+            # 크기 초과는 가입 저장 전에 거절한다. 다른 파일 오류는 기존 가입 보존 정책을 따른다.
+            if exc.status_code == 413:
+                raise
     if db.query(models.User).filter_by(username=body.username).first():
         raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
     company_name = (body.company_name or "").strip()
@@ -8299,6 +8360,25 @@ def _autoparse_start():
     threading.Thread(target=_autoparse_worker, daemon=True).start()
 
 
+def _autoparse_recover_pending():
+    """재시작으로 사라진 메모리 큐를 DB의 미분석 원본으로 복구한다(한 번에 최대 500건)."""
+    if not _AUTOPARSE or _autoparse_q is None:
+        return 0
+    with SessionLocal() as db:
+        pending = (
+            db.query(models.DocumentAsset.document_id, models.DocumentAsset.doc_type)
+            .join(models.CaseApplication, models.CaseApplication.case_id == models.DocumentAsset.case_id)
+            .filter(~models.CaseApplication.status.in_(sm.TERMINAL_STATES),
+                    models.DocumentAsset.confidence.is_(None),
+                    models.DocumentAsset.content_b64.isnot(None), models.DocumentAsset.content_b64 != "")
+            .order_by(models.DocumentAsset.created_at, models.DocumentAsset.document_id).limit(500).all())
+    # 미분류 업로드는 다시 분류하고, 이미 지정된 문서 유형은 보존한다.
+    queued = sum(1 for doc_id, doc_type in pending
+                 if autoparse_enqueue(doc_id, keep_doc_type=doc_type not in (None, "other")))
+    log.info("자동 파싱 기동 복구: 대상 %d건, 투입 %d건 (최대 500건)", len(pending), queued)
+    return queued
+
+
 @app.get("/system/autoparse")
 def autoparse_status(user=Depends(auth.get_current_user)):
     """자동 파싱 큐 상태 — 서류를 올렸는데 값이 안 채워질 때 여기부터 본다."""
@@ -9302,9 +9382,12 @@ def intake_zip_ep(case_id: str, body: schemas.ZipIntakeReq,
     # ZIP 크기 검증 — 업로드 상한과 동일하게 적용
     b64_str = body.zip_b64.split(",")[-1]
     if len(b64_str) > _UPLOAD_MAX_BYTES * 4 // 3 + 4:  # base64는 raw보다 ~33% 큼(패딩 포함)
-        raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
+        raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _UPLOAD_MAX_BYTES,
                                   "message": f"파일이 너무 큽니다 (최대 {_UPLOAD_MAX_BYTES // (1024 * 1024)}MB)"})
     raw = base64.b64decode(b64_str)
+    if len(raw) > _UPLOAD_MAX_BYTES:
+        raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _UPLOAD_MAX_BYTES,
+                                  "message": f"파일이 너무 큽니다 (최대 {_UPLOAD_MAX_BYTES // (1024 * 1024)}MB)"})
     # ZIP 파일 검증
     from .intake import intake_zip, ArchiveError
     base_fields_by_id = (document_snapshots(db, case_id) if db is not None else {})
@@ -9420,9 +9503,12 @@ def intake_zip_stream_ep(case_id: str, body: schemas.ZipIntakeReq,
     _b64 = body.zip_b64.split(",")[-1]
     base_case = case_snapshot(c) if db is not None else None
     if len(_b64) > _UPLOAD_MAX_BYTES * 4 // 3 + 4:   # base64 는 원본보다 ~33% 크다
-        raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
+        raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _UPLOAD_MAX_BYTES,
                                   "message": f"파일이 너무 큽니다 (최대 {_UPLOAD_MAX_BYTES // (1024 * 1024)}MB)"})
     raw = base64.b64decode(_b64)
+    if len(raw) > _UPLOAD_MAX_BYTES:
+        raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _UPLOAD_MAX_BYTES,
+                                  "message": f"파일이 너무 큽니다 (최대 {_UPLOAD_MAX_BYTES // (1024 * 1024)}MB)"})
     # 압축을 못 여는 건 서버 잘못이 아니라 입력 문제다 — 스트림 시작 전에 422로 돌려준다.
     # 예전에는 생성기 안에서 BadZipFile 이 터져 500이 났고, 화면은 그걸 '완료'로 표시했다.
     from .intake import ArchiveError, archive_kind

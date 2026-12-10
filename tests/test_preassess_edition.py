@@ -131,7 +131,7 @@ def test_config_static_auth_personal_and_redirects(client, actors, monkeypatch):
         assert client.get(path, headers=actors["applicant"]["headers"]).status_code == 200, path
 
 
-@pytest.mark.parametrize("value, expected", [(None, 20), ("1", 1), ("200", 200), ("1024", 1024),
+@pytest.mark.parametrize("value, expected", [(None, 20), ("1", 1), ("200", 200), ("201", 20), ("1024", 20),
     ("", 20), (" ", 20), ("abc", 20), ("20.5", 20), ("1e2", 20), ("0", 20), ("-1", 20), ("1025", 20)])
 def test_upload_limit_setting_validation(monkeypatch, caplog, value, expected):
     if value is None:
@@ -139,7 +139,7 @@ def test_upload_limit_setting_validation(monkeypatch, caplog, value, expected):
     else:
         monkeypatch.setenv("GLHAC_UPLOAD_MAX_MB", value)
     assert m.intake._upload_max_bytes() == expected * 1024 * 1024
-    invalid = value not in (None, "1", "200", "1024")
+    invalid = value not in (None, "1", "200")
     assert ("Invalid GLHAC_UPLOAD_MAX_MB" in caplog.text) is invalid
     if invalid:
         assert any(record.levelname == "WARNING" and "using 20MB" in record.message for record in caplog.records)
@@ -173,7 +173,8 @@ def test_upload_limit_bootstrap_and_original_roundtrip(tmp_path, value, expected
         mb = 1024 * 1024
         expected = int(sys.argv[1])
         assert intake.UPLOAD_MAX_BYTES == m._UPLOAD_MAX_BYTES == expected * mb
-        assert m._PUBLIC_UPLOAD_BODY_MAX_BYTES == (expected * mb + 2) // 3 * 4 + 64 * 1024
+        assert m._PUBLIC_UPLOAD_MAX_BYTES == 20 * mb
+        assert m._PUBLIC_UPLOAD_BODY_MAX_BYTES == (20 * mb + 2) // 3 * 4 + 64 * 1024
         # Only the AI result is stubbed; PDF/ZIP validation, storage and download are real.
         intake.classify = lambda *a, **kw: {"doc_type": "other", "confidence": .9, "fields": {}}
         with TestClient(m.app) as client:
@@ -191,7 +192,7 @@ def test_upload_limit_bootstrap_and_original_roundtrip(tmp_path, value, expected
             with fitz.open() as pdf:
                 pdf.new_page().insert_text((50, 50), "Original evidence retained in full")
                 raw = pdf.tobytes()
-            raw = raw.ljust((20 if expected == 20 else 25) * mb, b" ")
+            raw = raw.ljust(expected * mb, b" ")
             b64 = base64.b64encode(raw).decode()
             response = client.post(f"/cases/{cid}/documents", headers=headers,
                                    json={"filename": "large.pdf", "file_b64": b64})
@@ -206,7 +207,7 @@ def test_upload_limit_bootstrap_and_original_roundtrip(tmp_path, value, expected
             del parsed
             if expected == 200:
                 # A distinct original avoids the existing content-hash deduplication.
-                raw = raw[:-1] + bytes([10])
+                raw = raw[:25 * mb - 1] + bytes([10])
                 b64 = base64.b64encode(raw).decode()
                 archive = io.BytesIO()
                 with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
@@ -233,12 +234,48 @@ def test_upload_limit_bootstrap_and_original_roundtrip(tmp_path, value, expected
                     with pytest.raises(m.HTTPException) as error:
                         endpoint(cid, schemas.ZipIntakeReq(zip_b64=oversized), user=user, db=db)
                     assert error.value.status_code == 413
-                    assert error.value.detail == {"code": "ZIP_TOO_LARGE", "message": f"파일이 너무 큽니다 (최대 {expected}MB)"}
+                    assert error.value.detail == {"code": "ZIP_TOO_LARGE", "max_bytes": expected * mb,
+                                                 "message": f"파일이 너무 큽니다 (최대 {expected}MB)"}
                 assert db.query(models.DocumentAsset).filter_by(case_id=cid).count() == before
+            del oversized
+            # The real max+1-byte boundary crosses JSON/ASGI and reaches decoded-size validation.
+            import os
+            os.environ["GLHAC_EDITION"] = ""  # Non-streaming ZIP is a main-edition route.
+            boundary = base64.b64encode(b"x" * (expected * mb + 1)).decode()
+            for endpoint, payload in (("documents", {"filename": "too-large.pdf", "file_b64": boundary}),
+                                      ("intake-zip", {"zip_b64": boundary}),
+                                      ("intake-zip-stream", {"zip_b64": boundary})):
+                response = client.post(f"/cases/{cid}/{endpoint}", headers=headers, json=payload)
+                assert response.status_code == 413, response.text
+                assert response.json()["detail"]["max_bytes"] == expected * mb
+            del boundary, payload, response
             response = client.post("/auth/ocr-extract", content=b"{}",
                                    headers={"Content-Length": str(m._PUBLIC_UPLOAD_BODY_MAX_BYTES + 1)})
             assert response.status_code == 413
             assert response.json()["detail"]["max_bytes"] == m._PUBLIC_UPLOAD_BODY_MAX_BYTES
+            if expected == 200:
+                for endpoint, field in (("ocr-extract", "image_b64"), ("register", "biz_doc_b64")):
+                    for size in (20 * mb + 1, 21 * mb):
+                        body = {field: base64.b64encode(b"x" * size).decode(),
+                                "username": "public-limit-user", "password": "test-pass-123",
+                                "company_email": "limit@example.invalid", "email_consent": True}
+                        response = client.post("/auth/" + endpoint, json=body)
+                        assert response.status_code == 413, response.text
+                        if size == 20 * mb + 1:
+                            assert response.json()["detail"] == {"code": "UPLOAD_TOO_LARGE", "max_bytes": 20 * mb}
+                        else:
+                            import json
+                            payload = json.dumps(body).encode()
+                            response = client.post("/auth/" + endpoint,
+                                content=iter([payload[:1024], payload[1024:]]),
+                                headers={"Content-Type": "application/json", "Content-Length": "1"})
+                            assert response.status_code == 413, response.text
+                            os.environ["GLHAC_EDITION"] = "preassess"
+                            response = client.post("/auth/" + endpoint, json=body)
+                            assert response.status_code == 413, response.text
+                            os.environ["GLHAC_EDITION"] = ""
+                with SessionLocal() as db:
+                    assert not db.query(models.User).filter_by(username="public-limit-user").first()
     '''), str(expected)], env=env, cwd=Path(__file__).resolve().parents[1],
         capture_output=True, text=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
