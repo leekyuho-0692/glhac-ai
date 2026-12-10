@@ -122,6 +122,9 @@ def extract_e_number(text):
 
 def _norm_key(s, one="i"):
     """유니코드·발음 기호·혼동문자·철자 숫자를 접되 E 번호는 보존한다."""
+    # PDF line wrapping must not split the verb in a negative declaration.
+    # Other line/sentence boundaries still stop negation propagation.
+    s = re.sub(r"\b(not)[ \t]*\r?\n[ \t]*(contain(?:ing)?\b)", r"\1 \2", s or "", flags=re.I)
     s = re.sub(r"[\r\n]+", ";", _fold_unicode(s))
     for a, b in (("\u201c", '"'), ("\u201d", '"'), ("\u2018", "'"), ("\u2019", "'"),
                  ("\u00a0", " ")):
@@ -154,11 +157,11 @@ def _negation_pattern():
     # 구에는 전파하지 않는다. 임의의 중간 단어를 건너뛰는 wildcard는 쓰지 않는다.
     listed = long + r"(?!\w)(?:\s+(?:and|or|dan|atau|및|또는)\s+" + long + r"(?!\w))*"
     prefix = (r"free[\s-]*from[\s-]+|without\s+|no\s+(?:added\s+)?|"
-              r"(?:does\s+not|do\s+not|not)\s+contain\s+|contains?\s+no\s+|"
+              r"(?:does\s+not|do\s+not|(?:is\s+|are\s+)?not)\s+contain(?:ing)?\s+|contains?\s+no\s+|"
               r"bebas\s+(?:dari\s+)?|tanpa\s+|tidak\s+mengandung\s+")
     suffix = (r"[\s-]*free(?!\w)|"
               r"\s+(?:(?:is|are)\s+)?(?:not\s+(?:present|contained|included)|absent)(?!\w)|"
-              r"(?:[이가은는을를])?\s*(?:전혀\s*)?(?:무첨가|불포함|미함유|"
+              r"(?:[이가은는을를])?\s*(?:유래\s*)?(?:성분\s*)?(?:전혀\s*)?(?:무첨가|불포함|미함유|"
               r"(?:함유하|포함하|들어\s*있)지\s*않(?:는다|음|는|다)|"
               r"없(?:지\s*않(?:은|다|음)|다는|음|는|다))(?!\w)")
     return re.compile(
@@ -180,16 +183,51 @@ def _without_negated_risks(key):
     def replace(match):
         # not free from / not pork-free / tidak bebas 는 함유 쪽으로 남긴다.
         # 바로 앞의 부정만 확인하므로 다른 구의 not은 영향을 주지 않는다.
-        if (_OUTER_NEGATION.search(key[:match.start()])
-                or re.search(r"없지\s*않", match.group("suffix") or "")
-                or ((match.group("suffix") or "") and re.match(
-                    r"\s*(?:뜻(?:은|이)?\s*아니|것(?:은|이)?\s*아(?:님|니)|(?:다고|다고는|다는)\s*(?:말|할|뜻)|"
-                    r"(?:것이라고|것이\s*아니라고)\s*할\s*수\s*없)", key[match.end():]))):
+        if _double_negation(key, match):
             return (match.group("narrow_risk") or match.group("risks")
                     or match.group("suffix_risk"))
         return " "
 
     return pattern.sub(replace, key)
+
+
+def _double_negation(key, match):
+    return bool(_OUTER_NEGATION.search(key[:match.start()])
+                or re.search(r"없지\s*않", match.group("suffix") or "")
+                or ((match.group("suffix") or "") and re.match(
+                    r"\s*(?:뜻(?:은|이)?\s*아니|것(?:은|이)?\s*아(?:님|니)|(?:다고|다고는|다는)\s*(?:말|할|뜻)|"
+                    r"(?:것이라고|것이\s*아니라고)\s*할\s*수\s*없)", key[match.end():])))
+
+
+def negated_declarations(text):
+    """Keep negative assertions as evidence, without treating them as certification."""
+    pattern = _CACHE["negated"] or _negation_pattern()
+    out = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n\s*\n", text or ""):
+        key = _norm_key(sentence)
+        for match in pattern.finditer(key):
+            if not _double_negation(key, match):
+                item = {"declaration": match[0], "evidence": sentence.strip(), "reason": "negative_declaration"}
+                if item not in out:
+                    out.append(item)
+    return out
+
+
+def risk_evidence(text, uid):
+    """Find source sentences for one detected concept; never substitute its display name."""
+    aliases = [(alias, it) for alias, it in _CACHE["by_alias"].items() if it.ingredient_uid == uid]
+    out = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n", text or ""):
+        # Most MSDS lines contain no alias for this concept. Avoid constructing
+        # every normalized/negated variant for those unrelated lines.
+        key = _norm_key(sentence)
+        if not any(alias in key for alias, _ in aliases):
+            continue
+        keys = _name_keys(sentence)
+        if any(_contains_alias(key, alias, it) for alias, it in aliases for key in keys):
+            if sentence.strip() and sentence.strip() not in out:
+                out.append(sentence.strip())
+    return out
 
 
 def _punctuation_key(key):
@@ -668,6 +706,7 @@ def screen_text(text):
              "uid": it.ingredient_uid} for _, it in scan_text(text)]
     haram = [h for h in hits if h["status"] == "haram"]
     return {"keyword_risk": risk, "ontology_hits": hits, "haram_hits": haram,
+            "negated_hits": negated_declarations(text),
             "verdict": "high" if (haram or risk == "high") else risk}
 
 # ===================== 성분 설명 (판정 근거 + 해설) =====================

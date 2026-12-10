@@ -24,6 +24,7 @@ FIELD_POLICIES = {
     "_rule_omissions": "replace",
     "_material_pending": "replace",
     "_material_cert_mentions": "replace",
+    "_sheet_forms": "replace",
     "_measurement_excluded": "replace",
     "_rejected_identifiers": "replace",
     "_missing_fields": "replace",

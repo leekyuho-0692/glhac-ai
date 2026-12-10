@@ -501,6 +501,48 @@ test('real material UI separates suspects, retains placeholder and presents tran
   assert.ok(!app.get('main').textContent.includes('| Penerimaan'));
 });
 
+test('intake preserves supplied folder paths for material usage grouping', async () => {
+  const app = await appHarness(); await app.click(app.company);
+  const input = app.all().find(n => n.type === 'file');
+  input.files = [{name: 'Ethyl alcohol_MSDS.pdf', size: 3,
+    webkitRelativePath: '제조 관련 물질/8.2 Cleaning Alcohol/Ethyl alcohol_MSDS.pdf'}];
+  await input.fire('change'); await tick();
+  assert.equal(app.xhrs[0].body.filename, input.files[0].webkitRelativePath);
+});
+
+for (const lang of ['ko', 'en', 'id']) test(`real ${lang} material groups keep aliases, evidence and folded measurements`, async () => {
+  const app = await appHarness('auditor', lang);
+  Object.assign(app.model.draft.sections.materials, {
+    material_groups: [
+      {key: 'product', rows: [{name: 'OLIGO-HA', status: 'certificate_linked', original_names: ['OLIGO-HA'],
+        certificates: [{issuer: 'BPJPH', filename: '2. OLIGO-HA 등 MUI 할랄 인증서.pdf'}], certificate_numbers: ['ID00410028587300925']}]},
+      {key: 'packaging', rows: [{name: 'Polyethylene', status: 'low_risk', original_names: ['Polyethylene', '폴리에틸렌', '에텐 단일중합체']},
+        {name: 'EBS', status: 'needs_confirmation', original_names: ['EBS', '아크라왁스']}]},
+      {key: 'processing_aid', rows: [{name: 'Ethanol', status: 'needs_confirmation', original_names: ['Ethanol', 'Ethyl alcohol']}]}
+    ],
+    risk_keywords: [{name: 'Alcoholic beverage', filename: '실린지 염료 MSDS.pdf', disposition: 'risk_keyword',
+      evidence: ['Do not give alcoholic beverages.', '<img src=x onerror=alert(1)>']}],
+    negative_declarations: [{declaration: 'pork free', filename: 'Pork Free Statement.pdf', evidence: 'Does not contain pork.'}],
+    other_measurements: [{param_key: 'arsenic_ppm', value: null, unit: 'ppm'}],
+    suspect_candidates: [{value: '※ 작성 시 참고사항', suspect: 'form_instruction', filename: 'Form 3-10.xlsx'}]
+  });
+  await app.click(app.company);
+  const lists = app.all().filter(n => n.className === 'material-judgments');
+  assert.equal(lists.length, 3);
+  assert.ok(lists[0].textContent.includes('BPJPH') && lists[0].textContent.includes('ID00410028587300925'));
+  assert.ok(lists[1].textContent.includes('폴리에틸렌') && lists[1].textContent.includes(dict[lang].material_status_low_risk));
+  assert.ok(lists[2].textContent.includes('Ethyl alcohol') && lists[2].textContent.includes(dict[lang].material_status_needs_confirmation));
+  assert.ok(lists.every(n => !n.textContent.includes('Alcoholic beverage') && !n.textContent.includes('arsenic_ppm')));
+  const risk = app.all().find(n => n.className === 'risk_keywords');
+  assert.ok(risk.textContent.includes('실린지 염료 MSDS.pdf') && risk.textContent.includes('Do not give'));
+  assert.equal(app.all().filter(n => n.tagName === 'img').length, 0);
+  const details = app.all().find(n => n.className === 'other-measurements');
+  assert.equal(details.tagName, 'details');
+  assert.ok(!details.open && details.textContent.includes('arsenic_ppm'));
+  assert.ok(app.get('main').textContent.includes(dict[lang].negative_declarations));
+  assert.ok(app.get('main').textContent.includes(dict[lang].suspect_form_instruction));
+});
+
 test('applicant result and history resolve document labels without exposing internal codes', async () => {
   const app = await appHarness();
   app.model.status = 'supplement'; app.model.result = {verdict: 'supplement', sections: {},

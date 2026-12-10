@@ -26,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import get_route_path
 
-from .. import main as _m, mail_delivery
+from .. import main as _m, mail_delivery, preassess_materials
 
 
 def enabled():
@@ -407,24 +407,8 @@ def _build_draft(db, c, docs, *, sources=None):
     """Read existing deterministic verdicts; keep all conclusions staff-only."""
     sources = sources or _intake_sources(db, c, docs)
     aggregate, pending = sources["aggregate"], sources["pending"]
-    certificate_numbers, materials = sources["certificate_numbers"], sources["materials"]
-    material_rows = [{"material_id": m.material_id, "name": m.name,
-                      "screen_result": m.screen_result, "screen_status": m.screen_status,
-                      "evidence_provided": bool(m.evidence_provided),
-                      "risk_reasons": (["animal"] if m.source == "animal" else []) +
-                          (["no_halal_cert"] if m.cert != "certified" and not m.evidence_provided and
-                            (m.source == "animal" or m.screen_result not in ("PASS", "CLEARED")) else []) +
-                          (["source_unknown"] if not m.source_known else []) +
-                          (["blocked"] if m.screen_result == "BLOCK" else []),
-                      **_m.intake._material_suspicion(m.name),
-                      "needs_confirmation": m.screen_result not in ("PASS", "CLEARED") or not m.source_known}
-                     for m in sorted(materials, key=lambda m: (m.name, m.material_id))]
-    for row in material_rows:
-        numbers = certificate_numbers.get(_m.intake._norm_key(row["name"]), [])
-        if numbers:
-            row["certificate_numbers"] = numbers
-            row["risk_reasons"] = [reason for reason in row["risk_reasons"] if reason != "no_halal_cert"] + ["cert_number_present"]
-            row["needs_confirmation"] = True
+    presentation = preassess_materials.project(sources)
+    material_rows = presentation["rows"]
     reasons = []
     doc_issues = []
     for doc in docs:
@@ -454,18 +438,24 @@ def _build_draft(db, c, docs, *, sources=None):
     if registration_missing:
         reasons.append(_ground("documents", "BUSINESS_REGISTRATION_MISSING", "business_registration_missing"))
     reasons.append(_ground("documents", "DOCUMENTS_ANALYZED", "documents_analyzed", count=len(docs)))
-    blocked = any(m.screen_result == "BLOCK" for m in materials)
-    quant = _m._case_quant_verdict(db, c.case_id)
+    blocked = any(row.get("blocked") for row in material_rows)
+    measurements = _m._worst_measurements(db, c.case_id)
+    halal_parameters = {"ethanol_pct", "pork_dna"}
+    quant_verdicts = [_m._measurement_verdict(row) for key, row in measurements.items() if key in halal_parameters]
+    quant = max(quant_verdicts, key=_m._QUANT_RANK.get) if quant_verdicts else "unknown"
     material_verdict = "reject" if blocked or quant == "fail" else "ready"
-    if material_verdict == "ready" and (not materials or pending or
-            any(r["needs_confirmation"] for r in material_rows) or quant == "review"):
+    if material_verdict == "ready" and (not material_rows or presentation["suspects"] or
+            any(r["needs_confirmation"] or r.get("certificate_review_required")
+                for r in material_rows + presentation["risk_keywords"]) or quant == "review"):
         material_verdict = "supplement"
     if material_verdict != "ready":
         reasons.append(_ground("materials", "MATERIAL_BLOCKED" if blocked else "MATERIAL_REVIEW", "material_review"))
     for issue in _m._quant_blockers(db, c.case_id):
+        if issue["param_key"] not in halal_parameters:
+            continue
         reasons.append({**_ground("materials", issue["code"], "measurement_review", parameter=issue["param_key"]),
                         "document_id": issue["document_id"], "measurement_id": issue["measurement_id"]})
-    reasons.append(_ground("materials", "MATERIAL_RESULTS", "material_results", count=len(materials)))
+    reasons.append(_ground("materials", "MATERIAL_RESULTS", "material_results", count=len(material_rows)))
     process_steps = list(dict.fromkeys(clean for d in docs if d.doc_type == "process_flow"
         for step in _m.intake._normalise_names((d.fields or {}).get("process_steps"))
         if (clean := " · ".join(part.strip() for part in step.split("|") if part.strip()))))
@@ -485,10 +475,13 @@ def _build_draft(db, c, docs, *, sources=None):
     sections = {key: {"verdict": verdicts[key], "ok": verdicts[key] == "ready", "note": "",
                       "grounds": [r for r in reasons if r["section"] == key]}
                 for key in _m.PREASSESS_SECTIONS}
-    sections["materials"].update(materials=[r for r in material_rows if not r.get("suspect")],
-        confirmation_needed=[p for p in pending if not p.get("suspect")],
-        suspect_candidates=[p for p in pending if p.get("suspect")] +
-            [{**r, "value": r["name"]} for r in material_rows if r.get("suspect")])
+    sections["materials"].update(materials=[r for r in material_rows if r["registered"]],
+        confirmation_needed=[r for r in material_rows if not r["registered"]],
+        material_groups=presentation["groups"], suspect_candidates=presentation["suspects"],
+        risk_keywords=presentation["risk_keywords"], negative_declarations=presentation["negative_declarations"],
+        other_measurements=[{"param_key": key, "value": row.value, "unit": row.unit,
+            "verdict": _m._measurement_verdict(row), "document_id": row.document_id,
+            "measurement_id": row.measurement_id} for key, row in measurements.items() if key not in halal_parameters])
     sections["process"].update(process_steps=process_steps, document_ids=process_docs)
     overall = "reject" if "reject" in verdicts.values() else (
         "supplement" if "supplement" in verdicts.values() else "ready")
@@ -547,41 +540,34 @@ def _intake_check(db, c, lang, *, sources=None):
         filled = bool(value and str(value).strip())
         company["filled" if filled else "empty"].append(
             {"field": key, "label": tr["intake_field_" + key], "value": value if filled else None})
-    registered, confirmation, reviewer_values = {}, {}, set()
-    norm = _m.intake._norm_key
-
-    def material_row(name):
-        numbers = list(sources["certificate_numbers"].get(norm(name), []))
-        return {"name": name.strip(), "certificate_linked": bool(numbers), "certificate_numbers": numbers}
-
-    # Deduplicate only the public projection. Staff sources retain every value
-    # and its document, including suspicious and empty candidates.
-    for material in sorted(sources["materials"], key=lambda m: (m.name, m.material_id)):
-        key = norm(material.name)
-        if _m.intake._material_suspicion(material.name):
-            reviewer_values.add(key)
-            continue
-        registered.setdefault(key, {"material_id": material.material_id, **material_row(material.name)})
-    for candidate in sources["pending"]:
-        name = candidate.get("value")
-        key = norm(str(name or ""))
-        if candidate.get("suspect") or _m.intake._material_suspicion(name):
-            reviewer_values.add(key)
-            continue
-        if key in registered or key in confirmation:
-            continue
-        row = material_row(name)
-        codes = ["name_confirmation"] + ([] if row["certificate_linked"] else ["certificate_missing"])
-        confirmation[key] = {**row, "reason_codes": codes, "reasons": [tr["intake_reason_" + code] for code in codes]}
-    registered = [registered[key] for key in sorted(registered)]
-    confirmation = [confirmation[key] for key in sorted(confirmation)]
-    if confirmation:
+    presentation = preassess_materials.project(sources)
+    reviewer_values = {_m.intake._norm_key(str(p.get("value") or "")) for p in presentation["suspects"]}
+    registered, confirmation, evidence_needed, name_needed = [], [], [], []
+    for candidate in presentation["rows"]:
+        # Public receipt only: no screen verdicts, source sentences or staff judgments.
+        row = {key: candidate[key] for key in ("name", "original_names", "group", "groups",
+                                               "certificate_linked", "certificate_numbers")}
+        row["evidence_request_needed"] = candidate["status"] != "low_risk" and not row["certificate_linked"]
+        row["certificate_issuers"] = list(dict.fromkeys(c["issuer"] for c in candidate["certificates"]))
+        needs_evidence = row["evidence_request_needed"]
+        if needs_evidence:
+            evidence_needed.append(row["name"])
+        if candidate["registered"]:
+            registered.append({"material_id": candidate["material_id"], **row})
+        else:
+            codes = (["name_confirmation"] if candidate["needs_confirmation"] else [])
+            if needs_evidence:
+                codes.append("certificate_missing")
+            confirmation.append({**row, "reason_codes": codes,
+                                 "reasons": [tr["intake_reason_" + code] for code in codes]})
+            if codes:
+                name_needed.append(row["name"])
+    if name_needed:
         actions.append({"code": "material_confirmation", "text": tr["intake_action_material_names"].format(
-            names=", ".join(row["name"] for row in confirmation))})
-    certificate_missing = [row["name"] for row in [*registered, *confirmation] if not row["certificate_linked"]]
-    if certificate_missing:
+            names=", ".join(name_needed))})
+    if evidence_needed:
         actions.append({"code": "material_evidence", "text": tr["intake_action_certificates"].format(
-            names=", ".join(certificate_missing))})
+            names=", ".join(evidence_needed))})
     uploaded = {d.doc_type for d in docs}
     missing = [{"doc_type": kind, "label": _doc_label(kind, lang)}
                for kind in _required_doc_types(c) if kind not in uploaded]
@@ -589,6 +575,8 @@ def _intake_check(db, c, lang, *, sources=None):
                 "text": tr["intake_action_missing"].format(label=row["label"])} for row in missing] + actions
     return {"lang": lang, "documents": document_rows, "company": company,
             "materials": {"registered": registered, "needs_confirmation": confirmation,
+                          "groups": [{"key": group, "count": sum(r["group"] == group for r in registered + confirmation)}
+                                     for group in preassess_materials.GROUPS],
                           "reviewer_confirmation_count": len(reviewer_values)},
             "missing": missing, "actions": actions, "ok": not actions}
 
@@ -611,7 +599,8 @@ def _intake_mail(case_id, check):
     lines.extend(["", tr["intake_registered"]])
     for row in check["materials"]["registered"]:
         certificate = (tr["intake_certificate_linked"].format(numbers=", ".join(row["certificate_numbers"]))
-                       if row["certificate_linked"] else tr["intake_reason_certificate_missing"])
+                       if row["certificate_linked"] else tr["intake_evidence_not_requested"]
+                       if row.get("evidence_request_needed") is False else tr["intake_reason_certificate_missing"])
         lines.append(f"- {row['name']} · {certificate}")
     if not check["materials"]["registered"]:
         lines.append(tr["intake_none"])
