@@ -5,13 +5,14 @@
   const state = {token: sessionStorage.getItem('pe.token'), user: null, dictionary: {}, config: {},
     lang: localStorage.getItem('pe.lang'), signup: false, cases: [], selected: null, filter: '',
     uploads: [], uploadTask: null, submitting: false, controller: new AbortController(), editor: null,
-    loading: false};
+    loading: false, documentFilter: 'all', documentGroups: {}, intakeExpanded: false};
   const uploadMaxMb = () => {
     const mb = state.config.upload_max_mb;
     return Number.isInteger(mb) && mb >= 1 && mb <= 1024 ? mb : 20;
   };
   const t = key => ((state.dictionary[state.lang] || {})[key] || key).replace(/\{mb\}/g, String(uploadMaxMb()));
-  const companyName = c => c.company_name_pending ? t('company_pending') : c.company_name || t('company_pending');
+  const companyPending = c => c.company_name_pending || !String(c.company_name || '').trim();
+  const companyName = c => companyPending(c) ? t('company_pending_short') : c.company_name;
   const detailPath = id => '/pe/cases/' + encodeURIComponent(id) + '?lang=' + state.lang;
   const locked = () => !!state.uploadTask || state.submitting || state.loading;
   function el(tag, text, className) {
@@ -168,7 +169,8 @@
   }
   async function openCase(id) {
     state.selected = await json(detailPath(id));
-    state.uploads = []; state.editor = null; message(''); render();
+    state.uploads = []; state.editor = null; state.documentFilter = 'all'; state.documentGroups = {}; state.intakeExpanded = false;
+    message(''); render();
   }
   async function reloadCase() {
     if (state.selected) state.selected = await json(detailPath(state.selected.case_id));
@@ -186,27 +188,23 @@
     const c = state.selected, view = PE.statusView(c.status, state.user.role, c), main = $('main');
     const top = el('div', null, 'actions'); top.append(button('back', async () => {
       state.selected = null; state.editor = null; await loadList();
-    }, '', locked()), button('refresh', reloadCase, '', locked()), badge(c.status)); main.append(top);
-    main.append(el('h1', companyName(c)));
-    if (c.intake_check) intakeCheckView(c, main);
+    }, '', locked()), button('refresh', reloadCase, '', locked())); main.append(top);
     if (view.waiting) main.append(notice(t('waiting')));
     if (c.draft_outdated) main.append(notice(t(state.user.role === 'applicant' ? 'resubmit_changed' : 'awaiting_resubmission'), true));
     if (c.status === 'reject') main.append(notice(t('rejected_hint')));
-    if (c.result) resultView(c.result, main);
-    const files = el('section', null, 'card'); files.append(el('h2', t('files')));
-    if (!c.documents.length) files.append(el('p', t('no_files'), 'muted'));
-    for (const d of c.documents) {
-      const row = el('div', null, 'file'); row.append(el('span', d.filename));
-      if (d.has_file) row.append(button('preview', () => download('/documents/' + encodeURIComponent(d.document_id) + '/file', d.filename, true)));
-      row.append(el('small', t('uploaded') + ' · ' +
-        PE.docLabel(d.doc_type, (state.config.doc_types || {})[state.lang] || {}, t('other')) + ' · ' + documentStatus(d), 'muted'));
-      files.append(row);
-    }
-    main.append(files);
+    const title = el('div', null, 'case-heading'), headline = el('div', null, 'case-title');
+    headline.append(el('h1', companyName(c)), badge(c.status)); title.append(headline);
+    const registration = c.nib || c.intake_check?.company?.filled?.find(row => row.field === 'nib')?.value;
+    title.append(el('p', companyPending(c) ? t('company_pending_hint') : registration
+      ? t('intake_field_nib') + ' · ' + registration : t('company_registration_pending'), 'muted case-subtitle'));
+    main.append(title);
+    if (c.intake_check) intakeCheckView(c, main);
     checklistView(main);
     if (view.canUpload) uploadView(main);
+    if (c.result) resultView(c.result, main);
     if (view.canDownload) main.append(button('pdf', () => download('/pe/cases/' + encodeURIComponent(c.case_id) + '/report.pdf?lang=' + state.lang, 'preassess.pdf'), 'primary'));
     if (view.showDraft && c.draft) reviewerView(main);
+    documentsView(main);
     if (c.doc_request_history.length) {
       const history = el('section', null, 'card'); history.append(el('h2', t('history')));
       for (const request of c.doc_request_history) {
@@ -217,6 +215,10 @@
   }
   function intakeCheckView(c, parent) {
     const check = c.intake_check, card = el('section', null, 'card intake-check');
+    const details = el('details', null, 'intake-details');
+    details.open = state.intakeExpanded;
+    details.addEventListener('toggle', () => {state.intakeExpanded = details.open;});
+    details.append(el('summary', t('intake_details')));
     card.append(el('h2', t('intake_title')), notice(t(check.ok ? 'intake_received' : 'intake_supplement'), !check.ok));
     const status = c.intake_notice?.status;
     const statusKey = ['sent', 'failed', 'skipped_no_smtp', 'skipped_no_email', 'skipped_finalized'].includes(status)
@@ -240,11 +242,11 @@
       }, '', locked()));
     }
     function rows(title, values, ordered = false) {
-      card.append(el('h3', t(title)));
+      details.append(el('h3', t(title)));
       const list = el(ordered ? 'ol' : 'ul');
       for (const value of values) list.append(el('li', value));
       if (!values.length) list.append(el('li', t('intake_none')));
-      card.append(list);
+      details.append(list);
     }
     rows('files', check.documents.map(d => d.filename + ' · ' + d.label + ' · ' + d.status_label));
     rows('intake_company', [
@@ -256,10 +258,11 @@
     rows('intake_confirmation', check.materials.needs_confirmation.map(row =>
       (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' + row.reasons.join(' · ')));
     if (check.materials.reviewer_confirmation_count) {
-      card.append(el('p', t('intake_reviewer_values').replace('{count}', check.materials.reviewer_confirmation_count)));
+      details.append(el('p', t('intake_reviewer_values').replace('{count}', check.materials.reviewer_confirmation_count)));
     }
     rows('intake_missing', check.missing.map(row => row.label));
     rows('intake_actions', check.actions.map(row => row.text), true);
+    card.append(details);
     if (!check.ok) card.append(notice(t('intake_resubmit')));
     parent.append(card);
   }
@@ -279,19 +282,106 @@
     if ((result.doc_request_items || []).length) {card.append(el('h3', t('doc_requests'))); itemsView(card, result.doc_request_items);}
     parent.append(card);
   }
+  function documentState(doc) {
+    // Reading/attachment facts only; never use analysis or halal verdict fields.
+    return ['recognized', 'unrecognized', 'unreadable', 'pending', 'attached', 'unsupported'].includes(doc.status)
+      ? doc.status : doc.analysis_pending ? 'pending' : doc.recognized ? 'recognized' : 'unrecognized';
+  }
   function documentStatus(doc) {
-    return doc.status_label || t(doc.analysis_pending ? 'analysis' : doc.recognized ? 'recognized' : 'unrecognized');
+    const status = documentState(doc);
+    return t(status === 'pending' ? 'file_pending' : status === 'unsupported' ? 'file_unsupported' : 'intake_doc_' + status);
+  }
+  function documentChip(doc) {
+    return el('span', documentStatus(doc), 'file-status ' + documentState(doc));
+  }
+  function documentsView(parent) {
+    const c = state.selected, labels = (state.config.doc_types || {})[state.lang] || {};
+    const card = el('section', null, 'card document-files'); card.append(el('h2', t('files')));
+    const counts = {recognized: 0, unrecognized: 0, pending: 0, attached: 0, unsupported: 0, unreadable: 0};
+    for (const doc of c.documents) counts[documentState(doc)]++;
+    let summary = t('files_summary').replace('{total}', c.documents.length)
+      .replace('{recognized}', counts.recognized).replace('{unrecognized}', counts.unrecognized).replace('{pending}', counts.pending);
+    for (const status of ['attached', 'unsupported', 'unreadable']) {
+      if (counts[status]) summary += ' · ' + t('files_count_' + status).replace('{count}', counts[status]);
+    }
+    const toolbar = el('div', null, 'file-toolbar'), total = el('p', summary, 'file-summary');
+    total.setAttribute('role', 'status');
+    const filters = el('div', null, 'file-filters'); filters.setAttribute('role', 'group');
+    filters.setAttribute('aria-label', t('files_filter'));
+    const groups = el('div', null, 'file-groups'); groups.id = 'document-groups';
+    const filterButtons = [];
+    for (const [value, label] of [['all', 'files_filter_all'], ['unrecognized', 'files_filter_unrecognized']]) {
+      const filter = button(label, () => {state.documentFilter = value; renderGroups();}, 'filter-chip');
+      filter.setAttribute('aria-controls', groups.id); filterButtons.push([value, filter]); filters.append(filter);
+    }
+    toolbar.append(total, filters); card.append(toolbar, groups);
+    function renderGroups() {
+      for (const [value, filter] of filterButtons) filter.setAttribute('aria-pressed', String(state.documentFilter === value));
+      groups.replaceChildren();
+      const byType = new Map();
+      for (const doc of c.documents) {
+        const status = documentState(doc);
+        if (state.documentFilter === 'unrecognized' && status !== 'unrecognized') continue;
+        const type = ['pending', 'unrecognized'].includes(status) ? 'status:' + status
+          : Object.hasOwn(labels, doc.doc_type) && doc.doc_type !== 'other' ? doc.doc_type : 'other';
+        if (!byType.has(type)) byType.set(type, []);
+        byType.get(type).push(doc);
+      }
+      const order = [...new Set([...(c.required_doc_types || []), ...Object.keys(labels)])].filter(type => type !== 'other');
+      order.push('other', 'status:pending', 'status:unrecognized');
+      for (const type of order) {
+        const docs = byType.get(type); if (!docs) continue;
+        const unrecognized = type === 'status:unrecognized', pending = type === 'status:pending';
+        const group = el('details', null, 'file-group' + (unrecognized ? ' needs-attention' : pending ? ' analyzing' : ''));
+        group.open = unrecognized || (Object.hasOwn(state.documentGroups, type) ? state.documentGroups[type] : docs.length <= 6);
+        group.addEventListener('toggle', () => {state.documentGroups[type] = group.open;});
+        const heading = el('summary'), count = el('span', docs.length, 'file-count');
+        count.setAttribute('aria-label', t('files_group_count').replace('{count}', docs.length));
+        heading.append(el('span', pending ? t('file_pending') : unrecognized ? t('other') + ' · ' + t('files_unrecognized')
+          : PE.docLabel(type, labels, t('other')),
+          'file-group-name'), count);
+        group.append(heading);
+        for (const doc of docs) {
+          const row = el('div', null, 'file'), filename = doc.filename || t('file_unnamed');
+          const extension = el('span', (/\.([a-z0-9]{1,8})$/i.exec(filename) || [null, 'FILE'])[1].toUpperCase(), 'file-extension');
+          extension.setAttribute('aria-hidden', 'true');
+          const name = el('span', filename, 'file-name'); name.title = filename;
+          const preview = button('preview', () => download('/documents/' + encodeURIComponent(doc.document_id) + '/file', filename, true),
+            'file-preview', !doc.has_file);
+          const icon = el('span', '↗', 'file-preview-icon'); icon.setAttribute('aria-hidden', 'true');
+          preview.replaceChildren(el('span', t('file_preview_label'), 'file-preview-label'), icon);
+          preview.title = doc.has_file ? t('preview') : t('file_preview_unavailable');
+          preview.setAttribute('aria-label', preview.title + ': ' + filename);
+          row.append(extension, name, documentChip(doc), preview); group.append(row);
+        }
+        groups.append(group);
+      }
+      if (!byType.size) groups.append(el('p', t(state.documentFilter === 'unrecognized' ? 'files_no_unrecognized' : 'no_files'), 'muted'));
+    }
+    renderGroups(); parent.append(card);
   }
   function checklistView(parent) {
     const c = state.selected, card = el('section', null, 'card document-checklist');
-    card.append(el('h2', t('document_checklist')));
+    const types = [...new Set(c.required_doc_types || [])];
+    const submitted = types.filter(type => c.documents.some(doc => doc.doc_type === type)).length;
+    const heading = el('div', null, 'checklist-heading');
+    const progressText = t('checklist_progress').replace('{count}', submitted).replace('{total}', types.length);
+    heading.append(el('h2', t('document_checklist')), el('span', progressText, 'checklist-count'));
+    const progress = el('progress'); progress.max = types.length || 1; progress.value = submitted;
+    progress.setAttribute('aria-label', progressText); card.append(heading, progress);
     const list = el('ul'), labels = (state.config.doc_types || {})[state.lang] || {};
-    for (const type of c.required_doc_types || []) {
+    for (const type of types) {
       const docs = c.documents.filter(d => d.doc_type === type);
-      const status = !docs.length ? t('not_uploaded') : t('uploaded') + ' · ' +
-        [...new Set(docs.map(documentStatus))].join(' / ');
       const row = el('li');
-      row.append(el('strong', PE.docLabel(type, labels, t('other'))), el('span', t('required'), 'badge'), el('span', status));
+      const statuses = el('span', null, 'checklist-statuses');
+      statuses.append(el('span', docs.length ? '✓ ' + t('checklist_submitted') : t('checklist_missing'),
+        'submission-chip ' + (docs.length ? 'submitted' : 'missing')));
+      const seen = new Set();
+      for (const doc of docs) {
+        const status = documentState(doc);
+        if (!seen.has(status)) {statuses.append(documentChip(doc)); seen.add(status);}
+      }
+      row.append(el('strong', PE.docLabel(type, labels, t('other'))), statuses);
       list.append(row);
     }
     card.append(list); parent.append(card);
@@ -309,24 +399,61 @@
     drop.addEventListener('dragover', event => {event.preventDefault(); drop.classList.add('over');});
     drop.addEventListener('dragleave', () => drop.classList.remove('over'));
     drop.addEventListener('drop', event => {event.preventDefault(); drop.classList.remove('over'); if (!locked()) startUploads(Array.from(event.dataTransfer.files));});
-    card.append(notice(t('upload_hint')), drop);
-    state.uploads.forEach((item, i) => {
-      const row = el('div', null, 'upload-row'); row.append(el('span', item.file.name));
-      const progress = el('progress'); progress.id = 'upload-' + i; progress.max = 100; progress.value = item.progress;
-      const text = el('small', t(item.status)); text.id = 'upload-status-' + i;
-      row.append(progress, text); card.append(row);
-    });
-    if (state.uploads.some(item => item.status === 'failed')) card.append(button('retry', retryUploads, '', locked()));
+    const uploads = el('div', null, 'upload-progress'); uploads.id = 'upload-progress';
+    card.append(notice(t('upload_hint')), drop, uploads); renderUploads(uploads);
     const status = el('p', state.submitting ? t('analysis') : '', 'muted'); status.id = 'analysis-status'; card.append(status);
     // Click once even while the upload task is running; submit awaits that task.
     card.append(button(PE.statusView(state.selected.status, state.user.role, state.selected).submitKey, submit, 'primary', state.submitting));
     parent.append(card);
   }
+  function overallUploadProgress() {
+    return state.uploads.reduce((total, item) => total + item.progress, 0) / state.uploads.length;
+  }
+  function renderUploads(parent = $('upload-progress')) {
+    if (!parent) return;
+    const expanded = !!$('upload-details')?.open;
+    parent.replaceChildren();
+    if (!state.uploads.length) return;
+    const active = state.uploads.filter(item => ['queued', 'uploading'].includes(item.status));
+    const completed = state.uploads.filter(item => item.status === 'uploaded').length;
+    const failed = state.uploads.filter(item => item.status === 'failed');
+    let text = t(active.length ? 'uploads_progress' : 'uploads_complete')
+      .replace('{count}', completed).replace('{total}', state.uploads.length);
+    if (failed.length) text += ' · ' + t('uploads_failed').replace('{count}', failed.length);
+    const summary = el('p', text, 'upload-summary' + (active.length ? '' : ' muted'));
+    summary.setAttribute('role', 'status'); parent.append(summary);
+    if (active.length) {
+      const progress = el('progress'); progress.id = 'upload-total'; progress.max = 100;
+      progress.value = overallUploadProgress(); progress.setAttribute('aria-label', t('uploads_overall_progress'));
+      parent.append(progress);
+    }
+    for (const item of failed) {
+      const row = el('div', null, 'upload-row failed');
+      const retry = button('upload_retry', () => retryUploads(item), '', locked());
+      retry.setAttribute('aria-label', t('upload_retry') + ': ' + item.file.name);
+      row.append(el('span', item.file.name, 'upload-name'), el('small', t('failed')), retry); parent.append(row);
+    }
+    if (active.length) {
+      const details = el('details', null, 'upload-details'); details.id = 'upload-details'; details.open = expanded;
+      details.append(el('summary', t('uploads_details')));
+      for (const item of active) {
+        const i = state.uploads.indexOf(item), row = el('div', null, 'upload-row');
+        const progress = el('progress'); progress.id = 'upload-' + i; progress.max = 100; progress.value = item.progress;
+        progress.setAttribute('aria-label', item.file.name);
+        const status = el('small', t(item.status) + ' ' + Math.round(item.progress) + '%'); status.id = 'upload-status-' + i;
+        row.append(el('span', item.file.name, 'upload-name'), progress, status); details.append(row);
+      }
+      parent.append(details);
+    }
+  }
   function updateUpload(item, status, progress) {
+    const changed = item.status !== status;
     item.status = status; item.progress = progress;
+    if (changed) {renderUploads(); return;}
     const i = state.uploads.indexOf(item);
     if ($('upload-' + i)) $('upload-' + i).value = progress;
     if ($('upload-status-' + i)) $('upload-status-' + i).textContent = t(status) + ' ' + Math.round(progress) + '%';
+    if ($('upload-total')) $('upload-total').value = overallUploadProgress();
   }
   function fileBase64(file) {
     return new Promise((resolve, reject) => {
@@ -380,10 +507,11 @@
     const items = files.map(file => ({file, status: 'queued', progress: 0, id: crypto.randomUUID()}));
     state.uploads.push(...items); beginUploads(items);
   }
-  function retryUploads() {if (!locked()) beginUploads(state.uploads.filter(item => item.status === 'failed'));}
+  function retryUploads(item) {if (!locked() && item.status === 'failed') beginUploads([item]);}
   function beginUploads(items) {
+    for (const item of items) {item.status = 'queued'; item.progress = 0;}
     state.uploadTask = runUploads(items).finally(async () => {
-      state.uploadTask = null; try {await reloadCase();} catch (error) {showError(error);}
+      state.uploadTask = null; try {await reloadCase();} catch (error) {showError(error); render();}
     }); render();
   }
   async function waitAnalysis() {
