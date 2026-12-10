@@ -996,6 +996,29 @@ function intakeFixture(lang, ok = false) {
     actions: ok ? [] : [{code: 'document_unreadable', text: tr.intake_action_unreadable.replace('{filename}', '<script>alert(1)</script>.pdf')}]};
 }
 
+test('intake confirmation shows certificate status once and preserves other reasons and issuers', async () => {
+  for (const lang of ['ko', 'en', 'id']) {
+    const app = await appHarness('applicant', lang), tr = dict[lang];
+    const missing = tr.intake_reason_certificate_missing, other = tr.intake_reason_name_confirmation;
+    const linked = tr.intake_certificate_linked.replace('{numbers}', 'ID0012');
+    app.model.status = 'in_review';
+    app.model.intake_check = intakeFixture(lang);
+    app.model.intake_check.materials.needs_confirmation = [
+      {name: 'Unlinked', certificate_linked: false, certificate_numbers: [],
+        reason_codes: ['certificate_missing'], reasons: [missing]},
+      {name: 'Needs review', certificate_linked: false, certificate_numbers: [], reasons: [missing, other]},
+      {name: 'Linked', certificate_linked: true, certificate_numbers: ['ID0012'],
+        certificate_issuers: ['Test Issuer'], reasons: [linked, other]}];
+    await app.click(app.company);
+    const details = app.all().find(n => hasClass(n, 'intake-details'));
+    const heading = details.children.findIndex(n => n.tagName === 'h3' && n.textContent === tr.intake_confirmation);
+    assert.deepEqual(details.children[heading + 1].children.map(n => n.textContent), [
+      'Unlinked · ' + missing,
+      'Needs review · ' + missing + ' · ' + other,
+      'Linked · ' + linked + ' · Test Issuer · ' + other]);
+  }
+});
+
 for (const lang of ['ko', 'en', 'id']) {
   test(`real ${lang} receipt accepts photos and sends unidentified files to staff`, async () => {
     const app = await appHarness('applicant', lang), tr = dict[lang];

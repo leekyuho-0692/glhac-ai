@@ -269,12 +269,15 @@
     rows('intake_registered', check.materials.registered.map(row => groupName(row) + row.name + ' · ' + (row.certificate_linked
       ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
       : t('intake_reason_certificate_missing'))));
-    rows('intake_confirmation', check.materials.needs_confirmation.map(row =>
-      groupName(row) + (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' +
-      (row.certificate_linked ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
-        : t('intake_reason_certificate_missing')) +
-      (row.certificate_issuers?.length ? ' · ' + row.certificate_issuers.join(' · ') : '') +
-      ((row.reasons || []).length ? ' · ' + row.reasons.join(' · ') : '')));
+    rows('intake_confirmation', check.materials.needs_confirmation.map(row => {
+      const certificate = row.certificate_linked
+        ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
+        : t('intake_reason_certificate_missing');
+      const reasons = (row.reasons || []).filter(reason => reason !== certificate);
+      return groupName(row) + (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' + certificate +
+        (row.certificate_issuers?.length ? ' · ' + row.certificate_issuers.join(' · ') : '') +
+        (reasons.length ? ' · ' + reasons.join(' · ') : '');
+    }));
     if (check.materials.reviewer_confirmation_count) {
       details.append(el('p', t('intake_reviewer_values').replace('{count}', check.materials.reviewer_confirmation_count)));
     }

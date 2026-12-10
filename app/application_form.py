@@ -33,7 +33,13 @@ def field_format_ok(key, value):
     if key == "phone" or key.endswith("_phone"):
         return bool(re.fullmatch(r"\+?[\d() .-]+", value) and 7 <= len(re.sub(r"\D", "", value)) <= 15)
     if key in ("employee_count", "product_count", "annual_revenue"):
-        return bool(re.fullmatch(r"\d+" if key.endswith("_count") else r"\d+(?:\.\d+)?", value))
+        # Accept reported quantities with grouping/units, but not form instructions.
+        number = r"\d+(?:(?:,\s*|\s+)\d{3})*"
+        if key == "annual_revenue":
+            number += r"(?:\.\d+)?"
+        currency = r"(?:USD|KRW|IDR|Rp|[$₩])"
+        unit = rf"(?:명|개|종|원|억|만|천|orang|people|items|produk|{currency})"
+        return bool(re.fullmatch(rf"(?:{currency}\s*)?{number}(?:\s*{unit})*", value.strip(), re.I))
     # Capacity may carry a unit and separate production lines, but must contain a quantity.
     if key == "production_capacity":
         return bool(re.search(r"\d", value))

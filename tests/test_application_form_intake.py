@@ -124,15 +124,44 @@ def test_form_title_search_handles_long_whitespace_without_backtracking(prefix):
     assert perf_counter() - started < .5
 
 
-def test_form_verification_rechecks_labelled_strings_without_numeric_coercion(ai_calls):
-    fields = intake.classify("fORM 1 -2.docx", FORM_TEXT)["fields"]
+@pytest.mark.parametrize("key,value", [
+    ("employee_count", "0"), ("employee_count", "1,200"), ("employee_count", "1 200"),
+    ("employee_count", "50명"), ("employee_count", "50 orang"), ("employee_count", "50 people"),
+    ("product_count", "50"), ("product_count", "1,200"), ("product_count", "50개"),
+    ("product_count", "50종"), ("product_count", "50 items"), ("product_count", "50 produk"),
+    ("annual_revenue", "1000.50"), ("annual_revenue", "1,000,000 USD"),
+    ("annual_revenue", "1 000 000 KRW"), ("annual_revenue", "1,000,000 IDR"),
+    ("annual_revenue", "1,000 Rp"), ("annual_revenue", "1,000 $"), ("annual_revenue", "1,000 ₩"),
+    ("annual_revenue", "12억 원"), ("annual_revenue", "500만 원"), ("annual_revenue", "3천 원"),
+    ("annual_revenue", "$1,000.50"), ("annual_revenue", "₩1,000"),
+    ("annual_revenue", "Rp 1,000,000"), ("annual_revenue", " 1,000,000 usd "),
+])
+def test_form_numeric_fields_accept_grouping_and_units(key, value):
+    from app.application_form import field_format_ok
+    assert field_format_ok(key, value)
+
+
+@pytest.mark.parametrize("key", ["employee_count", "product_count", "annual_revenue"])
+@pytest.mark.parametrize("value", [None, 50, "", " ", "명", "USD", "억 원", "숫자 입력", "기재", "e.g.",
+                                  "e.g. 50", "숫자 입력 50", "50명 기재", "1,20", "1" * 201])
+def test_form_numeric_fields_reject_instructions_and_invalid_quantities(key, value):
+    from app.application_form import field_format_ok
+    assert not field_format_ok(key, value)
+
+
+@pytest.mark.parametrize("employee_count", ["39", "1,200", "50명", "50 orang"])
+def test_form_verification_rechecks_labelled_strings_without_numeric_coercion(ai_calls, employee_count):
+    text = FORM_TEXT.replace("총 직원 수\n39", "총 직원 수\n" + employee_count)
+    fields = intake.classify("fORM 1 -2.docx", text)["fields"]
+    assert fields["employee_count"] == employee_count
     fields["_autofill"] = {"changes": {"profile.office_phone": {
         "scope": "profile", "field": "office_phone", "value": fields["office_phone"], "status": "applied"}}}
-    result = intake.verify_extraction("application_form", "fORM 1 -2.docx", FORM_TEXT, fields, "JILGYUNGYI CO., LTD.")
+    result = intake.verify_extraction("application_form", "fORM 1 -2.docx", text, fields, "JILGYUNGYI CO., LTD.")
     assert result["verdict"] == "ok", result
+    assert fields["employee_count"] == employee_count
     assert not ai_calls
     fields["employee_count"] = "999"
-    result = intake.verify_extraction("application_form", "fORM 1 -2.docx", FORM_TEXT, fields)
+    result = intake.verify_extraction("application_form", "fORM 1 -2.docx", text, fields)
     assert result["verdict"] == "fail"
     assert any(row["field"] == "employee_count" for row in result["field_issues"])
 
