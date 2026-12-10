@@ -174,6 +174,324 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
       model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const hasClass = (node, name) => (node.className || '').split(' ').includes(name);
+const uploadRows = app => app.all().filter(n => hasClass(n, 'upload-row'));
+const uploadSummary = app => app.all().find(n => hasClass(n, 'upload-summary')).textContent;
+const documentRows = app => app.all().filter(n => hasClass(n, 'file'));
+const documentGroups = app => app.all().filter(n => hasClass(n, 'file-group'));
+const fileSummary = app => app.all().find(n => hasClass(n, 'file-summary')).textContent;
+const summaryText = (lang, total, recognized, unrecognized, pending) => dict[lang].files_summary
+  .replace('{total}', total).replace('{recognized}', recognized).replace('{unrecognized}', unrecognized).replace('{pending}', pending);
+function fileFixture(doc_type, index, status = 'recognized') {
+  return {document_id: 'file-' + index, filename: 'evidence-' + index + '.pdf', doc_type, status,
+    recognized: status === 'recognized', analysis_pending: status === 'pending', has_file: true};
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} 24-file upload shows aggregate progress, folded active details and no completed rows`, async () => {
+    const app = await appHarness('applicant', lang); await app.click(app.company);
+    const input = app.all().find(n => n.type === 'file');
+    input.files = Array.from({length: 24}, (_, i) => ({name: `batch-${i}.pdf`, size: 3}));
+    await input.fire('change'); await tick();
+    assert.equal(uploadSummary(app), dict[lang].uploads_progress.replace('{count}', 0).replace('{total}', 24));
+    assert.equal(app.get('upload-details').tagName, 'details');
+    assert.equal(app.get('upload-details').children[0].tagName, 'summary');
+    assert.equal(app.get('upload-details').open, false);
+    assert.ok(uploadRows(app).every(row => row.parent === app.get('upload-details')));
+    app.get('upload-details').open = true;
+    for (let i = 0; i < 24; i++) {
+      const details = app.get('upload-details');
+      app.xhrs[i].upload.onprogress({lengthComputable: true, loaded: 1, total: 2});
+      assert.equal(app.get('upload-details'), details, 'Byte progress preserves the open disclosure and its focus');
+      assert.equal(details.open, true);
+      assert.equal(app.get('upload-total').max, 100);
+      assert.equal(app.get('upload-total').attributes['aria-label'], dict[lang].uploads_overall_progress);
+      assert.equal(app.get('upload-total').value, (100 * i + 47.5) / 24);
+      app.xhrs[i].finish(); await tick();
+      assert.equal(app.get('upload-' + i), undefined, 'Completed upload rows disappear immediately');
+      assert.equal(uploadRows(app).length, 23 - i);
+      if (i < 23) {
+        assert.equal(uploadSummary(app), dict[lang].uploads_progress.replace('{count}', i + 1).replace('{total}', 24));
+        assert.ok(uploadRows(app).every(row => row.parent === app.get('upload-details')));
+      }
+    }
+    assert.equal(uploadSummary(app), dict[lang].uploads_complete.replace('{count}', 24));
+    assert.equal(app.get('upload-progress').children.length, 1, 'Only a compact completion summary remains');
+    assert.ok(hasClass(app.get('upload-progress').children[0], 'muted'));
+    assert.equal(app.get('upload-details'), undefined);
+    assert.equal(app.get('upload-total'), undefined);
+    assert.equal(documentRows(app).length, 24);
+    assert.equal(fileSummary(app), summaryText(lang, 24, 0, 0, 24));
+  });
+
+  test(`real ${lang} failed uploads remain visible and retry individually without duplicates or early submission`, async () => {
+    const app = await appHarness('applicant', lang); await app.click(app.company);
+    const input = app.all().find(n => n.type === 'file');
+    input.files = ['good.pdf', '<svg onload=x>.pdf', 'retry-second.pdf'].map(name => ({name, size: 3}));
+    await input.fire('change'); await tick(); app.xhrs[0].finish(); await tick();
+    app.xhrs[1].onerror(); app.xhrs[1].onloadend(); await tick();
+    const firstFailure = uploadRows(app).find(row => hasClass(row, 'failed'));
+    assert.equal(firstFailure.parent, app.get('upload-progress'));
+    assert.equal(firstFailure.children[0].textContent, '<svg onload=x>.pdf');
+    assert.equal(firstFailure.children[2].disabled, true);
+    await firstFailure.children[2].fire('click'); await tick();
+    assert.equal(app.xhrs.length, 3, 'Retry cannot start a concurrent upload task');
+    app.xhrs[2].onerror(); app.xhrs[2].onloadend(); await tick();
+    assert.equal(app.get('upload-details'), undefined);
+    const failures = uploadRows(app);
+    assert.equal(failures.length, 2);
+    assert.ok(failures.every(row => hasClass(row, 'failed') && row.parent === app.get('upload-progress')));
+    assert.ok(failures.every(row => !row.children[2].disabled && row.children[2].textContent === dict[lang].upload_retry));
+    assert.equal(failures[1].children[2].attributes['aria-label'], dict[lang].upload_retry + ': retry-second.pdf');
+    assert.equal(uploadSummary(app), dict[lang].uploads_complete.replace('{count}', 1) + ' · ' +
+      dict[lang].uploads_failed.replace('{count}', 2));
+    await failures[1].children[2].fire('click'); await tick();
+    assert.equal(app.xhrs[3].body.filename, 'retry-second.pdf');
+    assert.equal(app.xhrs[3].body.upload_id, app.xhrs[2].body.upload_id);
+    const submitting = app.click(dict[lang].submit); await tick();
+    assert.ok(!app.calls.some(c => c.url.endsWith('/submit')));
+    app.xhrs[3].finish(); await tick(); await submitting;
+    assert.equal(app.get('message').textContent, dict[lang].upload_failed);
+    assert.ok(!app.calls.some(c => c.url.endsWith('/submit')), 'Remaining failed files still block submission');
+    assert.equal(uploadRows(app).length, 1);
+    await uploadRows(app)[0].children[2].fire('click'); await tick();
+    assert.equal(app.xhrs[4].body.filename, '<svg onload=x>.pdf');
+    assert.equal(app.xhrs[4].body.upload_id, app.xhrs[1].body.upload_id);
+    app.xhrs[4].finish(); await tick();
+    assert.equal(app.xhrs.length, 5);
+    assert.equal(uploadSummary(app), dict[lang].uploads_complete.replace('{count}', 3));
+    assert.equal(uploadRows(app).length, 0);
+    assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
+  });
+
+  test(`real ${lang} pending and unrecognized group badges match the summary through polling and filters`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.analysis_pending = true;
+    app.model.documents = [
+      ...Array.from({length: 5}, (_, i) => fileFixture('nib_business_license', i)),
+      ...Array.from({length: 4}, (_, i) => fileFixture(i % 2 ? 'other' : 'material_list', 5 + i, 'unrecognized')),
+      ...Array.from({length: 15}, (_, i) => fileFixture(i % 2 ? 'other' : 'material_list', 9 + i, 'pending'))];
+    delete app.model.documents[23].status; // Legacy pending documents also get their own group, even with a known type.
+    await app.click(app.company);
+    const check = (recognized, unrecognized, pending, extra = '') => {
+      assert.equal(fileSummary(app), summaryText(lang, 24, recognized, unrecognized, pending) + extra);
+      const groups = documentGroups(app);
+      assert.equal(groups.reduce((sum, group) => sum + Number(group.children[0].children[1].textContent), 0), 24);
+      for (const [className, status, count] of [['analyzing', 'pending', pending], ['needs-attention', 'unrecognized', unrecognized]]) {
+        const group = groups.find(g => hasClass(g, className));
+        if (!count) {assert.equal(group, undefined); continue;}
+        assert.equal(Number(group.children[0].children[1].textContent), count);
+        assert.equal(group.children.length - 1, count);
+        assert.ok(group.children.slice(1).every(row => hasClass(row.children[2], status)));
+        assert.equal(documentRows(app).filter(row => hasClass(row.children[2], status)).length, count);
+      }
+      if (pending && unrecognized) assert.ok(groups.findIndex(g => hasClass(g, 'analyzing')) < groups.findIndex(g => hasClass(g, 'needs-attention')));
+    };
+    check(5, 4, 15);
+    for (const [i, status] of ['recognized', 'unrecognized', 'attached', 'unsupported', 'unreadable'].entries()) {
+      Object.assign(app.model.documents[9 + i], {status, doc_type: i < 2 ? 'material_list' : 'other'});
+    }
+    await app.intervals[0]();
+    const extra = ' · ' + ['attached', 'unsupported', 'unreadable'].map(s => dict[lang]['files_count_' + s].replace('{count}', 1)).join(' · ');
+    check(6, 5, 10, extra);
+    const other = documentGroups(app).find(g => g.children[0].children[0].textContent === dict[lang].other);
+    assert.equal(other.children[0].children[1].textContent, '3');
+    assert.ok(!hasClass(other, 'needs-attention'));
+    await app.click(dict[lang].files_filter_unrecognized);
+    assert.equal(documentGroups(app).length, 1);
+    assert.equal(documentGroups(app)[0].children[0].children[1].textContent, '5');
+    assert.equal(documentRows(app).length, 5);
+    assert.equal(fileSummary(app), summaryText(lang, 24, 6, 5, 10) + extra);
+    await app.click(dict[lang].files_filter_all);
+    app.model.documents.slice(14).forEach(doc => {doc.status = 'recognized'; doc.analysis_pending = false;});
+    app.model.analysis_pending = false;
+    await app.intervals[0]();
+    check(16, 5, 0, extra);
+  });
+
+  test(`real ${lang} 44-file view groups by checklist order, counts once and collapses only large groups`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.required_doc_types = ['nib_business_license', 'material_list'];
+    app.model.documents = [
+      ...Array.from({length: 25}, (_, i) => fileFixture('halal_certificate', i)),
+      ...Array.from({length: 7}, (_, i) => fileFixture('material_list', 25 + i)),
+      ...Array.from({length: 4}, (_, i) => fileFixture('other', 32 + i, 'unrecognized')),
+      ...Array.from({length: 6}, (_, i) => fileFixture('nib_business_license', 36 + i)),
+      ...Array.from({length: 2}, (_, i) => fileFixture('other', 42 + i, 'pending'))];
+    const original = JSON.stringify(app.model.documents);
+    await app.click(app.company);
+    assert.equal(fileSummary(app), summaryText(lang, 44, 38, 4, 2));
+    const groups = documentGroups(app), names = groups.map(g => g.children[0].children[0].textContent);
+    const expected = {ko: ['사업자등록증', '원재료 목록', '할랄 인증서'],
+      en: ['Business registration', 'Material list', 'Halal certificate'], id: ['NIB', 'Daftar bahan', 'Sertifikat halal']}[lang];
+    assert.deepEqual(names, [...expected, dict[lang].file_pending, dict[lang].other + ' · ' + dict[lang].files_unrecognized]);
+    assert.deepEqual(groups.map(g => g.children[0].children[1].textContent), ['6', '7', '25', '2', '4']);
+    assert.deepEqual(groups.map(g => g.open), [true, false, false, true, true]);
+    assert.ok(groups.every(g => g.tagName === 'details' && g.children[0].tagName === 'summary'));
+    assert.ok(hasClass(groups.at(-1), 'needs-attention'));
+    assert.ok(hasClass(groups.at(-2), 'analyzing'));
+    assert.equal(documentRows(app).length, 44);
+    assert.equal(JSON.stringify(app.model.documents), original);
+    assert.ok(documentRows(app).every(row => !row.textContent.includes(dict[lang].uploaded)));
+    assert.ok(documentRows(app).every(row => row.children[3].title === dict[lang].preview &&
+      row.children[3].children[0].textContent === dict[lang].file_preview_label));
+    assert.ok(!app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].ai_draft));
+    const progress = app.all().find(n => n.tagName === 'progress');
+    assert.equal(progress.value, 2); assert.equal(progress.max, 2);
+  });
+
+  test(`real ${lang} unrecognized filter excludes analyzing and attachments, keeps totals and preserves upload controls`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.documents = [fileFixture('nib_business_license', 1),
+      fileFixture('other', 2, 'unrecognized'), fileFixture('material_list', 3, 'unrecognized'),
+      fileFixture('other', 4, 'pending'), fileFixture('other', 5, 'attached'),
+      fileFixture('other', 6, 'unsupported'), fileFixture('material_list', 7, 'unreadable')];
+    // The server's reading status wins over stale legacy booleans or a verdict-like label.
+    Object.assign(app.model.documents[4], {recognized: true, analysis_pending: true, status_label: 'HALAL PASS'});
+    await app.click(app.company);
+    const originalSummary = summaryText(lang, 7, 1, 2, 1) + ' · ' +
+      ['attached', 'unsupported', 'unreadable'].map(s => dict[lang]['files_count_' + s].replace('{count}', 1)).join(' · ');
+    assert.equal(fileSummary(app), originalSummary);
+    const drop = app.all().find(n => hasClass(n, 'drop'));
+    const filter = app.all().find(n => n.tagName === 'button' && n.textContent === dict[lang].files_filter_unrecognized);
+    assert.equal(filter.attributes['aria-pressed'], 'false');
+    await filter.fire('click');
+    assert.equal(filter.attributes['aria-pressed'], 'true');
+    assert.equal(fileSummary(app), originalSummary);
+    assert.deepEqual(documentRows(app).map(row => row.children[1].textContent), ['evidence-2.pdf', 'evidence-3.pdf']);
+    assert.equal(app.all().find(n => hasClass(n, 'drop')), drop);
+    await app.click(dict[lang].refresh);
+    assert.equal(documentRows(app).length, 2);
+    await app.click(dict[lang].files_filter_all);
+    assert.equal(documentRows(app).length, 7);
+    const files = app.all().find(n => hasClass(n, 'document-files'));
+    for (const state of ['recognized', 'unrecognized', 'pending', 'attached', 'unsupported', 'unreadable']) {
+      assert.ok(documentRows(app).some(row => row.children[2].className === 'file-status ' + state));
+    }
+    assert.ok(!files.textContent.includes('HALAL PASS'));
+    app.model.documents = [fileFixture('material_list', 8)];
+    await app.click(dict[lang].refresh); await app.click(dict[lang].files_filter_unrecognized);
+    assert.equal(documentRows(app).length, 0);
+    assert.ok(files !== app.all().find(n => hasClass(n, 'document-files')));
+    assert.ok(app.get('main').textContent.includes(dict[lang].files_no_unrecognized));
+    await app.click(dict[lang].back); await app.click(app.company);
+    assert.equal(documentRows(app).length, 1); // New detail views start with all documents.
+  });
+
+  test(`real ${lang} title separates pending guidance and confirmed registration number`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.company_name_pending = true;
+    await app.click(app.company);
+    const title = () => app.all().find(n => n.tagName === 'h1').textContent;
+    const subtitle = () => app.all().find(n => hasClass(n, 'case-subtitle')).textContent;
+    assert.equal(title(), dict[lang].company_pending_short);
+    assert.equal(subtitle(), dict[lang].company_pending_hint);
+    const headline = app.all().find(n => hasClass(n, 'case-title'));
+    assert.equal(headline.children[0].tagName, 'h1');
+    assert.ok(hasClass(headline.children[1], 'badge'));
+    assert.equal(headline.children[1].textContent, dict[lang].draft_pending);
+    assert.ok(app.get('main').children[0].children.every(n => n.tagName === 'button'));
+    app.model.company_name_pending = false;
+    app.model.intake_check = intakeFixture(lang);
+    app.model.intake_check.company.filled.push({field: 'nib', value: '123-45-67890'});
+    await app.click(dict[lang].refresh);
+    assert.equal(title(), app.company);
+    assert.equal(subtitle(), dict[lang].intake_field_nib + ' · 123-45-67890');
+    assert.ok(!app.get('main').textContent.includes(dict[lang].company_pending_hint));
+    app.model.intake_check = null; app.model.nib = '9876543210';
+    await app.click(dict[lang].refresh);
+    assert.equal(subtitle(), dict[lang].intake_field_nib + ' · 9876543210');
+    delete app.model.nib; await app.click(dict[lang].refresh);
+    assert.equal(subtitle(), dict[lang].company_registration_pending);
+    app.model.company_name = '  '; await app.click(dict[lang].refresh);
+    assert.equal(title(), dict[lang].company_pending_short);
+    assert.equal(subtitle(), dict[lang].company_pending_hint);
+    assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
+  });
+}
+
+test('unrecognized groups stay initially expanded above six files and preview buttons carry safe full names', async () => {
+  const app = await appHarness();
+  app.model.documents = Array.from({length: 8}, (_, i) => fileFixture('unknown_legacy_type', i, 'unrecognized'));
+  const filename = '<img src=x onerror=alert(1)> ' + 'Long file name '.repeat(10) + '.PDF';
+  app.model.documents[0].filename = filename;
+  app.model.documents[1].filename = 'no-extension'; app.model.documents[1].has_file = false;
+  await app.click(app.company);
+  assert.equal(documentGroups(app).length, 1);
+  assert.equal(documentGroups(app)[0].open, true);
+  assert.ok(!app.get('main').textContent.includes('unknown_legacy_type'));
+  const rows = documentRows(app);
+  assert.equal(rows[0].children[0].textContent, 'PDF');
+  assert.equal(rows[0].children[1].textContent, filename);
+  assert.equal(rows[0].children[1].title, filename);
+  assert.equal(rows[0].children[3].attributes['aria-label'], dict.en.preview + ': ' + filename);
+  assert.equal(rows[0].children[3].title, dict.en.preview);
+  assert.equal(rows[0].children[3].children[0].textContent, dict.en.file_preview_label);
+  assert.ok(hasClass(rows[0].children[3].children[0], 'file-preview-label'));
+  assert.equal(rows[0].children[3].children[1].attributes['aria-hidden'], 'true');
+  assert.equal(rows[1].children[0].textContent, 'FILE');
+  assert.equal(rows[1].children[3].disabled, true);
+  assert.equal(rows[1].children[3].title, dict.en.file_preview_unavailable);
+  assert.ok(rows[1].children[3].attributes['aria-label'].includes('no-extension'));
+  assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
+});
+
+test('checklist and upload precede files, receipt details stay compact and staff drafts precede files', async () => {
+  for (const role of ['applicant', 'auditor', 'admin']) {
+    const app = await appHarness(role);
+    app.model.intake_check = intakeFixture('en');
+    app.model.documents = [fileFixture('nib_business_license', 1)];
+    await app.click(app.company);
+    const children = app.get('main').children;
+    const heading = children.findIndex(n => hasClass(n, 'case-heading'));
+    const receipt = children.findIndex(n => hasClass(n, 'intake-check'));
+    const checklist = children.findIndex(n => hasClass(n, 'document-checklist'));
+    const files = children.findIndex(n => hasClass(n, 'document-files'));
+    assert.ok(heading > 0 && heading < receipt && receipt < checklist && checklist < files);
+    const details = app.all().find(n => hasClass(n, 'intake-details'));
+    assert.equal(details.tagName, 'details'); assert.ok(!details.open);
+    assert.ok(details.textContent.includes(dict.en.intake_actions));
+    const progress = children[checklist].children.find(n => n.tagName === 'progress');
+    assert.equal(progress.value, 1); assert.equal(progress.max, 3);
+    if (role === 'applicant') {
+      const upload = app.all().find(n => hasClass(n, 'drop')).parent;
+      assert.ok(checklist < children.indexOf(upload) && children.indexOf(upload) < files);
+      assert.ok(!app.get('main').textContent.includes(dict.en.ai_draft));
+      assert.ok(!app.get('main').textContent.includes('PASS'));
+    } else {
+      const draft = app.all().find(n => n.className === 'badge ai').parent;
+      assert.ok(checklist < children.indexOf(draft) && children.indexOf(draft) < files);
+    }
+  }
+});
+
+test('empty document list has zero summary and missing checklist chips without empty groups', async () => {
+  const app = await appHarness(); await app.click(app.company);
+  assert.equal(fileSummary(app), summaryText('en', 0, 0, 0, 0));
+  assert.equal(documentGroups(app).length, 0);
+  assert.equal(app.all().filter(n => n.className === 'submission-chip missing').length, 3);
+  const progress = app.all().find(n => n.tagName === 'progress');
+  assert.equal(progress.value, 0); assert.equal(progress.max, 3);
+  assert.ok(app.get('document-groups').textContent.includes(dict.en.no_files));
+});
+
+test('refresh preserves user-expanded receipt and document groups while a new detail resets defaults', async () => {
+  const app = await appHarness();
+  app.model.intake_check = intakeFixture('en');
+  app.model.documents = Array.from({length: 7}, (_, i) => fileFixture('halal_certificate', i));
+  await app.click(app.company);
+  const receipt = app.all().find(n => hasClass(n, 'intake-details'));
+  const group = documentGroups(app)[0];
+  assert.equal(group.open, false); assert.equal(receipt.open, false);
+  group.open = true; await group.fire('toggle');
+  receipt.open = true; await receipt.fire('toggle');
+  await app.click(dict.en.refresh);
+  assert.equal(documentGroups(app)[0].open, true);
+  assert.equal(app.all().find(n => hasClass(n, 'intake-details')).open, true);
+  await app.click(dict.en.back); await app.click(app.company);
+  assert.equal(documentGroups(app)[0].open, false);
+  assert.equal(app.all().find(n => hasClass(n, 'intake-details')).open, false);
+});
 
 for (const lang of ['ko', 'en', 'id']) {
   for (const mb of [20, 200]) {
@@ -193,7 +511,7 @@ for (const lang of ['ko', 'en', 'id']) {
       assert.equal(app.xhrs[1].url, '/cases/case1/intake-zip-stream');
       app.xhrs[1].finish(); await tick();
       assert.equal(app.get('message').textContent, dict[lang].too_large.replace('{mb}', mb));
-      assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].retry));
+      assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].upload_retry));
     });
   }
   test(`real ${lang} server size errors use the configured limit`, async () => {
@@ -259,7 +577,7 @@ for (const lang of ['ko', 'en', 'id']) {
     app.xhrs[0].status = 429; app.xhrs[0].responseText = JSON.stringify({detail: {code: 'BUSY'}});
     app.xhrs[0].onload(); app.xhrs[0].onloadend(); await tick();
     assert.equal(app.get('message').textContent, dict[lang].busy);
-    assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].retry));
+    assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].upload_retry));
   });
 }
 
@@ -296,12 +614,12 @@ for (const lang of ['ko', 'en', 'id']) {
     const checklist = app.all().find(n => n.className === 'card document-checklist');
     const rows = checklist.children.find(n => n.tagName === 'ul').children;
     assert.equal(rows.length, 3);
-    assert.ok(rows[0].textContent.includes(dict[lang].required));
-    assert.ok(rows[0].textContent.includes(dict[lang].recognized));
-    assert.ok(rows[0].textContent.includes(dict[lang].uploaded));
-    assert.ok(rows[1].textContent.includes(dict[lang].analysis));
-    assert.ok(rows[2].textContent.includes(dict[lang].not_uploaded));
-    assert.ok(app.get('main').textContent.includes(dict[lang].unrecognized));
+    assert.ok(checklist.textContent.includes(dict[lang].checklist_progress.replace('{count}', 2).replace('{total}', 3)));
+    assert.ok(rows[0].textContent.includes(dict[lang].intake_doc_recognized));
+    assert.ok(rows[0].textContent.includes('✓ ' + dict[lang].checklist_submitted));
+    assert.ok(rows[1].textContent.includes(dict[lang].file_pending));
+    assert.ok(rows[2].textContent.includes(dict[lang].checklist_missing));
+    assert.ok(app.get('main').textContent.includes(dict[lang].intake_doc_unrecognized));
     assert.ok(app.get('main').textContent.includes(dict[lang].upload_hint));
     const drop = app.all().find(n => n.className === 'drop');
     assert.ok(app.get('main').children.indexOf(checklist) < app.get('main').children.indexOf(drop.parent));
@@ -314,10 +632,11 @@ for (const lang of ['ko', 'en', 'id']) {
       const app = await appHarness(role, lang);
       app.model.company_name = null; app.model.company_name_pending = true;
       await app.click(dict[lang].refresh);
-      assert.ok(app.get('main').textContent.includes(dict[lang].company_pending));
+      assert.ok(app.get('main').textContent.includes(dict[lang].company_pending_short));
       assert.ok(!app.get('main').textContent.includes('My Company'));
-      await app.click(dict[lang].company_pending);
-      assert.equal(app.all().find(n => n.tagName === 'h1').textContent, dict[lang].company_pending);
+      await app.click(dict[lang].company_pending_short);
+      assert.equal(app.all().find(n => n.tagName === 'h1').textContent, dict[lang].company_pending_short);
+      assert.equal(app.all().find(n => n.className === 'muted case-subtitle').textContent, dict[lang].company_pending_hint);
     });
   }
 }
@@ -339,7 +658,7 @@ test('pre-assessment checklist keeps factory registration and omits the later SJ
   const list = app.all().find(n => n.className === 'card document-checklist').children.find(n => n.tagName === 'ul');
   assert.equal(list.children.length, 3);
   assert.ok(list.children[1].textContent.includes('Factory registration'));
-  assert.ok(list.children[1].textContent.includes(dict.en.not_uploaded));
+  assert.ok(list.children[1].textContent.includes(dict.en.checklist_missing));
   assert.doesNotMatch(list.textContent, /SJPH|sjph_manual/);
 });
 
@@ -378,7 +697,7 @@ test('supported RAR/7z stream errors remain failed uploads with a retry action',
     app.xhrs[0].responseText = 'data: {"type":"error","message":"invalid archive"}\n\n';
     app.xhrs[0].finish(); await tick();
     assert.equal(app.get('message').textContent, dict.en.archive_incomplete);
-    assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict.en.retry));
+    assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict.en.upload_retry));
   }
 });
 
@@ -388,14 +707,14 @@ test('analysis completion updates the pending company name and checklist without
   app.model.analysis_pending = true;
   app.model.documents = [{filename: 'registration.pdf', doc_type: 'other', analysis_pending: true, recognized: false}];
   await app.click(app.company);
-  assert.equal(app.all().find(n => n.tagName === 'h1').textContent, dict.en.company_pending);
+  assert.equal(app.all().find(n => n.tagName === 'h1').textContent, dict.en.company_pending_short);
   app.model.company_name = 'Registered Company'; app.model.company_name_pending = false;
   app.model.analysis_pending = false;
   Object.assign(app.model.documents[0], {doc_type: 'nib_business_license', analysis_pending: false, recognized: true});
   await app.intervals[0]();
   assert.equal(app.all().find(n => n.tagName === 'h1').textContent, 'Registered Company');
   const checklist = app.all().find(n => n.className === 'card document-checklist');
-  assert.ok(checklist.children.find(n => n.tagName === 'ul').children[0].textContent.includes(dict.en.recognized));
+  assert.ok(checklist.children.find(n => n.tagName === 'ul').children[0].textContent.includes(dict.en.intake_doc_recognized));
   const reads = app.calls.length; await app.intervals[0]();
   assert.equal(app.calls.length, reads, 'Completed draft preparation does not keep polling');
 });
@@ -644,7 +963,7 @@ for (const lang of ['ko', 'en', 'id']) {
     assert.deepEqual(app.model.intake_check.actions, []);
   });
 
-  test(`real ${lang} checklist, document list and receipt use the same reading statuses`, async () => {
+  test(`real ${lang} checklist and document chips preserve receipt reading states`, async () => {
     const app = await appHarness('applicant', lang), tr = dict[lang];
     app.model.status = 'in_review';
     app.model.required_doc_types = ['process_flow'];
@@ -657,10 +976,11 @@ for (const lang of ['ko', 'en', 'id']) {
     const checklist = app.all().find(n => n.className === 'card document-checklist');
     const card = app.all().find(n => n.className === 'card intake-check');
     for (const doc of app.model.documents) {
-      assert.ok(checklist.textContent.includes(doc.status_label));
+      const label = doc.status === 'unsupported' ? tr.file_unsupported : doc.status_label;
+      assert.ok(checklist.textContent.includes(label));
       assert.ok(card.textContent.includes(doc.filename + ' · ' + doc.label + ' · ' + doc.status_label));
       const fileRow = app.all().find(n => n.className === 'file' && n.textContent.includes(doc.filename));
-      assert.ok(fileRow && fileRow.textContent.includes(doc.status_label));
+      assert.ok(fileRow && fileRow.textContent.includes(label));
     }
     assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
   });
