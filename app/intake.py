@@ -1391,10 +1391,16 @@ def _parsed_result(result, text):
     if (doc_type in ("halal_certificate", "quality_cert") and (text or "").strip()
             and not getattr(text, "parse_fields", {}).get("_ocr_error")):
         evidence = _deterministic_fields(doc_type, text or "")
-        if "_field_meta" not in fields:
+        if doc_type == "halal_certificate":
+            _supplement_halal_fields(fields, text)
+        elif "_field_meta" not in fields:
             fields.update(evidence)
         required = ("cert_no", "expiry_date", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
+        if doc_type == "halal_certificate" and bpjph_no_expiry_format(text, fields):
+            required = ("cert_no", "issuer")
         missing = [key for key in required if not isinstance(fields.get(key), str) or not fields[key].strip()]
+        if doc_type == "halal_certificate":
+            fields.pop("_missing_fields", None)
         if missing:
             fields["_missing_fields"] = missing
         if sum(bool(evidence.get(key)) for key in ("cert_no", "expiry_date", "issuer")) < 2:
@@ -1942,6 +1948,8 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
         if ext in _IMG:
             return _ocr_bytes(data, ext, ocr_sink)
         if ext == "pdf":
+            from .manufacturing_report import TITLE as report_title
+            is_report_file = bool(report_title.search(_nfc(name)))
             fields, parts, used, total_chars, line_offset = {}, [], 0, 0, 0
             context = {}
             with pdf_document(stream=data, filetype="pdf") as doc:
@@ -1962,7 +1970,9 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                     with pdf_access():
                         pg = doc[index]
                         t = pg.get_text()
-                        needs_ocr = within_limit and len(t.strip()) < 20
+                        # Printed email wrappers contain text while the actual report is an image.
+                        report_wrapper = is_report_file and len(t.strip()) < 200 and bool(pg.get_images())
+                        needs_ocr = within_limit and (len(t.strip()) < 20 or report_wrapper)
                         if needs_ocr:
                             render_dpi = pdf_render_dpi(pg, _dpi)
                             if render_dpi is not None:
@@ -1974,7 +1984,7 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                             fields.update(getattr(ocr, "parse_fields", {}))
                             t = str(ocr) or t
                     del png
-                    t += "\n"
+                    t += "\f\n" if is_report_file else "\n"
                     total_chars += len(t)
                     if within_limit:
                         parts.append(t[:remaining])
@@ -2236,6 +2246,9 @@ def refine_doctype_reason(name, llm_type, text=None):
         return "application_form", "GLHAC Form.1·2 제목"
     if _request_document(name, text):
         return "other", _NAME_RULES[0][2]
+    from .manufacturing_report import title_evidence
+    if title_evidence(text):
+        return "coa_msds", "품목제조보고서 제목 — 개별 원료·제품의 성분 근거"
     for pat, dt, why in _NAME_RULES:
         if re.search(pat, n):
             # 규칙이 잡았더라도 사전이 증빙 항목을 알고 있으면 근거에 함께 남긴다
@@ -2943,6 +2956,125 @@ _NAME_DECIDES = {"sjph_manual", "supplier_declaration", "process_flow",
                  "quality_cert", "origin_certificate", "halal_certificate"}
 
 
+_CERT_EXPIRY_LABEL = re.compile(
+    r"(?<!\w)(?:expiry(?:\s*date)?|expiration(?:\s*date)?|date\s+of\s+expiry|"
+    r"valid\s*(?:until|to|through)|validity(?:\s*period)?|berlaku(?:\s*(?:sampai|hingga|s\s*/\s*d))?|"
+    r"만\s*료\s*일|유\s*효\s*기\s*간)(?!\w)", re.I)
+_CERT_DATE_TOKEN = re.compile(
+    r"(?<!\d)(?:\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|"
+    r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|"
+    r"\d{1,2}[\s-]+[A-Za-z]+[\s-]+\d{4})(?!\d)")
+_CERT_MONTHS = {name: month for month, names in enumerate((
+    "jan january januari", "feb february februari", "mar march maret", "apr april",
+    "may mei", "jun june juni", "jul july juli", "aug august agustus agu ags",
+    "sep sept september", "oct october oktober okt", "nov november", "dec december desember des"), 1)
+    for name in names.split()}
+_BPJPH_ISSUER = re.compile(r"\bBPJPH\b|BADAN\s+PENYELENGGARA\s+JAMINAN\s+PRODUK\s+HALAL", re.I)
+_BPJPH_NUMBER = re.compile(
+    r"(?<!\w)(?:nomor(?:\s+sertifikat(?:\s+halal)?)?|certificate\s+(?:number|no\.?))"
+    r"[\s:：#|.-]*(?:(?:certificate\s+number|nomor\s+sertifikat)[\s:：#|.-]*)?"
+    r"(ID\d{17})(?![A-Za-z0-9])", re.I)
+
+
+def _certificate_date(value):
+    from datetime import date
+    value = value.strip()
+    parts = re.fullmatch(r"(\d{1,2})[\s-]+([A-Za-z]+)[\s-]+(\d{4})", value)
+    if parts:
+        day, month, year = int(parts[1]), _CERT_MONTHS.get(parts[2].lower()), int(parts[3])
+    else:
+        parts = re.findall(r"\d+", value)
+        if len(parts) != 3:
+            return None
+        year, month, day = map(int, parts if len(parts[0]) == 4 else parts[::-1])
+    try:
+        return date(year, month, day).isoformat()
+    except (ValueError, TypeError):
+        return None
+
+
+def _certificate_expiry_evidence(text):
+    """Only adjacent labelled dates; never borrow an issue/cycle date later in a line."""
+    candidates = []
+    for label in _CERT_EXPIRY_LABEL.finditer(text or ""):
+        tail = text[label.end():label.end() + 120]
+        prefix = re.match(r"[\s:：=#|.-]*", tail)[0]
+        first = _CERT_DATE_TOKEN.match(tail, len(prefix))
+        if not first:
+            continue
+        chosen = first
+        # A validity range has an explicit connector. Its end is the expiry.
+        connector = re.match(r"\s*(?:[~～–—-]|to\b|until\b|sampai\b|hingga\b)\s*", tail[first.end():], re.I)
+        if connector:
+            second = _CERT_DATE_TOKEN.match(tail, first.end() + connector.end())
+            if second:
+                chosen = second
+        value = _certificate_date(chosen[0])
+        if value:
+            candidates.append({"value": value, "evidence": text[label.start():label.end() + chosen.end()]})
+    return candidates
+
+
+def bpjph_no_expiry_format(text, fields=None):
+    """A source format fact, not proof of validity or permission to promote a material."""
+    fields = {**(fields or {}), **getattr(text, "parse_fields", {})}
+    incomplete = (fields.get("_ocr_error") or fields.get("_empty") or fields.get("_truncated")
+                  or fields.get("_truncations") or (fields.get("_analysis") or {}).get("partial"))
+    return bool(not incomplete and not fields.get("expiry_date") and _BPJPH_NUMBER.search(text or "")
+                and _BPJPH_ISSUER.search(text or "") and not _CERT_EXPIRY_LABEL.search(text or "")
+                and not fields.get("_cert_not_valid") and fields.get("_counts_as_evidence") is not False
+                and not certificate_invalid_marker("", text))
+
+
+def _supplement_halal_fields(fields, text):
+    """Repair missing/ungrounded certificate values without discarding AI diagnostics."""
+    rules = _deterministic_fields("halal_certificate", text)
+    dates = _certificate_expiry_evidence(text)
+    fields.pop("_certificate_expiry_candidates", None)
+    quotes = {}
+    if dates:
+        # Conflicting expiry labels retain the earliest date and every source candidate.
+        selected = min(dates, key=lambda item: item["value"])
+        quotes["expiry_date"] = selected["evidence"]
+        if len({item["value"] for item in dates}) > 1:
+            fields["_certificate_expiry_candidates"] = dates
+    if number := _BPJPH_NUMBER.search(text):
+        quotes["cert_no"] = number[0]
+    if issuer := _BPJPH_ISSUER.search(text):
+        quotes["issuer"] = issuer[0]
+    for key in ("cert_no", "expiry_date", "issuer"):
+        value = rules.get(key)
+        current_meta = fields.get("_field_meta", {}).get(key) or {}
+        grounded = bool(fields.get(key) and _field_value_grounded(key, fields[key], text, doc_type="halal_certificate"))
+        if key == "expiry_date" and fields.get(key) and not grounded and not value:
+            fields.setdefault("_field_meta", {})[key] = {"source": "deterministic", "accepted": False,
+                "review": True, "checks": {"in_source": False}, "reasons": ["not_in_source_or_invalid_format"],
+                "previous": {"value": fields.pop(key), "meta": current_meta}}
+        if not value or (grounded and (fields[key] != value or current_meta.get("evidence"))):
+            continue
+        quote = quotes.get(key)
+        if not quote:
+            quote = next((line.strip() for line in text.splitlines() if str(value) in line), None)
+        if not quote or not _field_value_grounded(key, value, text, doc_type="halal_certificate"):
+            continue
+        meta = {"source": "deterministic", "evidence": quote, "checks": {"in_source": True},
+                "accepted": True, "review": bool(fields.get("_certificate_expiry_candidates") and key == "expiry_date"),
+                "reasons": ["labelled_source_recovery"]}
+        old_meta = fields.setdefault("_field_meta", {}).get(key)
+        if old_meta or fields.get(key):
+            meta["previous"] = {"value": fields.get(key), "meta": old_meta}
+        fields["_field_meta"][key] = meta
+        fields[key] = value
+        fields.setdefault("_sources", {})[key] = "deterministic"
+        if isinstance(fields.get("_rule_omissions"), dict):
+            fields["_rule_omissions"].pop(key, None)
+    if bpjph_no_expiry_format(text, fields):
+        fields["_certificate_validity"] = {"code": "CERT_NO_EXPIRY_BPJPH", "blocking": False,
+            "evidence": [_BPJPH_NUMBER.search(text)[0], _BPJPH_ISSUER.search(text)[0]], "in_source": True}
+    else:
+        fields.pop("_certificate_validity", None)
+
+
 def _deterministic_fields(doc_type, text, *, explicit_only=False):
     """지원하는 유형의 명시적 필드만 읽는다. None은 파서 없음, {}는 근거 없음."""
     fields = {}
@@ -2976,6 +3108,9 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
                 if key in ("cert_no", "cert_fallback"):
                     if explicit_only and key == "cert_fallback":
                         continue
+                    if doc_type == "halal_certificate" and re.fullmatch(r"[A-Z]{1,5}\d+(?:[ \t]+\d+)+", value, re.I):
+                        cert_candidates.append((key != "cert_no", index, re.sub(r"\s+", "", value)))
+                        continue
                     # 명시 인증번호 라벨의 값은 원문 후보로 보존한다. 형식 판정은 별도다.
                     if key == "cert_no" and re.fullmatch(r"[+\d][\d ()/_.-]*|\(\d[\d ()/_.-]*", value):
                         cert_candidates.append((False, index, value))
@@ -2999,9 +3134,17 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
         if cert_candidates:
             fields["cert_no"] = min(cert_candidates)[2]
         if "issuer" not in fields and doc_type == "halal_certificate":
-            issuer = re.search(r"\b(?:BPJPH|MUI|JAKIM|KMF|KHA)\b", text, re.I)
+            issuer = re.search(r"\b(?:BPJPH|MUI|JAKIM|KMF|KHA|HFA)\b", text, re.I)
             if issuer:
                 fields["issuer"] = issuer[0].upper()
+        if doc_type == "halal_certificate":
+            fields.pop("expiry_date", None)
+            if dates := _certificate_expiry_evidence(text):
+                fields["expiry_date"] = min(item["value"] for item in dates)
+            if number := _BPJPH_NUMBER.search(text):
+                fields["cert_no"] = number[1].upper()
+            if _BPJPH_ISSUER.search(text):
+                fields["issuer"] = "BPJPH"
         if doc_type == "quality_cert":
             cert_type = re.search(r"\b(?:HACCP|ISO\s*\d+|GMP|FSSC\s*\d*)\b", text, re.I)
             if cert_type:
@@ -3278,7 +3421,7 @@ def _evidence_quote_in_source(quote, value, source_text, field=None):
     return False
 
 
-def _checked_fields(values, evidence, rules, text, source="ai", conflicts=()):
+def _checked_fields(values, evidence, rules, text, source="ai", conflicts=(), doc_type=None):
     fields, meta = {}, {}
     source_text = normalized_text(text)
     for key, value in values.items():
@@ -3290,7 +3433,7 @@ def _checked_fields(values, evidence, rules, text, source="ai", conflicts=()):
         quote = evidence.get(key)
         quotes = quote if isinstance(quote, list) else [quote] if isinstance(quote, str) else []
         quote_ok = bool(quotes) and all(_evidence_quote_in_source(q, value, source_text, field=key) for q in quotes)
-        grounded = _field_value_grounded(key, value, text)
+        grounded = _field_value_grounded(key, value, text, doc_type=doc_type)
         # Evidence의 구절 안에도 값이 있어야 엉뚱한 인용으로 검산을 우회하지 못한다.
         if quote_ok and isinstance(value, bool):
             quote_ok = _boolean_supported(key, value, "\n".join(quotes))
@@ -3299,7 +3442,7 @@ def _checked_fields(values, evidence, rules, text, source="ai", conflicts=()):
             items = value if isinstance(value, list) else [value]
             quote_ok = all(normalized_text(item) in normalized_text(quote_text) for item in items)
             if not quote_ok:
-                quote_ok = _field_value_grounded(key, value, quote_text)
+                quote_ok = _field_value_grounded(key, value, quote_text, doc_type=doc_type)
         suspect = suspect_value(key, value)
         role_ok = not (key in ("phone", "factory_phone") and issuer_phone(value, text))
         agreement = None if key not in rules or rules[key] in (None, "", []) else (
@@ -3369,7 +3512,7 @@ def _mark_fallback(result, text):
     if values and "_field_meta" not in values:
         # 기존 구조 표/측정값은 보존하고 사람이 확인할 출처를 함께 기록한다.
         meta = {k: {"source": "fallback", "review": True, "accepted": True,
-                    "evidence": None, "checks": {"in_source": _field_value_grounded(k, v, text)},
+                    "evidence": None, "checks": {"in_source": _field_value_grounded(k, v, text, doc_type=result.get("doc_type"))},
                     "reasons": ["ai_unavailable"]} for k, v in values.items()
                 if not k.startswith("_") and k not in ("measurements", "measurements_meta") and v is not None}
         if meta:
@@ -3447,7 +3590,7 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
     if failure:
         values, evidence, confidence = rules, {}, .65 if rules else 0.0
     fields = _checked_fields(values, evidence, rules, text,
-                             source="fallback" if failure else "ai", conflicts=conflicts)
+                             source="fallback" if failure else "ai", conflicts=conflicts, doc_type=selected)
     if provider != "openai" and len(text) > input_limit(provider, stage):
         _record_truncation(fields, "llm_input", input_limit(provider, stage), len(text))
         _scan_tail(fields, text)
@@ -3482,6 +3625,17 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
 
 def _form_or_photo(name, text):
     from .application_form import is_application_form
+    from .manufacturing_report import parse as parse_report
+    report = parse_report(text)
+    if report:
+        fields = {"_manufacturing_report": report,
+                  "material_names": list(dict.fromkeys(item["name"] for item in report["ingredients"])),
+                  "_sources": {"material_names": "structural"},
+                  "_classification": {"source": "structural", "review": not report["composition_read"],
+                                      "rule_type": "coa_msds"}}
+        _measurement_fields(fields, text)
+        return {"doc_type": "coa_msds", "confidence": .95, "decided_by": "structural",
+                "fields": fields, "field_sources": fields["_sources"]}
     if "[제품목록]" in (text or "") and "[전성분표]" not in text and MATRIX_MARK not in text:
         names = list(dict.fromkeys(n.strip() for n in re.findall(r"\[제품/시트:\s*([^\]]+)\]", text) if n.strip()))
         if names:
@@ -3730,7 +3884,7 @@ def _text_value_key(value):
     return normalized_text(value)
 
 
-def _field_value_grounded(key, value, text):
+def _field_value_grounded(key, value, text, *, doc_type=None):
     """의미 타입·역할·일반 표기 정규화. 파생값도 원문 근거를 생략하지 않는다."""
     if not _field_type_ok(key, value):
         return False
@@ -3740,12 +3894,16 @@ def _field_value_grounded(key, value, text):
         return autofill_value_in_text(key, value, text)
     if key in _BOOLEAN_FIELDS:
         return _boolean_supported(key, True, text) if value else not _boolean_supported(key, True, text)
+    if doc_type == "halal_certificate" and key == "issuer" and value == "BPJPH" and _BPJPH_ISSUER.search(text):
+        return True
     if key.endswith("_date"):
         from datetime import datetime
         try:
             wanted = datetime.strptime(value, "%Y-%m-%d").date()
         except (TypeError, ValueError):
             return False
+        if doc_type == "halal_certificate" and key == "expiry_date" and _CERT_EXPIRY_LABEL.search(text):
+            return any(item["value"] == value for item in _certificate_expiry_evidence(text))
         date_labels = {
             "expiry_date": r"expiry|expiration|valid\s+(?:until|to)|berlaku|만료|유효\s*기간",
             "issue_date": r"issu(?:e|ed)(?:\s+date|\s+on)?|tanggal\s+terbit|발행일|발급일",
@@ -3892,7 +4050,7 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
                         and normalized_text(value) == normalized_text(form_rules[key])
                         and field_format_ok(key, value))
         else:
-            grounded = _field_value_grounded(key, value, text)
+            grounded = _field_value_grounded(key, value, text, doc_type=doc_type)
         if not grounded and not any(x["field"] == key for x in issues):
             issues.append({"field": key, "code": "ungrounded_value", "issue": "원문 값·역할·형식 대조 불일치"})
     for key, value in (fields or {}).get("_rejected_identifiers", {}).items():

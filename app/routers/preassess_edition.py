@@ -364,8 +364,18 @@ def _intake_sources(db, c, docs):
     docs, duplicates = _unique_documents(docs)
     document_ids = {d.document_id for d in docs}
     aggregate = _m.aggregate_document_fields(docs)
+    for doc in docs:
+        for product in _report_products(doc, c.company_name):
+            if product not in aggregate["products"]:
+                aggregate["products"].append(product)
     pending = [dict(item) for item in _m._pending_extractions(db, c.case_id)
                if item.get("kind") == "material_names" and item.get("document_id") in document_ids]
+    report_ids = {d.document_id for d in docs if d.doc_type == "coa_msds" and
+                  (d.fields or {}).get("_manufacturing_report")}
+    for item in pending:
+        if item.get("document_id") in report_ids and item.get("suspect") == "non_material_document":
+            item.pop("suspect", None)
+            item.pop("suspect_reason", None)
     # Also retain raw candidates if a legacy dismissal hid them from pending_extractions.
     known = {(p.get("document_id"), p.get("value")) for p in pending}
     for doc in docs:
@@ -474,6 +484,21 @@ def _build_draft(db, c, docs, *, sources=None):
                       "text_by_lang": {lang: _m._problem_document_explanation(issue, lang)
                                        for lang in ("ko", "en", "id")}}
             doc_issues.append(reason)
+        text = doc.text_full or doc.text_excerpt or ""
+        if doc.doc_type == "halal_certificate" and _m.intake.bpjph_no_expiry_format(text, doc.fields):
+            reasons.append({**_ground("documents", "CERT_NO_EXPIRY_BPJPH", "certificate_no_expiry_bpjph"),
+                            "document_id": doc.document_id, "filename": doc.filename,
+                            "blocking": False, "severity": "info",
+                            "evidence": (doc.fields or {}).get("_certificate_validity")})
+        report = (doc.fields or {}).get("_manufacturing_report")
+        if report:
+            info = {**_ground("documents", "MANUFACTURING_REPORT", "manufacturing_report_evidence"),
+                    "document_id": doc.document_id, "filename": doc.filename,
+                    "evidence": report, "blocking": False, "severity": "info"}
+            reasons.append(info)
+            if not report.get("composition_read"):
+                doc_issues.append({**_ground("documents", "MANUFACTURING_COMPOSITION_UNREAD", "manufacturing_composition_unread"),
+                                   "document_id": doc.document_id, "filename": doc.filename})
     reasons.extend(doc_issues)
     registration_missing = not any(d.doc_type == "nib_business_license" for d in docs)
     if registration_missing:
@@ -549,7 +574,12 @@ def _intake_lang(lang=None):
     return lang if lang in ("ko", "en", "id") else "ko"
 
 
-def _document_data(doc, lang, duplicate_of=None):
+def _report_products(doc, company_name):
+    from ..manufacturing_report import owned_products
+    return owned_products((doc.fields or {}).get("_manufacturing_report"), company_name, _m.intake.company_key)
+
+
+def _document_data(doc, lang, duplicate_of=None, *, company_name=None):
     """One reading status for the checklist, file list, receipt and email."""
     tr = _dictionary()[_intake_lang(lang)]
     status = attachment_status(doc.filename)
@@ -572,24 +602,45 @@ def _document_data(doc, lang, duplicate_of=None):
     return {"document_id": doc.document_id, "filename": doc.filename, "doc_type": doc.doc_type,
             "label": _doc_label(doc.doc_type, _intake_lang(lang)) or tr["other"],
             "status": status, "status_label": tr[label_key],
-            "auxiliary_doc_types": ["product_list"] if any(f.get("products") for f in (doc.fields or {}).get("_sheet_forms", [])
-                                                            if f.get("form") in (3, 4)) else [],
+            "auxiliary_doc_types": ["product_list"] if (_report_products(doc, company_name) or
+                any(f.get("products") for f in (doc.fields or {}).get("_sheet_forms", []) if f.get("form") in (3, 4))) else [],
             **({"duplicate_of": duplicate_of} if duplicate_of else {})}
 
 
 def _intake_check(db, c, lang, *, sources=None):
-    """Public receipt facts only. Never consume draft/halal/measurement verdicts."""
+    """Public receipt facts only, including certificate expiry/invalidity, never halal judgments."""
     lang = _intake_lang(lang)
     tr = _dictionary()[lang]
     sources = sources or _intake_sources(db, c, _documents(db, c.case_id))
     docs, actions = sources["docs"], []
-    document_rows = [_document_data(doc, lang, sources.get("duplicates", {}).get(doc.document_id))
+    document_rows = [_document_data(doc, lang, sources.get("duplicates", {}).get(doc.document_id), company_name=c.company_name)
                      for doc in sources.get("all_docs", docs)]
     for row in document_rows:
         status = row["status"]
         if status in ("unreadable", "unsupported"):
             actions.append({"code": "document_" + status, "document_id": row["document_id"],
                             "text": tr["intake_action_" + status].format(filename=row["filename"])})
+    from ..cert_verify import certificate_evidence_issues
+    renewals = {"expired": [], "invalid_status": []}
+    for doc in docs:
+        fields, text = doc.fields or {}, doc.text_full or doc.text_excerpt or ""
+        if doc.doc_type != "halal_certificate" and not ((fields.get("_cert_not_valid") or
+                _m.intake.certificate_invalid_marker(doc.filename, text)) and
+                re.search(r"halal|할랄", doc.filename + "\n" + text, re.I)):
+            continue
+        issues = certificate_evidence_issues({"doc_type": doc.doc_type, "fields": fields,
+                                             "text": text, "filename": doc.filename})
+        reason = "invalid_status" if "invalid_status" in issues else "expired" if "expired" in issues else None
+        if reason:
+            number = fields.get("cert_no")
+            if not isinstance(number, str) or not number.strip():
+                number = _m.intake._deterministic_fields("halal_certificate", text).get("cert_no")
+            renewals[reason].append({"document_id": doc.document_id, "filename": doc.filename, "cert_no": number})
+    for reason, certificates in renewals.items():
+        if certificates:
+            names = ", ".join(row["filename"] + (" / " + row["cert_no"] if row["cert_no"] else "") for row in certificates)
+            actions.append({"code": "certificate_renewal", "reason": reason, "documents": certificates,
+                            "text": tr["intake_action_certificate_" + reason].format(names=names)})
     company = {"filled": [], "empty": []}
     # Report only persisted applicant fields, never unaccepted supplier/extraction candidates.
     for key in ("company_name", "nib", "responsible_person", "email", "phone", "office_phone", "address",
@@ -634,7 +685,7 @@ def _intake_check(db, c, lang, *, sources=None):
         actions.append({"code": "material_evidence", "evidence_type": "origin_declaration",
             "text": tr["intake_action_packaging_origin"].format(names=", ".join(dict.fromkeys(packaging_needed)))})
     uploaded = {d.doc_type for d in docs}
-    uploaded.update(kind for d in docs for kind in _document_data(d, lang)["auxiliary_doc_types"])
+    uploaded.update(kind for d in docs for kind in _document_data(d, lang, company_name=c.company_name)["auxiliary_doc_types"])
     missing = [{"doc_type": kind, "label": _doc_label(kind, lang)}
                for kind in _required_doc_types(c) if kind not in uploaded]
     actions = [{"code": "missing_document", "doc_type": row["doc_type"],

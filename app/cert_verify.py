@@ -62,7 +62,7 @@ def _is_halal_cert(doc):
 
 def certificate_evidence_issues(doc, today=None, *, check_expiry=True):
     """추출 필드의 존재와 증빙 적격성을 구분하는 공통 판정(승격·문서 안내)."""
-    from .intake import certificate_invalid_marker, _deterministic_fields
+    from .intake import certificate_invalid_marker, _deterministic_fields, bpjph_no_expiry_format
     fields = doc.get("fields") or {}
     text = doc.get("text_full") or doc.get("text") or doc.get("text_excerpt") or ""
     # 번호는 전문의 명시 라벨로 확인하되 무효 표시는 모든 제공 문맥에서 찾는다.
@@ -89,7 +89,8 @@ def certificate_evidence_issues(doc, today=None, *, check_expiry=True):
     if check_expiry and (_is_halal_cert(doc) or fields.get("expiry_date")):
         expiry = _expiry_of(doc)
         if expiry is None:
-            issues.append("expiry_unknown")
+            if not (_is_halal_cert(doc) and bpjph_no_expiry_format(text, fields)):
+                issues.append("expiry_unknown")
         elif expiry < (today or date.today()):
             issues.append("expired")
     return issues
