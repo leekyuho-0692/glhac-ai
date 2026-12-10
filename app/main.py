@@ -269,7 +269,7 @@ _RL_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _RL_WRITE_HITS = {}   # actor_key -> [timestamps] (인메모리·단일프로세스)
 _RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract"}
 
-# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 20MiB 원본의
+# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 업로드 상한 원본의
 # base64 팽창과 JSON/data-URL 여유를 허용하고, 일반 공개 인증 요청은 64KiB로 제한한다.
 _PUBLIC_BODY_MAX_BYTES = 64 * 1024
 _PUBLIC_UPLOAD_BODY_MAX_BYTES = (intake.UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
@@ -474,7 +474,7 @@ def _sandboxed_path(raw_path: str) -> str:
 
 
 # 문서 P0(§9.3): 업로드 검증 — 크기·확장자 allowlist·매직바이트 sniff
-_UPLOAD_MAX_BYTES = intake.UPLOAD_MAX_BYTES  # 20MB (SRS NFR-05) — 원본 보관 상한과 같은 상수
+_UPLOAD_MAX_BYTES = intake.UPLOAD_MAX_BYTES  # 기본 20MB (SRS NFR-05) — 원본 보관 상한과 같은 상수
 _UPLOAD_EXT_ALLOW = intake.UPLOAD_EXT_ALLOW
 
 
@@ -1730,9 +1730,9 @@ PROBLEM_DOC_MSG = {
         "id": ("Jenis dokumen atau informasi identitas utama perlu diperiksa dengan sumber ({fields}).", "Petugas akan memeriksanya — perusahaan tidak perlu melakukan tindakan."),
     },
     "ORIGINAL_NOT_STORED": {
-        "ko": ("원본 파일이 저장되지 않았습니다.", "원본을 다운로드하거나 재처리할 수 없습니다.", "20MB 이하의 원본 파일로 다시 올려 주세요."),
-        "en": ("The original file was not stored.", "It cannot be downloaded or reprocessed.", "Upload the original file again, no larger than 20 MB."),
-        "id": ("Berkas asli tidak tersimpan.", "Berkas tidak dapat diunduh atau diproses ulang.", "Unggah ulang berkas asli berukuran maksimal 20 MB."),
+        "ko": ("원본 파일이 저장되지 않았습니다.", "원본을 다운로드하거나 재처리할 수 없습니다.", f"{_UPLOAD_MAX_BYTES // (1024 * 1024)}MB 이하의 원본 파일로 다시 올려 주세요."),
+        "en": ("The original file was not stored.", "It cannot be downloaded or reprocessed.", f"Upload the original file again, no larger than {_UPLOAD_MAX_BYTES // (1024 * 1024)} MB."),
+        "id": ("Berkas asli tidak tersimpan.", "Berkas tidak dapat diunduh atau diproses ulang.", f"Unggah ulang berkas asli berukuran maksimal {_UPLOAD_MAX_BYTES // (1024 * 1024)} MB."),
     },
     "PORK_DNA_UNCLEAR": {
         "ko": ("이 문서의 돼지 DNA 검사 결과는 추가 확인이 필요합니다.", "현재 결과만으로는 돼지 유래 성분의 검출 여부를 확정할 수 없습니다.", "검출 여부와 시험법이 명확한 성적서를 올리거나 시험기관에 확인해 주세요."),
@@ -9262,7 +9262,7 @@ def intake_zip_ep(case_id: str, body: schemas.ZipIntakeReq,
     b64_str = body.zip_b64.split(",")[-1]
     if len(b64_str) > _UPLOAD_MAX_BYTES * 4 // 3 + 4:  # base64는 raw보다 ~33% 큼(패딩 포함)
         raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
-                                  "message": "파일이 너무 큽니다 (최대 20MB)"})
+                                  "message": f"파일이 너무 큽니다 (최대 {_UPLOAD_MAX_BYTES // (1024 * 1024)}MB)"})
     raw = base64.b64decode(b64_str)
     # ZIP 파일 검증
     from .intake import intake_zip, ArchiveError
@@ -9380,7 +9380,7 @@ def intake_zip_stream_ep(case_id: str, body: schemas.ZipIntakeReq,
     base_case = case_snapshot(c) if db is not None else None
     if len(_b64) > _UPLOAD_MAX_BYTES * 4 // 3 + 4:   # base64 는 원본보다 ~33% 크다
         raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
-                                  "message": "파일이 너무 큽니다 (최대 20MB)"})
+                                  "message": f"파일이 너무 큽니다 (최대 {_UPLOAD_MAX_BYTES // (1024 * 1024)}MB)"})
     raw = base64.b64decode(_b64)
     # 압축을 못 여는 건 서버 잘못이 아니라 입력 문제다 — 스트림 시작 전에 422로 돌려준다.
     # 예전에는 생성기 안에서 BadZipFile 이 터져 500이 났고, 화면은 그걸 '완료'로 표시했다.

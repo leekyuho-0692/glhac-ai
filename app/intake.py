@@ -31,9 +31,21 @@ PDF_LOCK = threading.RLock()
 _ARCHIVE_CONTROL = ContextVar("archive_control", default=(None, None))
 _INTAKE_TOTAL_DEADLINE = ContextVar("intake_total_deadline", default=None)
 
+def _upload_max_bytes():
+    value = os.environ.get("GLHAC_UPLOAD_MAX_MB", "20")
+    try:
+        mb = int(value)
+        if not 1 <= mb <= 1024:
+            raise ValueError
+    except ValueError:
+        log.warning("Invalid GLHAC_UPLOAD_MAX_MB=%r; expected an integer from 1 to 1024, using 20MB", value)
+        mb = 20
+    return mb * 1024 * 1024
+
+
+# 기본 20MB (SRS NFR-05). 검증·요청 본문·원본 보관이 기동 시 같은 상수를 사용한다.
+UPLOAD_MAX_BYTES = _upload_max_bytes()
 # ZIP 추출 상한 — 압축폭탄 방어
-# 업로드 1건 상한 20MB (SRS NFR-05) — main.py 의 _UPLOAD_MAX_BYTES 와 원본 보관(content_b64) 상한이 같은 상수를 쓴다.
-UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 PDF_MAX_PAGES = 40          # PDF OCR/LLM 최대 처리 쪽수(native text 사전 스캔은 전체)
 PDF_MAX_TEXT_CHARS = 200000  # PDF 추출 텍스트 상한(20만 자)
 PDF_MAX_RENDER_PIXELS = 100_000_000
@@ -4430,7 +4442,7 @@ def _intake_document_result(name, raw, text, _lines, cl):
         fields["_sources"] = cl["field_sources"]
     if cl.get("llm_error"):
         fields["_llm_error"] = cl["llm_error"]
-    # content_b64는 업로드 상한과 같은 값으로 제한 (20MB)
+    # 별도 원본 파일 저장소가 없으므로 큰 파일도 DB 인라인 보관을 유지한다.
     # main.py 의 _UPLOAD_MAX_BYTES 와 같은 상수(UPLOAD_MAX_BYTES)를 공유한다 (SRS NFR-05)
     d = {"filename": os.path.basename(name), "doc_type": cl["doc_type"],
          "ocr_lines": _lines or None,

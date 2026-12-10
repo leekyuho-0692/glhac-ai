@@ -6,7 +6,11 @@
     lang: localStorage.getItem('pe.lang'), signup: false, cases: [], selected: null, filter: '',
     uploads: [], uploadTask: null, submitting: false, controller: new AbortController(), editor: null,
     loading: false};
-  const t = key => (state.dictionary[state.lang] || {})[key] || key;
+  const uploadMaxMb = () => {
+    const mb = state.config.upload_max_mb;
+    return Number.isInteger(mb) && mb >= 1 && mb <= 1024 ? mb : 20;
+  };
+  const t = key => ((state.dictionary[state.lang] || {})[key] || key).replace(/\{mb\}/g, String(uploadMaxMb()));
   const companyName = c => c.company_name_pending ? t('company_pending') : c.company_name || t('company_pending');
   const detailPath = id => '/pe/cases/' + encodeURIComponent(id) + '?lang=' + state.lang;
   const locked = () => !!state.uploadTask || state.submitting || state.loading;
@@ -40,6 +44,7 @@
       SECTIONS_NOT_OK: 'sections_not_ok', ALREADY_FINALIZED: 'already_finalized',
       DRAFT_OUTDATED: 'stale_draft', NO_DOCUMENTS: 'no_files', TIMEOUT: 'timeout',
       UPLOAD_FAILED: 'upload_failed', TOO_LARGE: 'too_large', ARCHIVE_INCOMPLETE: 'archive_incomplete',
+      UPLOAD_TOO_LARGE: 'too_large', ZIP_TOO_LARGE: 'too_large',
       SESSION_EXPIRED: 'session_expired', NETWORK: 'network'}[error.code];
     message(key ? t(key) : t('error') + (error.message ? ' ' + error.message : ''));
   }
@@ -361,7 +366,7 @@
     const cid = encodeURIComponent(state.selected.case_id);
     for (const item of items) {
       try {
-        if (item.file.size > 20 * 1024 * 1024) throw codeError('TOO_LARGE');
+        if (item.file.size > uploadMaxMb() * 1024 * 1024) throw codeError('TOO_LARGE');
         updateUpload(item, 'uploading', 0);
         const b64 = await fileBase64(item.file), archive = /\.(zip|rar|7z)$/i.test(item.file.name);
         await xhrUpload('/cases/' + cid + (archive ? '/intake-zip-stream' : '/documents'), archive ? {zip_b64: b64} :

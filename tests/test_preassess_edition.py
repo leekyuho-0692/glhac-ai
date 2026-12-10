@@ -121,7 +121,7 @@ def test_config_static_auth_personal_and_redirects(client, actors, monkeypatch):
     assert cfg.pop("timezone") == "Asia/Seoul"
     assert cfg.pop("doc_types") == {lang: m._intake_doc_names(lang) for lang in ("ko", "en", "id")}
     assert cfg == {"edition": "preassess", "org_name": "Halal Pre-Assessment", "logo_url": None,
-                   "default_lang": "ko", "reviewer_configured": True}
+                   "default_lang": "ko", "reviewer_configured": True, "upload_max_mb": 20}
     monkeypatch.setenv("GLHAC_PE_ORG_NAME", "Agency")
     monkeypatch.setenv("GLHAC_PE_DEFAULT_LANG", "id")
     assert client.get("/pe/config").json()["default_lang"] == "id"
@@ -129,6 +129,119 @@ def test_config_static_auth_personal_and_redirects(client, actors, monkeypatch):
         assert client.get(path, follow_redirects=False).headers["location"] == "/pre/"
     for path in ("/pre/", "/pre/app.js", "/pre/i18n.json", "/health", "/auth/me", "/notifications", "/me/profile"):
         assert client.get(path, headers=actors["applicant"]["headers"]).status_code == 200, path
+
+
+@pytest.mark.parametrize("value, expected", [(None, 20), ("1", 1), ("200", 200), ("1024", 1024),
+    ("", 20), (" ", 20), ("abc", 20), ("20.5", 20), ("1e2", 20), ("0", 20), ("-1", 20), ("1025", 20)])
+def test_upload_limit_setting_validation(monkeypatch, caplog, value, expected):
+    if value is None:
+        monkeypatch.delenv("GLHAC_UPLOAD_MAX_MB", raising=False)
+    else:
+        monkeypatch.setenv("GLHAC_UPLOAD_MAX_MB", value)
+    assert m.intake._upload_max_bytes() == expected * 1024 * 1024
+    invalid = value not in (None, "1", "200", "1024")
+    assert ("Invalid GLHAC_UPLOAD_MAX_MB" in caplog.text) is invalid
+    if invalid:
+        assert any(record.levelname == "WARNING" and "using 20MB" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize("value, expected", [(None, 20), ("200", 200)])
+def test_upload_limit_bootstrap_and_original_roundtrip(tmp_path, value, expected):
+    """Import in a fresh process: function defaults and all derived constants must agree."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    env = {**os.environ, "GLHAC_DB_URL": "sqlite:///" + str(tmp_path / "upload.db"),
+           "GLHAC_EDITION": "preassess", "GLHAC_PE_REVIEWER": "admin", "GLHAC_RATE_LIMIT_PER_MIN": "0",
+           "GLHAC_AUTOPARSE": "0", "GLHAC_DOC_VERIFY": "0", "GLHAC_ENCRYPTION": "1"}
+    if value is None:
+        env.pop("GLHAC_UPLOAD_MAX_MB", None)
+    else:
+        env["GLHAC_UPLOAD_MAX_MB"] = value
+    result = subprocess.run([sys.executable, "-c", textwrap.dedent('''
+        import base64
+        import io
+        import sys
+        import zipfile
+        import fitz
+        import pytest
+        from fastapi.testclient import TestClient
+        from app import main as m, intake, models, schemas
+        from app.db import SessionLocal
+
+        mb = 1024 * 1024
+        expected = int(sys.argv[1])
+        assert intake.UPLOAD_MAX_BYTES == m._UPLOAD_MAX_BYTES == expected * mb
+        assert m._PUBLIC_UPLOAD_BODY_MAX_BYTES == (expected * mb + 2) // 3 * 4 + 64 * 1024
+        # Only the AI result is stubbed; PDF/ZIP validation, storage and download are real.
+        intake.classify = lambda *a, **kw: {"doc_type": "other", "confidence": .9, "fields": {}}
+        with TestClient(m.app) as client:
+            assert client.get("/pe/config").json()["upload_max_mb"] == expected
+            with SessionLocal() as db:
+                db.add(models.Org(org_id="upload-limit-org", name="Upload limit"))
+                applicant = models.User(username="upload-limit-user", role="applicant", org_id="upload-limit-org",
+                                        password_hash=m.auth.hash_pw("test-pass-123"))
+                db.add(applicant); db.commit()
+                headers = {"Authorization": "Bearer " + m.auth.make_token(applicant)}
+                user = {"uid": applicant.user_id, "role": "applicant", "org_id": applicant.org_id}
+            response = client.post("/pe/cases", headers=headers, json={"company_name": "Upload limit"})
+            assert response.status_code == 200, response.text
+            cid = response.json()["case_id"]
+            with fitz.open() as pdf:
+                pdf.new_page().insert_text((50, 50), "Original evidence retained in full")
+                raw = pdf.tobytes()
+            raw = raw.ljust((20 if expected == 20 else 25) * mb, b" ")
+            b64 = base64.b64encode(raw).decode()
+            response = client.post(f"/cases/{cid}/documents", headers=headers,
+                                   json={"filename": "large.pdf", "file_b64": b64})
+            assert response.status_code == 200, response.text
+            did = response.json()["document_id"]
+            with SessionLocal() as db:
+                assert db.get(models.DocumentAsset, did).content_b64 == b64
+            assert client.get(f"/documents/{did}/file", headers=headers).content == raw
+            parsed = intake._intake_document_result("large.pdf", raw, "", [],
+                     {"doc_type": "other", "fields": {"_ocr_error": "TIMEOUT"}})
+            assert parsed["content_b64"] == b64
+            del parsed
+            if expected == 200:
+                # A distinct original avoids the existing content-hash deduplication.
+                raw = raw[:-1] + bytes([10])
+                b64 = base64.b64encode(raw).decode()
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
+                    z.writestr("archived.pdf", raw)
+                response = client.post(f"/cases/{cid}/intake-zip-stream", headers=headers,
+                                       json={"zip_b64": base64.b64encode(archive.getvalue()).decode()})
+                assert response.status_code == 200 and '"type": "result"' in response.text, response.text
+                with SessionLocal() as db:
+                    stored = db.query(models.DocumentAsset).filter_by(case_id=cid, filename="archived.pdf").one()
+                    assert stored.content_b64 == b64
+                    archived_id = stored.document_id
+                assert client.get(f"/documents/{archived_id}/file", headers=headers).content == raw
+                archive.close()
+            del raw, b64, response
+            # Invoke the actual upload handlers to avoid extra HTTP copies of a 201MB payload.
+            oversized = base64.b64encode(b"x" * ((25 if expected == 20 else 201) * mb)).decode()
+            with SessionLocal() as db:
+                before = db.query(models.DocumentAsset).filter_by(case_id=cid).count()
+                with pytest.raises(m.HTTPException) as error:
+                    m.upload_case_document(cid, {"filename": "too-large.pdf", "file_b64": oversized}, user=user, db=db)
+                assert error.value.status_code == 413
+                assert error.value.detail == {"code": "UPLOAD_TOO_LARGE", "max_bytes": expected * mb}
+                for endpoint in (m.intake_zip_ep, m.intake_zip_stream_ep):
+                    with pytest.raises(m.HTTPException) as error:
+                        endpoint(cid, schemas.ZipIntakeReq(zip_b64=oversized), user=user, db=db)
+                    assert error.value.status_code == 413
+                    assert error.value.detail == {"code": "ZIP_TOO_LARGE", "message": f"파일이 너무 큽니다 (최대 {expected}MB)"}
+                assert db.query(models.DocumentAsset).filter_by(case_id=cid).count() == before
+            response = client.post("/auth/ocr-extract", content=b"{}",
+                                   headers={"Content-Length": str(m._PUBLIC_UPLOAD_BODY_MAX_BYTES + 1)})
+            assert response.status_code == 413
+            assert response.json()["detail"]["max_bytes"] == m._PUBLIC_UPLOAD_BODY_MAX_BYTES
+    '''), str(expected)], env=env, cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("invalid", ["", "missing-account", "consultant", "applicant"])

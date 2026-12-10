@@ -219,6 +219,7 @@ def _settings(db):
             "logo_url": os.environ.get("GLHAC_PE_LOGO_URL") or None,
             "default_lang": lang if lang in ("ko", "en", "id") else "ko",
             "timezone": _report_zone().key,
+            "upload_max_mb": _m.intake.UPLOAD_MAX_BYTES // (1024 * 1024),
             "doc_types": {lang: _doc_labels(lang) for lang in ("ko", "en", "id")},
             "reviewer_configured": _reviewer(db) is not None}
 

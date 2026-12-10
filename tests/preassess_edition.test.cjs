@@ -77,7 +77,7 @@ test('real renderer uses text nodes and no HTML or inline event sinks', () => {
 
 // Run the actual SPA against a minimal DOM and controlled transport. No browser
 // installation is required in CI; async upload/analysis boundaries stay explicit.
-async function appHarness(role = 'applicant', lang = 'en') {
+async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20) {
   const vm = require('node:vm');
   class Element {
     constructor(tag) {this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this._text = ''; this.classList = {add() {}, remove() {}};}
@@ -110,7 +110,7 @@ async function appHarness(role = 'applicant', lang = 'en') {
   const fetch = async (url, options = {}) => {
     calls.push({url, method: options.method, body: options.body ? JSON.parse(options.body) : null});
     let data;
-    if (url === '/pe/config') data = {org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
+    if (url === '/pe/config') data = {upload_max_mb: uploadMaxMb, org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
     else if (url === '/pre/i18n.json') data = dict;
     else if (url === '/auth/me') data = {role, username: 'test'};
     else if (url === '/auth/register') data = {role: 'applicant', username: 'new-company', token: 'new-token'};
@@ -164,6 +164,39 @@ async function appHarness(role = 'applicant', lang = 'en') {
       model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+for (const lang of ['ko', 'en', 'id']) {
+  for (const mb of [20, 200]) {
+    test(`real ${lang} uploads and messages follow the ${mb}MB server limit`, async () => {
+      const app = await appHarness('applicant', lang, mb); await app.click(app.company);
+      assert.ok(app.get('main').textContent.includes(dict[lang].formats.replace('{mb}', mb)));
+      assert.ok(!app.get('main').textContent.includes('{mb}'));
+      const input = app.all().find(n => n.type === 'file');
+      input.files = [{name: 'allowed.pdf', size: (mb === 20 ? 20 : 25) * 1024 * 1024},
+        {name: 'too-large.pdf', size: (mb === 20 ? 25 : 201) * 1024 * 1024},
+        {name: 'boundary.zip', size: mb * 1024 * 1024}];
+      await input.fire('change'); await tick();
+      assert.equal(app.xhrs.length, 1);
+      assert.equal(app.xhrs[0].body.filename, 'allowed.pdf');
+      app.xhrs[0].finish(); await tick();
+      assert.equal(app.xhrs.length, 2);
+      assert.equal(app.xhrs[1].url, '/cases/case1/intake-zip-stream');
+      app.xhrs[1].finish(); await tick();
+      assert.equal(app.get('message').textContent, dict[lang].too_large.replace('{mb}', mb));
+      assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].retry));
+    });
+  }
+  test(`real ${lang} server size errors use the configured limit`, async () => {
+    for (const code of ['UPLOAD_TOO_LARGE', 'ZIP_TOO_LARGE']) {
+      const app = await appHarness('applicant', lang, 200); await app.click(app.company);
+      const input = app.all().find(n => n.type === 'file');
+      input.files = [{name: 'evidence.pdf', size: 3}]; await input.fire('change'); await tick();
+      app.xhrs[0].status = 413; app.xhrs[0].responseText = JSON.stringify({detail: {code}});
+      app.xhrs[0].onload(); app.xhrs[0].onloadend(); await tick();
+      assert.equal(app.get('message').textContent, dict[lang].too_large.replace('{mb}', 200));
+    }
+  });
+}
 
 for (const lang of ['ko', 'en', 'id']) {
   test(`real ${lang} signup asks only for account, email, password and consent`, async () => {

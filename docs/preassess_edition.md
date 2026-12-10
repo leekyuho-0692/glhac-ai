@@ -6,6 +6,7 @@
 
 ```sh
 GLHAC_EDITION=preassess
+GLHAC_UPLOAD_MAX_MB=200  # 정수 MB(1~1024), 미설정/잘못된 값은 기존 20MB; 변경 후 재시작
 GLHAC_PE_REVIEWER=admin
 # 기존 admin 또는 auditor 계정의 username을 지정한다.
 GLHAC_PE_ORG_NAME="Halal Pre-Assessment"
