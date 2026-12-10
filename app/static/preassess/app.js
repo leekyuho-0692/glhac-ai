@@ -262,11 +262,16 @@
     rows('intake_company', [
       ...check.company.filled.map(row => row.label + ': ' + row.value + ' · ' + t('intake_filled')),
       ...check.company.empty.map(row => row.label + ' · ' + t('intake_empty'))]);
-    rows('intake_registered', check.materials.registered.map(row => row.name + ' · ' + (row.certificate_linked
+    for (const group of check.materials.groups || []) details.append(el('p', t('material_group_' + group.key) + ' · ' + group.count));
+    const groupName = row => row.group ? t('material_group_' + row.group) + ' · ' : '';
+    rows('intake_registered', check.materials.registered.map(row => groupName(row) + row.name + ' · ' + (row.certificate_linked
       ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
-      : t('intake_reason_certificate_missing'))));
+      : row.evidence_request_needed === false ? t('intake_evidence_not_requested') : t('intake_reason_certificate_missing'))));
     rows('intake_confirmation', check.materials.needs_confirmation.map(row =>
-      (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' + row.reasons.join(' · ')));
+      groupName(row) + (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' +
+      (row.certificate_linked ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', ')) + ' · ' : '') +
+      (row.certificate_issuers || []).join(' · ') + (row.reasons.length ? row.reasons.join(' · ') :
+        row.evidence_request_needed === false && !row.certificate_linked ? t('intake_evidence_not_requested') : '')));
     if (check.materials.reviewer_confirmation_count) {
       details.append(el('p', t('intake_reviewer_values').replace('{count}', check.materials.reviewer_confirmation_count)));
     }
@@ -507,7 +512,7 @@
         updateUpload(item, 'uploading', 0);
         const b64 = await fileBase64(item.file), archive = /\.(zip|rar|7z)$/i.test(item.file.name);
         await xhrUpload('/cases/' + cid + (archive ? '/intake-zip-stream' : '/documents'), archive ? {zip_b64: b64} :
-          {filename: item.file.name, file_b64: b64, upload_id: item.id}, item, archive);
+          {filename: item.file.webkitRelativePath || item.file.name, file_b64: b64, upload_id: item.id}, item, archive);
         updateUpload(item, 'uploaded', 100);
       } catch (error) {updateUpload(item, 'failed', item.progress); showError(error);}
     }
@@ -556,7 +561,7 @@
     const c = state.selected, draft = c.draft, card = el('section', null, 'card');
     card.append(el('span', t('ai_draft'), 'badge ai'), el('p', t('draft_hint'), 'muted'),
       el('h2', t('recommendation') + ' · ' + t(draft.recommendation)));
-    const grid = el('div', null, 'grid');
+    const grid = el('div', null, 'grid assessment-grid');
     for (const key of PE.sections) {
       const section = draft.sections[key], part = el('section', null, 'card');
       part.append(el('h3', t(key)), badge(section.verdict));
@@ -564,30 +569,59 @@
       for (const step of section.process_steps || []) list.append(el('li', step));
       part.append(list);
       if (key === 'materials') {
+        part.className = 'card material-section';
         part.append(el('h3', t('material_judgments')));
-        const materials = el('ul'); materials.className = 'material-judgments';
-        for (const material of section.materials || []) {
-          const row = el('li', material.name + ' · ' + (material.needs_confirmation ? t('needs_confirmation') : 'PASS'));
-          for (const reason of material.risk_reasons || []) row.append(el('span', t('risk_' + reason), 'badge'));
-          for (const number of material.certificate_numbers || []) row.append(el('span', number, 'badge'));
-          materials.append(row);
+        const groups = section.material_groups || [{rows: [...(section.materials || []),
+          ...(section.confirmation_needed || []).map(row => ({...row, needs_confirmation: true}))]}];
+        for (const group of groups) {
+          if (group.key) part.append(el('h3', t('material_group_' + group.key) + ' · ' + group.rows.length));
+          const materials = el('ul'); materials.className = 'material-judgments';
+          for (const material of group.rows) {
+            const status = material.status ? t('material_status_' + material.status)
+              : (material.needs_confirmation ? t('needs_confirmation') : 'PASS');
+            const row = el('li', (material.name || material.value) + ' · ' + status);
+            for (const reason of material.risk_reasons || []) row.append(el('span', t('risk_' + reason), 'badge'));
+            for (const number of material.certificate_numbers || []) row.append(el('span', number, 'badge'));
+            for (const cert of material.certificates || []) row.append(el('p', cert.issuer + ' · ' + cert.filename));
+            if ((material.original_names || []).length > 1) row.append(el('p', t('original_names') + ': ' + material.original_names.join(' / ')));
+            const files = [...new Set((material.sources || []).map(source => source.filename))];
+            for (const filename of files) row.append(el('p', filename));
+            if ((material.groups || []).length > 1) row.append(el('p', material.groups.map(g => t('material_group_' + g)).join(' / ')));
+            materials.append(row);
+          }
+          part.append(materials);
         }
-        for (const candidate of section.confirmation_needed || []) {
-          const row = el('li', candidate.value + ' · ' + t('needs_confirmation'));
-          for (const reason of candidate.risk_reasons || []) row.append(el('span', t('risk_' + reason), 'badge'));
-          for (const number of candidate.certificate_numbers || []) row.append(el('span', number, 'badge'));
-          materials.append(row);
-        }
-        part.append(materials);
         if ((section.suspect_candidates || []).length) {
           part.append(el('h3', t('suspect_candidates')));
           const suspects = el('ul'); suspects.className = 'suspect-candidates';
           for (const candidate of section.suspect_candidates) {
             const row = el('li', candidate.value == null || candidate.value === '' ? t('empty_value') : candidate.value);
             row.append(el('span', (state.dictionary[state.lang] || {})['suspect_' + candidate.suspect] || t('needs_confirmation'), 'badge'));
+            if (candidate.filename) row.append(el('p', candidate.filename));
             suspects.append(row);
           }
           part.append(suspects);
+        }
+        for (const [field, title] of [['risk_keywords', 'risk_keywords'], ['negative_declarations', 'negative_declarations']]) {
+          if (!(section[field] || []).length) continue;
+          part.append(el('h3', t(title)));
+          const list = el('ul', null, field);
+          for (const finding of section[field]) {
+            const row = el('li', (finding.name || finding.declaration) + ' · ' + finding.filename);
+            if (finding.disposition) row.append(el('span', t('keyword_' + finding.disposition), 'badge'));
+            for (const evidence of Array.isArray(finding.evidence) ? finding.evidence : [finding.evidence]) {
+              if (evidence) row.append(el('p', evidence));
+            }
+            list.append(row);
+          }
+          part.append(list);
+        }
+        if ((section.other_measurements || []).length) {
+          const details = el('details', null, 'other-measurements');
+          details.append(el('summary', t('other_measurements') + ' · ' + section.other_measurements.length));
+          for (const measurement of section.other_measurements) details.append(el('p',
+            measurement.param_key + ' · ' + (measurement.value == null ? t('empty_value') : measurement.value) + ' ' + (measurement.unit || '')));
+          part.append(details);
         }
       }
       grid.append(part);

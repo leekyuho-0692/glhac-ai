@@ -2194,7 +2194,9 @@ def test_intake_supplement_notice_lists_missing_unreadable_and_suspect_items(cli
     assert any(row["value"] == "Korea" for row in events(cid, "pe.draft")[-1]["sections"]["materials"]["suspect_candidates"])
     mail = intake_mail[0]["text"]
     assert "Korea" not in mail and tr["intake_reason_country"] not in mail
-    assert tr["intake_reason_certificate_missing"] in mail
+    # Water is retained, but its low-risk identity no longer requests a certificate.
+    assert tr["intake_evidence_not_requested"] in mail
+    assert tr["intake_reason_certificate_missing"] not in mail
     assert tr["intake_resubmit"] in mail and "https://example.test/pre/" in mail
     assert pe._doc_labels(lang)["nib_business_license"] in mail
     assert "<script>alert(1)</script>.pdf" in mail  # Literal plain text, never markup.

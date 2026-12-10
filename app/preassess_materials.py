@@ -1,0 +1,324 @@
+"""Read-only material presentation for the pre-assessment edition.
+
+No source candidates, registrations or certification decisions are mutated here.
+Identity aliases are exact substance names, never broad ontology risk concepts.
+"""
+import re
+import unicodedata
+from functools import lru_cache
+
+from . import intake, screening
+
+
+GROUPS = ("product", "packaging", "processing_aid")
+_ALIASES = {
+    "Polyethylene": ("PE", "폴리에틸렌", "에텐 단일중합체", "Ethene homopolymer", "Ethene polymer"),
+    "Titanium dioxide": ("TiO2", "이산화티타늄", "이산화티탄"),
+    "Calcium carbonate": ("CaCO3", "Limestone", "탄산칼슘", "석회석"),
+    "Ethylene bis stearamide (EBS)": ("EBS", "Ethylene bis stearamide", "Ethylene bisstearamide",
+        "N,N'-Ethylenebisstearamide", "N,N′-Ethylenebis(stearamide)", "에틸렌비스스테아라마이드",
+        "에틸렌 비스 스테아르아미드", "에틸렌 비스 스테아라마이드", "N,N'-에틸렌 다이스테아라마이드",
+        "아크라왁스", "아크라왁스 C", "Acrawax", "Acrawax C"),
+    "Butylene Glycol": ("1,3-BG", "1,3-Butylene Glycol", "1,3-Butanediol", "부틸렌글라이콜", "부틸렌글리콜"),
+    "Polyethylene terephthalate (PET)": ("PET", "Polyethylene terephthalate", "Poly(ethylene terephthalate)",
+        "폴리에틸렌테레프탈레이트", "폴리에틸렌 테레프탈레이트", "폴리에틸렌 테레프탈산"),
+    "Ethanol": ("Ethyl alcohol", "에탄올", "에틸알코올", "에틸 알코올"),
+    "Water": ("정제수", "Purified water", "Aqua", "물"),
+    "Sodium chloride": ("소듐클로라이드", "염화나트륨"),
+    "Zinc stearate": ("Zn-St", "스테아르산 아연", "스테아린산아연"),
+    "Calcium stearate": ("칼슘 스테아레이트", "스테아르산 칼슘", "스테아린산칼슘", "칼슘 디스테어산", "Calcium distearate"),
+    "Glycerin": ("Glycerol", "글리세린", "글리세롤"),
+}
+
+
+def _key(name):
+    return intake._norm_key(unicodedata.normalize("NFKC", str(name or "")))
+
+
+_IDENTITIES = {_key(alias): canonical for canonical, aliases in _ALIASES.items() for alias in (canonical, *aliases)}
+
+
+def identity(name):
+    canonical = _IDENTITIES.get(_key(name), str(name or "").strip())
+    bilingual = re.fullmatch(r"(.+?)\s*\((.+)\)", str(name or "").strip(), re.S)
+    if bilingual:
+        left, right = (_IDENTITIES.get(_key(part)) for part in bilingual.groups())
+        if left and left == right:
+            canonical = left
+    return _key(canonical), canonical
+
+
+def source_group(doc):
+    fields = doc.fields or {}
+    # Individual uploads may only retain the basename. Packaging/application
+    # descriptions in parsed fields provide the same explicit usage evidence.
+    context = " ".join(str(v or "") for v in (doc.filename, fields.get("folder"), fields.get("source_path"),
+        fields.get("material_type"), fields.get("category"), fields.get("usage")))
+    # Only labelled usage statements supplement missing archive paths. General
+    # safety paragraphs mention cleaning/packaging even for product ingredients.
+    context += " " + " ".join(re.findall(
+        r"(?:recommended\s*use|identified\s*use|권고\s*용도|제품의\s*용도)\s*[:：]\s*([^\n]+)",
+        doc.text_full or doc.text_excerpt or "", re.I))
+    if re.search(r"제조\s*관련\s*물질|세정|윤활|cleaning|lubricant|machinery", context, re.I):
+        return "processing_aid", "manufacturing_document"
+    if re.search(r"포장|packaging|lid\s*paper|al\s*foil|실린지|syringe|pvdc\s*film", context, re.I):
+        return "packaging", "packaging_document"
+    return "product", "material_document"
+
+
+_SOURCE_CHECK = re.compile(r"collagen|콜라겐|gelatin|젤라틴|stear|스테아|glycer|글리세|\bebs\b|"
+    r"acrawax|아크라왁스|zn[ -]?st|peptone|펩톤|배지|배양|유산균|lacto|ferment|발효|"
+    r"ethanol|ethyl\s*alcohol|\balcohol\b|에탄올|알코올|주정|animal|동물|porcine|pork|돼지|"
+    r"tallow|beef|bovine|blood|혈액|hemoglobin|casein|카제인|enzyme|효소", re.I)
+_SYNTHETIC = {_key(n) for n in (
+    "Polyethylene", "Polyethylene terephthalate (PET)", "Butylene Glycol", "Polypropylene", "PP",
+    "PVC", "PVDC", "Polyvinyl chloride", "Polyvinylidene chloride", "HDPE", "LDPE", "LLDPE",
+    "1-Butene polymer with ethene", "폴리염화비닐", "폴리염화비닐리덴", "MEK", "Methyl ethyl ketone",
+    "Ethyl acetate", "초산에틸", "Aluminium", "Aluminum", "Al foil", "알루미늄", "Lead chromate", "크롬산 연")}
+_PLANTS = re.compile(r"^(?:병풀|레몬|보검선인장|싸리나무껍질|도둑놈의지팡이뿌리|알로에|녹차|"
+    r"알로에베라잎|은행나무잎|참당귀뿌리|코치닐선인장|티트리잎|페퍼민트잎|"
+    r"centella\s+asiatica|citrus\s+limon|aloe(?:\s+barbadensis)?|camellia\s+sinensis)\s*"
+    r"(?:추출물|(?:leaf\s*|fruit\s*|root\s*)?extract)$", re.I)
+
+
+def classify_row(row):
+    names = row["original_names"]
+    if row.get("blocked"):
+        return "needs_confirmation", ["blocked"]
+    if row.get("animal_source") or any(_SOURCE_CHECK.search(n) for n in names):
+        return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
+    if row.get("certificates"):
+        # Receipt linkage is not a validity decision. The label deliberately says linked.
+        return "certificate_linked", ["certificate_document_linked"]
+    canonical = row["name"]
+    if _key(canonical) in _SYNTHETIC or _PLANTS.fullmatch(canonical):
+        return "low_risk", ["synthetic_or_plant"]
+    try:
+        result = screening.screen_merged(canonical)
+        if intake._material_screening_safe(result):
+            return "low_risk", ["low_risk_identity"]
+    except Exception:
+        pass
+    return "needs_confirmation", ["source_check"]
+
+
+def certificate_products(doc):
+    """Exact rows under certificate product headings; filenames are never proof."""
+    text = doc.text_full or doc.text_excerpt or ""
+    fields = doc.fields or {}
+    names, in_products = [], False
+    for line in text.splitlines():
+        line = line.strip()
+        if re.search(r"daftar\s*produk|nama\s*produk\s*/\s*product\s*name|^products?\s*[:：]|"
+                     r"^product\s*name\s*[:：]|^제품명\s*[:：]", line, re.I):
+            in_products = True
+            inline = re.split(r"[:：]", line, maxsplit=1)
+            if len(inline) == 2 and inline[1].strip():
+                names.append(inline[1].strip())
+            continue
+        if in_products and re.match(r"^(?:Hal\s+\d|Page\s+\d|Diterbitkan|Issued\s|KEPALA|REPUBLIK|"
+                                    r"Nomor|Certificate\s*Number|Nama\s*Pelaku|Company|Factory|Alamat)", line, re.I):
+            in_products = False
+        if in_products and line and not re.fullmatch(r"\d+|no\.?|nama\s*produk.*|product\s*name", line, re.I):
+            names.append(re.sub(r"^\d+[.)]?\s+", "", line))
+    # Structured fields still need an exact name in the body (not a filename).
+    for name in intake._product_candidate_names(fields) + intake._normalise_names(fields.get("scope")):
+        if intake._material_in_source(name, text):
+            names.append(name)
+    return list(dict.fromkeys(names))
+
+
+def certificate_facts(doc):
+    fields, text = doc.fields or {}, doc.text_full or doc.text_excerpt or ""
+    if doc.doc_type != "halal_certificate" or fields.get("_cert_not_valid") or fields.get("_counts_as_evidence") is False:
+        return None
+    if intake.certificate_invalid_marker(doc.filename, text):
+        return None
+    deterministic = intake._deterministic_fields("halal_certificate", text) or {}
+    number = fields.get("cert_no") or fields.get("certificate_no") or deterministic.get("cert_no")
+    if not number:
+        # PDF labels and bilingual labels often occupy separate lines.
+        match = re.search(r"(?:Certificate\s+Number|Nomor\s+Sertifikat)\s*\n(?:[^\n]*\n)?"
+                          r"\s*(ID\d{6,}|[A-Z][A-Z0-9./-]*\d[A-Z0-9./-]*)", text, re.I)
+        if match:
+            number = match[1]
+    issuer = fields.get("issuer") or deterministic.get("issuer")
+    if re.search(r"BADAN\s+PENYELENGGARA\s+JAMINAN\s+PRODUK\s+HALAL", text, re.I):
+        issuer = "BPJPH"
+    if not number or not issuer:
+        return None
+    return {"document_id": doc.document_id, "filename": doc.filename, "number": number,
+            "issuer": issuer, "expiry_date": fields.get("expiry_date") or deterministic.get("expiry_date"),
+            "link_basis": "certificate_product_name", "validity": "not_verified"}
+
+
+@lru_cache(maxsize=128)
+def _document_scan(text, ontology_token):
+    """Polling the receipt and draft must not rescan unchanged long MSDS bodies."""
+    scan = screening.screen_text(intake._material_scan_text(text))
+    hits = [h for h in scan["ontology_hits"] if h["status"] == "haram" or h["severity"] == "high"]
+    return scan, {h["uid"]: screening.risk_evidence(text, h["uid"]) for h in hits}
+
+
+def project(sources):
+    """One normalized row per substance, with all names, uses and source records."""
+    docs = sources["docs"]
+    ontology_token = (id(screening._CACHE["by_alias"]), id(screening._CACHE["negated"]))
+    by_doc = {d.document_id: d for d in docs}
+    rows, suspects, findings, declarations = {}, [], [], []
+    raw, seen_raw = [], set()
+    # A numbered bilingual name cell is stronger evidence than a translation
+    # guess. Conflicting pairs stay separate instead of merging transitively.
+    sheet_aliases = {}
+    for doc in docs:
+        for form in (doc.fields or {}).get("_sheet_forms", []):
+            for material in form.get("materials", []):
+                names = material["names"]
+                canonical = next((_IDENTITIES[_key(n)] for n in names if _key(n) in _IDENTITIES), names[0])
+                for name in names:
+                    sheet_aliases.setdefault(_key(name), set()).add(canonical)
+
+    def row_identity(name):
+        aliases = sheet_aliases.get(_key(name), set())
+        return identity(next(iter(aliases)) if len(aliases) == 1 else name)
+
+    def remember(item):
+        value = item.get("value", item.get("name"))
+        key = (item.get("document_id"), value, item.get("material_id"),
+               item.get("reason") == "source_risk", item.get("sheet"), item.get("row"))
+        if key not in seen_raw:
+            seen_raw.add(key)
+            raw.append({**item, "value": value})
+
+    for item in sources["pending"]:
+        remember(item)
+    for doc in docs:
+        fields = doc.fields or {}
+        for name in intake._normalise_names(fields.get("material_names")):
+            remember({"value": name, "document_id": doc.document_id})
+        for item in fields.get("_material_pending") or []:
+            remember({**(item if isinstance(item, dict) else {"value": item}), "document_id": doc.document_id})
+        for item in fields.get("_scope_pending") or []:
+            if item.get("kind") == "material_names":
+                remember({**item, "document_id": doc.document_id})
+        for form in fields.get("_sheet_forms") or []:
+            for material in form.get("materials", []):
+                for name in material["names"]:
+                    remember({"value": name, "document_id": doc.document_id, "sheet": form["sheet"],
+                              "row": material["row"]})
+        text = doc.text_full or doc.text_excerpt or ""
+        can_scan = bool(text and screening._CACHE["by_alias"])
+        scan, evidence = (_document_scan(text, ontology_token) if can_scan else (fields.get("_tail_screening", {}), {}))
+        old_hits = (fields.get("_tail_screening") or {}).get("risk_hits",
+                    (fields.get("_tail_screening") or {}).get("haram_hits", []))
+        current_hits = scan.get("risk_hits", scan.get("haram_hits", []) if not can_scan else
+                                [h for h in scan.get("ontology_hits", [])
+                                 if h["status"] == "haram" or h["severity"] == "high"])
+        current = {h["uid"] for h in current_hits}
+        for hit in [*current_hits, *[h for h in old_hits if h["uid"] not in current]]:
+            missing_context = not can_scan or fields.get("_truncated") or fields.get("_truncations")
+            disposition = ("non_material_document" if doc.doc_type not in intake._MATERIAL_SRC else
+                           "evidence_unavailable" if missing_context and (not can_scan or hit["uid"] not in current) else
+                           "not_reproduced" if hit["uid"] not in current else "risk_keyword")
+            findings.append({**hit, "document_id": doc.document_id, "filename": doc.filename,
+                "evidence": evidence.get(hit["uid"]) or screening.risk_evidence(text, hit["uid"]), "disposition": disposition,
+                "needs_confirmation": disposition in ("risk_keyword", "evidence_unavailable")})
+        declarations.extend({**item, "document_id": doc.document_id, "filename": doc.filename}
+                            for item in scan.get("negated_hits", []))
+
+    for material in sorted(sources["materials"], key=lambda m: (m.name, m.material_id)):
+        remember({"value": material.name, "material_id": material.material_id,
+                  "screen_result": material.screen_result, "screen_status": material.screen_status,
+                  "evidence_provided": bool(material.evidence_provided), "source_known": material.source_known,
+                  "animal_source": material.source == "animal"})
+
+    for item in raw:
+        name = item["value"]
+        doc = by_doc.get(item.get("document_id"))
+        # A tail risk is an ontology concept, not an extracted composition row.
+        if item.get("reason") == "source_risk":
+            if not any(f["name"] == name and f["document_id"] == item.get("document_id") for f in findings):
+                unavailable = not doc or not (doc.text_full or doc.text_excerpt) or (doc.fields or {}).get("_truncated")
+                findings.append({"name": name, "document_id": item.get("document_id"),
+                    "filename": doc.filename if doc else item.get("filename"), "evidence": [],
+                    "disposition": "evidence_unavailable" if unavailable else "not_reproduced",
+                    "needs_confirmation": bool(unavailable)})
+            continue
+        flags = intake._material_suspicion(name)
+        if item.get("suspect"):
+            flags = {**flags, "suspect": item["suspect"], "suspect_reason": item.get("suspect_reason")
+                     or flags.get("suspect_reason") or intake._MATERIAL_SUSPECT_REASONS.get(item["suspect"], "원문 확인 필요")}
+        if doc and doc.doc_type not in intake._MATERIAL_SRC:
+            flags = {"suspect": "non_material_document", "suspect_reason": "원재료 목록이 아닌 문서에서 추출됨"}
+        if flags:
+            suspect = {**item, **flags, "filename": doc.filename if doc else None,
+                       "status": "needs_confirmation", "label": "확인 필요"}
+            if suspect not in suspects:
+                suspects.append(suspect)
+            continue
+        key, canonical = row_identity(name)
+        row = rows.setdefault(key, {"normalized_name": key, "name": canonical, "value": canonical,
+            "document_id": item.get("document_id"),
+            "original_names": [], "sources": [], "groups": [], "material_ids": [], "risk_reasons": [],
+            "registered_assessments": [],
+            "certificate_numbers": [], "certificates": [], "registered": False, "needs_confirmation": True})
+        if name not in row["original_names"]:
+            row["original_names"].append(name)
+        if doc:
+            group, basis = source_group(doc)
+            if group not in row["groups"]:
+                row["groups"].append(group)
+            source = {"document_id": doc.document_id, "filename": doc.filename, "group": group,
+                      "group_reason": basis, "original_name": name,
+                      **{k: item[k] for k in ("sheet", "row") if k in item}}
+            if source not in row["sources"]:
+                row["sources"].append(source)
+        if item.get("material_id"):
+            row["material_ids"].append(item["material_id"])
+            row.update(registered=True, material_id=row["material_ids"][0])
+            row["registered_assessments"].append({k: item.get(k) for k in
+                ("material_id", "value", "screen_result", "screen_status", "evidence_provided", "source_known")})
+            rank = {"PASS": 0, "CLEARED": 0, "BLOCK": 3}
+            if "screen_result" not in row or rank.get(item.get("screen_result"), 2) > rank.get(row["screen_result"], 2):
+                row.update(screen_result=item.get("screen_result"), screen_status=item.get("screen_status"))
+            row["evidence_provided"] = row.get("evidence_provided", True) and item.get("evidence_provided", False)
+            row["blocked"] = row.get("blocked", False) or item.get("screen_result") == "BLOCK"
+            row["animal_source"] = row.get("animal_source", False) or item.get("animal_source", False)
+            if not item.get("source_known"):
+                row["risk_reasons"].append("source_unknown")
+        for number in sources["certificate_numbers"].get(intake._norm_key(name), []):
+            if number not in row["certificate_numbers"]:
+                row["certificate_numbers"].append(number)
+
+    certs = [(doc, certificate_facts(doc), certificate_products(doc)) for doc in docs if doc.doc_type == "halal_certificate"]
+    for row in rows.values():
+        if not row["groups"]:
+            row["groups"] = ["product"]
+        row["groups"].sort(key=GROUPS.index)
+        row["group"] = row["groups"][0]
+        for doc, facts, products in certs:
+            if not facts:
+                continue
+            explicit = any(doc.material_id == mid or (doc.document_id, mid) in sources["certificate_links"]
+                           for mid in row["material_ids"])
+            matches = [name for name in products if row_identity(name)[0] == row["normalized_name"]]
+            if matches or explicit:
+                row["certificates"].append({**facts, "matched_names": matches,
+                                            "link_basis": "explicit_link" if explicit else facts["link_basis"]})
+                if facts["number"] not in row["certificate_numbers"]:
+                    row["certificate_numbers"].append(facts["number"])
+        status, reasons = classify_row(row)
+        row["status"], row["needs_confirmation"] = status, status == "needs_confirmation"
+        row["certificate_review_required"] = bool(row["certificates"])
+        row["certificate_linked"] = bool(row["certificates"] or row["certificate_numbers"])
+        row["label"] = {"low_risk": "저위험(인증 불요 후보)", "certificate_linked": "인증서 연결(유효성 검토 대상)",
+                        "needs_confirmation": "확인 필요"}[status]
+        if row["certificate_numbers"]:
+            reasons.append("cert_number_present")
+        elif row["needs_confirmation"]:
+            reasons.append("no_halal_cert")
+        row["risk_reasons"] = list(dict.fromkeys(row["risk_reasons"] + reasons))
+    ordered = sorted(rows.values(), key=lambda r: (GROUPS.index(r["group"]), r["normalized_name"]))
+    return {"rows": ordered, "groups": [{"key": group, "count": sum(r["group"] == group for r in ordered),
+            "rows": [r for r in ordered if r["group"] == group]} for group in GROUPS],
+            "suspects": suspects, "risk_keywords": findings, "negative_declarations": declarations}

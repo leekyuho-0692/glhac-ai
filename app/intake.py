@@ -1344,7 +1344,7 @@ def _scan_tail(fields, text, *, risks_only=False, measurement_excluded=None, cha
     material_text = _material_scan_text(text, measurement_excluded, char_offset=char_offset,
                                        line_offset=line_offset, context=context)
     scan = screening.screen_text(material_text)
-    if not risks_only or scan["verdict"] == "high" or any(
+    if not risks_only or scan.get("negated_hits") or scan["verdict"] == "high" or any(
             h["severity"] == "high" for h in scan["ontology_hits"]):
         _merge_tail_scan(fields, scan)
 
@@ -1363,6 +1363,10 @@ def _merge_tail_scan(fields, scan):
         scan["keyword_risk"] = max(previous["keyword_risk"], scan["keyword_risk"], key=rank.get)
     fields["_tail_screening"] = {k: scan[k] for k in ("verdict", "keyword_risk", "haram_hits")}
     fields["_tail_screening"]["risk_hits"] = list(risks.values())
+    declarations = list((previous or {}).get("negated_hits") or [])
+    declarations.extend(item for item in scan.get("negated_hits", []) if item not in declarations)
+    if declarations:
+        fields["_tail_screening"]["negated_hits"] = declarations
 
 
 def _parsed_result(result, text):
@@ -1521,6 +1525,14 @@ _HALAL_NUMBER_HDR_RE = re.compile(
 def _hdr_first_line(cell):
     """헤더 셀의 첫 줄 — 병기된 다른 언어 줄에 규칙이 헛걸리지 않게."""
     return str(cell).splitlines()[0].strip() if cell is not None else ""
+
+
+def _is_form_instruction(value):
+    """Recognize template prose, not chemical names beginning with numbers (1,3-BG)."""
+    text = str(value or "").strip()
+    return bool(text.startswith("※") or re.match(r"^[＊*]\s*(?:작성|참고|주의|비고|note|instruction)", text, re.I)
+                or re.match(r"^\d+[.)]\s*(?:모든\s*자료|재료\s*유형\s*[:：]|증빙\s*서류|"
+                            r"작성\s*(?:시|방법)|please\b|all\s+(?:data|documents)\b)", text, re.I))
 # 원재료표임을 뒷받침하는 이웃 헤더 — 'Nama' 한 단어만으로 판단하면 아무 표나 걸린다.
 _ID_ATTR_HDR_RE = re.compile(
     r"jenis\s*bahan|produsen|negara|supplier|pemasok|lembaga|sertifikat|no\.?\s*sert|"
@@ -1594,6 +1606,8 @@ def _id_material_rows(rows, seen=None):
         span = {j for group in name_groups for j in group}
         out = []
         for row2 in rows[i + 1:]:
+            if any(_is_form_instruction(cell) for cell in row2):
+                continue
             values = []
             for group in name_groups:
                 value = next((str(row2[j]).strip() for j in group
@@ -1623,7 +1637,7 @@ def _id_material_rows(rows, seen=None):
     return None
 
 
-def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None):
+def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None, sheet_forms=None):
     """전성분표 구조가 감지되면 (products, materials) 반환, 아니면 None.
     - 제품명 = 각 시트 1행의 첫 비어있지 않은 셀(완제품 1개/시트)
     - 원재료 = '원료명' 헤더가 있는 열들의 데이터 값만(INS No.·용도 열 제외)"""
@@ -1634,6 +1648,23 @@ def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None):
         rows = [list(r) for r in ws.iter_rows(values_only=True)]
         if not rows:
             continue
+        form = _xlsx_form_sheet(ws.title, rows)
+        if form:
+            if sheet_forms is not None:
+                sheet_forms.append(form)
+            if form["form"] == 3:
+                detected = True
+                products.extend(n for row in form["products"] for n in row["names"] if n not in products)
+                continue
+            if form["form"] != 5:
+                # Matrix and operating records retain their own source boundaries.
+                # Form.5 remains the authoritative material list in a combined file.
+                if form["form"] == 4:
+                    matrix_seen = True
+                    if pending is not None:
+                        pending.extend({"value": row["names"][0], "reason": "form4_material",
+                                        "sheet": ws.title} for row in form["materials"])
+                continue
         seen = {}
         id_mats = _id_material_rows(rows, seen)
         if seen.get("matrix"):
@@ -1667,6 +1698,8 @@ def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None):
         if prod and prod not in products:
             products.append(prod)
         for row in rows[hdr + 1:]:
+            if any(_is_form_instruction(cell) for cell in row):
+                continue
             for j in name_cols:
                 if j < len(row) and row[j]:
                     v = str(row[j]).strip()
@@ -1682,7 +1715,49 @@ def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None):
         return "matrix"
     if not detected:
         return None
+    if pending is not None:
+        pending[:] = [p for p in pending if p.get("reason") != "form4_material" or p["value"] not in materials]
     return products, materials
+
+
+def _xlsx_form_sheet(title, rows):
+    """Read each GLHAC sheet using its title, first header line and numbered rows."""
+    titles = [title, *[str(c) for row in rows[:6] for c in row if c]]
+    number = next((int(m[1]) for value in titles
+                   if (m := re.match(r"^\s*(?:GL[ -]?HAC\s+)?Form\s*[. -]?\s*(10|[3-9])\b", value, re.I))), None)
+    if number is None:
+        return None
+    kind, _ = refine_doctype_reason(title, None, "\n".join(titles))
+    result = {"sheet": title, "form": number, "doc_type": kind or "other",
+              "products": [], "materials": [], "row_count": 0}
+    header = next(((i, j) for i, row in enumerate(rows[:12]) for j, c in enumerate(row)
+                   if c and _ID_NO_HDR_RE.fullmatch(_hdr_first_line(c))), None)
+    if header is None:
+        return result
+    index, no_col = header
+    pattern = (re.compile(r"^\s*(?:product\s*name|nama\s*produk|제품명)", re.I)
+               if number == 3 else _ID_NAME_HDR_RE)
+    name_col = next((j for j, c in enumerate(rows[index]) if c and pattern.match(_hdr_first_line(c))), None)
+    columns = [name_col] if name_col is not None else []
+    # Only explicit KOR/ENG subheaders authorize multiple spellings of one row.
+    if name_col is not None:
+        for sub in rows[index + 1:index + 3]:
+            if name_col < len(sub) and _ID_SUB_HDR_RE.fullmatch(str(sub[name_col] or "").strip()):
+                columns = [j for j in range(name_col, min(name_col + 2, len(sub)))
+                           if _ID_SUB_HDR_RE.fullmatch(str(sub[j] or "").strip())]
+                break
+    for row_no, row in enumerate(rows[index + 1:], index + 2):
+        seq = str(row[no_col] or "").strip().rstrip(".") if no_col < len(row) else ""
+        if not seq.isdigit() or any(_is_form_instruction(c) for c in row):
+            continue
+        if not any(c is not None and str(c).strip() for j, c in enumerate(row) if j != no_col):
+            continue
+        result["row_count"] += 1
+        names = list(dict.fromkeys(str(row[j]).strip() for j in columns
+                                  if j < len(row) and row[j] is not None and str(row[j]).strip()))
+        if names and number in (3, 4, 5):
+            result["products" if number == 3 else "materials"].append({"row": row_no, "names": names})
+    return result
 
 
 def _bounded_office_text(parts, limit):
@@ -1897,12 +1972,15 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                 # 신뢰할 수 없는 dimension 속성으로 거대한 빈 셀 범위를 생성하지 않는다.
                 for ws in wb.worksheets:
                     ws.reset_dimensions()
-                pending, certificate_mentions = [], []
-                ing = _xlsx_ingredient_table(wb, pending, certificate_mentions=certificate_mentions)
+                pending, certificate_mentions, sheet_forms = [], [], []
+                ing = _xlsx_ingredient_table(wb, pending, certificate_mentions=certificate_mentions, sheet_forms=sheet_forms)
                 matrix_note = MATRIX_MARK if ing == "matrix" else ""
                 if ing and not matrix_note:
                     prods, mats = ing
                     parts = (["[전성분표]"] + ["[제품/시트: %s]" % p for p in prods]
+                             + [label + name for form in sheet_forms for row in form["products"]
+                                if len(row["names"]) == 2 for label, name in zip(
+                                    ("제품명(국문): ", "Product name (English): "), row["names"])]
                              + (["[원재료 확인대기]"] + [item["value"] for item in pending] if pending else [])
                              + ["[원재료목록]"] + mats)
                     parsed = _bounded_office_text(parts, min(60000, OFFICE_MAX_TEXT_CHARS))
@@ -1913,6 +1991,8 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                                                   min(20000, OFFICE_MAX_TEXT_CHARS))
                 if certificate_mentions:
                     parsed.parse_fields["_material_cert_mentions"] = certificate_mentions
+                if sheet_forms:
+                    parsed.parse_fields["_sheet_forms"] = sheet_forms
                 return parsed
             finally:
                 wb.close()
@@ -2310,7 +2390,8 @@ def _parse_ingredient_markers(text):
     mats = []
     if "[원재료목록]" in text:
         body = text.split("[원재료목록]", 1)[1]
-        mats = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith("[")]
+        mats = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith("[")
+                and not _is_form_instruction(ln)]
     return list(dict.fromkeys(prods)), list(dict.fromkeys(mats))
 
 
@@ -4110,6 +4191,7 @@ _MATERIAL_COMPANY = re.compile(
     r"[^()\n]+?\s*(?:\(\s*주\s*\)|주식회사|유한회사)|"
     r"[^()\n]+?\s+(?:Co\.?\s*,?\s*Ltd\.?|Inc\.?|Incorporated|Limited|Ltd\.?|LLC|Corp\.?|Corporation|AG|GmbH)", re.I)
 _MATERIAL_SUSPECT_REASONS = {
+    "form_instruction": "양식 안내문·주석으로 보임",
     "country": "원산지로 보임", "company": "공급사·법인명으로 보임",
     "category": "분류명으로 보임", "header": "표 머리글로 보임",
     "non_name_column": "원재료명 이외의 열에서 추출됨",
@@ -4124,6 +4206,8 @@ def _material_suspicion(value, *, non_name_column=False):
     suspect = None
     if value is None or name.lower() in ("", "-", "--", "—", "–", "n/a", "null", "none"):
         suspect = "empty"
+    elif _is_form_instruction(name):
+        suspect = "form_instruction"
     elif re.fullmatch(r"(?:ID[\s-]*\d[\w./-]*|(?:LPPOM|MUI|BPJPH)[\s-]*\d[\w./-]*)", name, re.I):
         suspect = "certificate"
     elif key in _MATERIAL_COUNTRIES:
