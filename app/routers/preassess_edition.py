@@ -243,14 +243,15 @@ def _request_doc_types(c):
     else:
         logistics = {"logistics_scope", "warehouse_layout", "vehicle_list", "cleaning_sop"}
         types = [key for key in _m.intake.DOC_TYPES if key not in logistics]
-    return list(dict.fromkeys(key for key in types if key != "other")) + ["other"]
+    return list(dict.fromkeys(key for key in types if key not in ("other", "sjph_manual"))) + ["other"]
 
 
 def _required_doc_types(c):
     profile = c.profile_ext or {}
     required = _m.intake.doc_requirements(c.pathway, profile.get("country"), c.is_msme,
         c.scheme or "product", c.logistics_scope, profile.get("sector"))["required"]
-    return list(dict.fromkeys(["nib_business_license", *required]))
+    # GLHAC prepares SJPH after pre-assessment; all other pathway requirements stay intact.
+    return list(dict.fromkeys(key for key in ["nib_business_license", *required] if key != "sjph_manual"))
 
 
 def startup_warning():
@@ -309,7 +310,7 @@ def attachment_status(filename):
 
 def _busy(docs):
     # NULL confidence also covers queue overflow / disabled / other worker processes.
-    docs = [d for d in docs if not attachment_status(d.filename)]
+    docs = [d for d in docs if not attachment_status(d.filename) and d.doc_type != "product_photo"]
     return _m._problem_documents_busy(docs) or any(
         d.confidence is None and not (d.fields or {}).get("_ocr_error") for d in docs)
 
@@ -428,6 +429,8 @@ def _build_draft(db, c, docs, *, sources=None):
     doc_issues = []
     for doc in docs:
         status = attachment_status(doc.filename)
+        if doc.doc_type == "product_photo" and not (doc.fields or {}).get("_ocr_error"):
+            continue
         if status == "attached":
             continue
         if status == "unsupported":
@@ -435,6 +438,10 @@ def _build_draft(db, c, docs, *, sources=None):
                                         filename=doc.filename), "document_id": doc.document_id,
                                "filename": doc.filename})
             continue
+        if _document_data(doc, "ko")["status"] == "unrecognized":
+            doc_issues.append({**_ground("documents", "UNRECOGNIZED_DOCUMENT", "intake_action_unrecognized",
+                                        filename=doc.filename), "document_id": doc.document_id,
+                               "filename": doc.filename})
         for issue in _m._problem_document_reasons(doc):
             reason = {"section": "documents", "code": issue["code"],
                       "document_id": doc.document_id, "filename": doc.filename,
@@ -500,6 +507,8 @@ def _document_data(doc, lang):
     """One reading status for the checklist, file list, receipt and email."""
     tr = _dictionary()[_intake_lang(lang)]
     status = attachment_status(doc.filename)
+    if doc.doc_type == "product_photo" and not (doc.fields or {}).get("_ocr_error"):
+        status = "attached"
     if not status:
         text = doc.text_full if doc.text_full is not None else doc.text_excerpt
         if _busy([doc]):
@@ -509,9 +518,11 @@ def _document_data(doc, lang):
         else:
             status = ("recognized" if doc.doc_type in _m.intake.DOC_TYPES_ALL and doc.doc_type != "other"
                       else "unrecognized")
+    label_key = ("intake_doc_photo_review" if status == "attached" and doc.doc_type == "product_photo"
+                 and doc.confidence is not None and doc.confidence < .5 else "intake_doc_" + status)
     return {"document_id": doc.document_id, "filename": doc.filename, "doc_type": doc.doc_type,
             "label": _doc_label(doc.doc_type, _intake_lang(lang)) or tr["other"],
-            "status": status, "status_label": tr["intake_doc_" + status]}
+            "status": status, "status_label": tr[label_key]}
 
 
 def _intake_check(db, c, lang, *, sources=None):
@@ -523,7 +534,7 @@ def _intake_check(db, c, lang, *, sources=None):
     document_rows = [_document_data(doc, lang) for doc in docs]
     for row in document_rows:
         status = row["status"]
-        if status in ("unreadable", "unrecognized", "unsupported"):
+        if status in ("unreadable", "unsupported"):
             actions.append({"code": "document_" + status, "document_id": row["document_id"],
                             "text": tr["intake_action_" + status].format(filename=row["filename"])})
     company = {"filled": [], "empty": []}
@@ -895,6 +906,7 @@ def submit(case_id: str, background_tasks: BackgroundTasks, body: SubmitRequest 
            user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
     _role(user, "applicant")
     _case(db, case_id, user)
+    _m._lock_autofill_cases(db, case_id)
     c = guard_submission(db, case_id)
     _m._assert_case_open(c)
     docs = _documents(db, case_id)
@@ -905,6 +917,14 @@ def submit(case_id: str, background_tasks: BackgroundTasks, body: SubmitRequest 
     reviewer = _reviewer(db)
     if not reviewer:
         return JSONResponse({"code": "PE_REVIEWER_NOT_CONFIGURED"}, status_code=503)
+    if company_name_pending(c.company_name):
+        for doc in docs:
+            verification = (doc.fields or {}).get("_verify") or {}
+            if (doc.doc_type == "nib_business_license" and verification.get("verdict") != "fail"
+                    and verification.get("doc_type_ok") is not False):
+                _m._apply_owned_autofill(db, c, doc)
+                if not company_name_pending(c.company_name):
+                    break
     if _assignment(db, case_id).get("auditor_id") != reviewer.user_id:
         _m.sm.record_event(db, c, c.status, c.status, "ops.auditor_assigned", user["role"], user["uid"],
                            {"auditor_id": reviewer.user_id, "auditor_name": reviewer.username})

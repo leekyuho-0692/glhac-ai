@@ -110,7 +110,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20) {
   const fetch = async (url, options = {}) => {
     calls.push({url, method: options.method, body: options.body ? JSON.parse(options.body) : null});
     let data;
-    if (url === '/pe/config') data = {upload_max_mb: uploadMaxMb, org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
+    if (url === '/pe/config') data = {upload_max_mb: uploadMaxMb, org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', factory_registration: '공장등록증', material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', factory_registration: 'Factory registration', material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', factory_registration: 'Registrasi pabrik', material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
     else if (url === '/pre/i18n.json') data = dict;
     else if (url === '/auth/me') data = {role, username: 'test'};
     else if (url === '/auth/register') data = {role: 'applicant', username: 'new-company', token: 'new-token'};
@@ -265,6 +265,17 @@ test('checklist follows the server scheme requirements without adding product-on
   assert.equal(list.children.length, 2);
   assert.ok(!list.textContent.includes('Material list'));
   assert.ok(!list.textContent.includes('Halal certificate'));
+});
+
+test('pre-assessment checklist keeps factory registration and omits the later SJPH manual', async () => {
+  const app = await appHarness();
+  app.model.required_doc_types = ['nib_business_license', 'factory_registration', 'material_list'];
+  await app.click(app.company);
+  const list = app.all().find(n => n.className === 'card document-checklist').children.find(n => n.tagName === 'ul');
+  assert.equal(list.children.length, 3);
+  assert.ok(list.children[1].textContent.includes('Factory registration'));
+  assert.ok(list.children[1].textContent.includes(dict.en.not_uploaded));
+  assert.doesNotMatch(list.textContent, /SJPH|sjph_manual/);
 });
 
 test('multiple mixed archives and files use supported endpoints and allow later single uploads and drops', async () => {
@@ -553,6 +564,21 @@ function intakeFixture(lang, ok = false) {
 }
 
 for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} receipt accepts photos and sends unidentified files to staff`, async () => {
+    const app = await appHarness('applicant', lang), tr = dict[lang];
+    app.model.status = 'in_review';
+    app.model.documents = [
+      {filename: 'unknown.pdf', doc_type: 'other', label: tr.other, status: 'unrecognized', status_label: tr.intake_doc_unrecognized},
+      {filename: 'product.jpg', doc_type: 'product_photo', label: 'Product photo', status: 'attached', status_label: tr.intake_doc_photo_review}];
+    app.model.intake_check = {...intakeFixture(lang, true), documents: app.model.documents};
+    await app.click(app.company);
+    const card = app.all().find(n => n.className === 'card intake-check');
+    assert.ok(card.textContent.includes(tr.intake_doc_unrecognized));
+    assert.ok(card.textContent.includes(tr.intake_doc_photo_review));
+    assert.ok(!card.textContent.includes(tr.intake_action_unreadable.replace('{filename}', 'product.jpg')));
+    assert.deepEqual(app.model.intake_check.actions, []);
+  });
+
   test(`real ${lang} checklist, document list and receipt use the same reading statuses`, async () => {
     const app = await appHarness('applicant', lang), tr = dict[lang];
     app.model.status = 'in_review';

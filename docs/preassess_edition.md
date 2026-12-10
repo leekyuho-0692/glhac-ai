@@ -20,6 +20,18 @@ GLHAC_PE_TZ=Asia/Seoul
 
 ## 기존 업로드·분석 API 확인
 
+전용판 필수 서류와 담당자 보완요청 선택지에서 `sjph_manual`을 제외한다. SJPH 매뉴얼은 사전심사 결과를 바탕으로 GLHAC가 본심사/컨설팅 단계에서 작성하는 산출물이므로 업체 체크리스트나 접수점검 메일에서 제출을 요구하지 않는다. `factory_registration`은 기존 경로별 필수 요건을 그대로 유지한다. 공용 `intake.doc_requirements`, 일반 제품 체크리스트·인테이크 결과는 변경하지 않는다.
+
+국세청 안내문 뒤에 나타나는 한국 사업자등록증/등록증명 제목과 양식 항목도 공통 분류 규칙으로 인식한다. 전용판에서는 검증 완료(`ok`/`warn`) 후 동일한 잠금·소유권·원문 대조 규칙으로 자동 반영을 재시도한다. 제출 시에는 회사명이 미확정(`My Company`/빈 값)인 경우에만 저장된 등록증을 재시도하며, 검증 실패·유형 불일치 문서는 제외한다. 기존 실제 회사명과 번호 충돌은 자동 덮어쓰기하지 않는다. 메인 제품의 검증 후 반영 동작은 그대로다.
+
+GLHAC `(Form.1) Client Intake Form` / `(Form.2) Facility Data Form`은 공통 `application_form` 유형으로 분류하고 명시 라벨을 결정론적으로 추출·검산한다. 병합 셀 반복은 제거하며 회사·연락처·PIC/CP·등록/제품유형·직원수·시설 주소는 기존 소유권 게이트를 통과한 빈 값만 채운다. 공급사/다른 제조업체 주소와 이미 입력한 값은 충돌 후보로 남긴다. Form 양식만으로 가입 직후의 미확정 소유권을 확정하지 않는다.
+
+이미지 비전 분류 경로는 현재 없다. OCR 오류가 없는 이미지의 공백 제외 문자 수가 40 미만이면 기존 `product_photo` 유형을 사용하고 신뢰도 0.3/담당자 확인으로 표시한다. 등록증·공정도·운영기록 등으로 이미 식별된 문서와 사용자가 지정한 문서 유형은 유지한다. 사진만으로 제품을 새로 만들지 않으며, 파일명이 같은 케이스의 제품명/확인된 별칭과 정규화 후 하나로 일치할 때 연결한다(사진과 목록의 업로드 순서 무관). 빈 텍스트 PDF와 OCR 오류는 사진으로 전환하지 않는다. 이 분류·연결 개선은 공통 경로에 적용된다.
+
+전용판 접수점검은 사진을 첨부물로 받고 미인식 파일은 “담당자가 확인합니다”로 표시한다. 미인식 파일의 재업로드 요청은 업체 메일에서 제외하고 담당자 초안에 남긴다. 빈 PDF/손상 파일 등 판독 불가 자료의 재제출 요청은 유지한다.
+
+실제 `Form 3-10.xlsx` 조사: Form.3(제품), Form.4(제품별 재료), Form.5(사용재료), Form.6~10(운영기록) 8개 시트가 있다. 현재 `_xlsx_ingredient_table`이 Form.5 재료를 인식하면 `parse_file`이 원재료 마커만 반환하여 Form.3 제품 목록과 나머지 시트 본문이 빠진다. 이번 범위에서는 이 다중 시트 분리 동작을 바꾸지 않았다. 제품 사진 연결도 등록된 제품/별칭이 없거나 파일명과 다르면 미연결로 남는다.
+
 정본 화면은 `app/static/v4/js/ent-apply-more.js`의 `App.entaUpload`, `ENTA_runBulk`, `ENTA_pollBulk`, `App.entaZip`이다.
 
 | 용도 | 기존 API | 전용판 사용 |
@@ -326,3 +338,19 @@ PASS 133 / FAIL 0
 ```
 
 최종 원문 로그는 `data/preassess-intake-notice/{pytest,node,field-policy,ci-local}.log`, 첫 실행 로그는 `ci-local-initial.log`에 보존했다. 실제 `_intake_mail` 함수로 생성한 한국어 정상·보완 샘플은 같은 폴더의 `mail-normal-ko.txt`, `mail-supplement-ko.txt`다. 경고 8건은 기존 PyMuPDF/Starlette/FastAPI deprecation 경고이며, 검증용 8871/8870 서버는 종료했다. 화면 검증은 실제 SPA 코드를 실행하는 DOM/전송 하네스 테스트다.
+
+## 2026-12-10 묶음 A 수정
+
+기준 HEAD는 `0a1249d`이며 작업 시작 당시 워크트리는 깨끗했다. `GLHAC_UPLOAD_MAX_MB` 변경은 이 HEAD에 이미 포함되어 있고 보존했다. `app.js`와 `style.css`는 변경하지 않았다. cli-v2는 Port 1에서 API 키 누락 HTTP 401/REJECT(trace `95d46a12`)로 실패하여 지침에 허용된 fallback으로 구현했다. 커밋하지 않았다.
+
+확정 원인은 `intake._title_lines`의 첫 3줄 제한과 `_apply_owned_autofill`의 본문 유형 재확인 게이트다. 실제 한국 등록증 PDF는 국세청 안내문이 먼저 추출되어 제목이 후보에서 빠졌다. 그 결과 AI 추출 필드는 정상이어도 `unconfirmed_document_type` 충돌로 보류되었다. `_verify_doc`은 추출값을 채우는 함수가 아니라 `_verify` 판정을 저장하는 함수였고, 성공 후 자동 반영 재시도도 없었다. 늦은 추출값이 저장된 뒤 검증하는 흐름과 기존 운영 케이스의 제출 복구 흐름을 각각 재현했다.
+
+수정 전 재현 결과는 결함 1에서 7 failed / 6 passed, 결함 2에서 6 failed / 1 passed, 결함 3에서 16 failed / 1 passed였다. 원문은 `data/preassess-validation/batch-a/preassess-batch-a-defect{1,2,3}-red.log`에 있다. 수정 후 관련 검사, 프런트 77개, 공용 파서·소유권·저장 서비스 618개가 통과했다. 실파일은 검사에만 사용했고 테스트에는 합성 본문·메모리 생성 DOCX/JPEG만 사용했다.
+
+메인 영향 범위: 국세청 본문 분류, 신규 `application_form`의 분류·추출·검산·소유권 기반 빈 값 채우기, 낮은 문자 수 이미지의 `product_photo` 분류와 제품명 연결은 공통이다. 기존 등록증 소유권 규칙, 전용판 OFF의 검증 후 반영, 공용 필수 서류는 유지한다. `origin/main 1c99df6`의 `doc_requirements`와 972개 조건을 대조했고, 빈 인테이크 및 기존 필수 서류가 모두 있는 인테이크의 전체 결과·체크리스트가 일치했다(`preassess-batch-a-origin.log`).
+
+최종 CI는 `PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871`로 한 번 실행했다. 원문 결과는 파일 215 / 통과 211 / 실패 4, 격리 실행 rc=1, 정식 흐름 SRS 133 PASS / 0 FAIL(rc=0), 전체 종료 코드 1이다. 전체 원문과 종료 코드는 `data/preassess-validation/batch-a/ci-8871.log`, `ci-8871.exit`에 보관했다. 테스트 임시 디렉터리도 같은 작업 폴더로 분리했다.
+
+CI에서 `test_intake_cost.py`, `test_no_ai_mode.py`, `test_parse_failures_screening.py`는 사진 추정이 파일명으로 식별한 문서를 덮는 회귀를 잡았다. `test_package_autofill.py`는 Form 제목 정규식이 20만 자 공백에서 지연되는 회귀를 잡았다. 기존 문서 분류와 명시 유형을 유지하고, 제목 비교 구간을 200자로 제한해 수정했다. 명시 유형 보존과 긴 공백의 추가 재현 4건도 수정 전 실패를 확인했다(`ci-followup-red.log`).
+
+수정 후 실패 4개 파일 전체 1,583개, 새 파서 17개, 전용판 전체 354개로 총 1,954개 테스트가 통과했다. 프런트는 77개 통과했다. 요청대로 전체 CI는 다시 실행하지 않았으며, 후속 개별 실행은 `recheck-summary.log`, `recheck-*.log`, `recheck.exit`(0)에 남겼다. 8871/8870 테스트 서버는 종료했다.

@@ -704,8 +704,8 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
         assert {row["name"] for row in registered if not row["certificate_linked"]} == {"Gelatin"}
         assert check["materials"]["needs_confirmation"] == []
         assert check["materials"]["reviewer_confirmation_count"] > 0
-        assert len(check["missing"]) == 4 and len(check["actions"]) == 5
-        assert [row["code"] for row in check["actions"]] == ["missing_document"] * 4 + ["material_evidence"]
+        assert len(check["missing"]) == 3 and len(check["actions"]) == 4
+        assert [row["code"] for row in check["actions"]] == ["missing_document"] * 3 + ["material_evidence"]
         assert check["actions"][-1]["text"] == pe._dictionary()[lang]["intake_action_certificates"].format(names="Gelatin")
         assert all("document_id" not in row for row in registered)
         assert_receipt_only(check)
@@ -716,8 +716,8 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
     assert len({row["document_id"] for row in suspects if row["value"] == "Germany"}) >= 2
     assert len(intake_mail) == 1
     mail = intake_mail[0]
-    assert "5. 다음 원재료의 공급사 할랄인증서를 올려 주세요: Gelatin" in mail["text"]
-    assert "6. " not in mail["text"]
+    assert "4. 다음 원재료의 공급사 할랄인증서를 올려 주세요: Gelatin" in mail["text"]
+    assert "5. " not in mail["text"]
     actions_text = mail["text"].split("\n\n", 2)[1]
     assert all(value not in actions_text for value in ("Germany", "ID00110012345", "Gula Pasir", "원산지로 보임"))
     (tmp_path / "intake_mail_ko.txt").write_text(mail["subject"] + "\n\n" + mail["text"] + "\n", encoding="utf-8")
@@ -953,6 +953,102 @@ def test_company_autofill_keeps_legacy_rules_when_disabled(client, actors, regis
         # Legacy first-identity ownership gate and matching-number canonical update both remain.
         assert case.company_name == (existing_name if existing_name == "My Company" else state["fields"]["company_name"])
         assert db.get(models.Org, case.org_id).name == existing_name
+
+
+# Synthetic excerpts: the NTS notice precedes the title in PDF extraction order.
+KOREAN_REGISTRATION = """국세청 증명 원본 확인 안내
+발급번호 또는 바코드로 확인할 수 있습니다.
+Forgery detection is available through Hometax.
+민원사무처리규정 서식
+사업자등록증명
+Certificate of Business Registration
+상 호 (법 인 명): 주식회사질경이
+사업자 등록 번호: 264-81-15047
+대표자: 최원석
+개업연월일: 2010년 1월 1일
+사업장 소재지: 서울시 서초구 테스트로 10
+법인등록번호: 110111-1234567
+"""
+KOREAN_REGISTRATION_FIELDS = {"company_name": "주식회사질경이", "nib": "264-81-15047"}
+
+
+@pytest.mark.parametrize("title", ["사업자등록증명", "사업자등록증", "사 업 자 등 록 증"])
+def test_korean_registration_after_notice_is_confirmed_from_body(title):
+    text = KOREAN_REGISTRATION.replace("사업자등록증명", title)
+    assert m.intake.refine_doctype_reason("", None, text)[0] == "nib_business_license"
+    assert m.intake.autofill_value_in_text("company_name", "주식회사질경이", text)
+    assert m.intake.autofill_value_in_text("nib", "264-81-15047", text)
+
+
+@pytest.fixture
+def late_registration(client, actors):
+    response = client.post("/auth/register", json={"username": "late-" + uuid.uuid4().hex[:12],
+        "password": "Late-test-123!", "company_email": "late@example.com", "email_consent": True})
+    assert response.status_code == 200, response.text
+    headers = {"Authorization": "Bearer " + response.json()["token"]}
+    response = client.post("/pe/cases", headers=headers, json={})
+    assert response.status_code == 200, response.text
+    cid = response.json()["case_id"]
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        assert case.company_name == db.get(models.Org, case.org_id).name == "My Company"
+        doc = models.DocumentAsset(case_id=cid, filename="사업자등록증.pdf", doc_type="nib_business_license",
+            text_full=KOREAN_REGISTRATION, confidence=.9, fields={})
+        db.add(doc); db.flush()
+        assert m._apply_owned_autofill(db, case, doc) == {"skipped": "no_nib"}
+        # Extraction completes after that first attempt; verification does not extract fields.
+        doc.fields = copy.deepcopy(KOREAN_REGISTRATION_FIELDS)
+        db.commit()
+        did = doc.document_id
+    yield cid, did, headers
+    with SessionLocal() as db:
+        db.get(models.CaseApplication, cid).nib = None
+        db.commit()
+
+
+@pytest.mark.parametrize("edition", [True, False])
+@pytest.mark.parametrize("verdict", ["ok", "warn", "fail"])
+def test_late_registration_is_applied_after_verification_only_in_edition(late_registration, monkeypatch, edition, verdict):
+    cid, did, _ = late_registration
+    if not edition:
+        monkeypatch.delenv("GLHAC_EDITION")
+    monkeypatch.setattr(m.intake, "verify_extraction", lambda *a: {
+        "verdict": verdict, "doc_type_ok": True, "field_issues": [], "summary": "Checked"})
+    with SessionLocal() as db:
+        case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+        m._verify_doc(db, doc, case)
+        expected = edition and verdict != "fail"
+        assert case.company_name == ("주식회사질경이" if expected else "My Company")
+        assert case.nib == ("264-81-15047" if expected else None)
+        assert db.get(models.Org, case.org_id).name == case.company_name
+        if expected:
+            before = copy.deepcopy(doc.fields["_autofill"])
+            m._verify_doc(db, doc, case)
+            assert doc.fields["_autofill"] == before
+
+
+@pytest.mark.parametrize("guard", [None, "real_name", "verify_fail", "number_conflict"])
+def test_submit_recovers_registration_only_for_pending_company(client, late_registration, guard):
+    cid, did, headers = late_registration
+    with SessionLocal() as db:
+        case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+        if guard == "real_name":
+            case.company_name = "Existing Company"
+        elif guard == "verify_fail":
+            doc.fields = {**doc.fields, "_verify": {"verdict": "fail"}}
+        elif guard == "number_conflict":
+            case.nib = "123-45-67890"
+        db.commit()
+    for _ in range(2):
+        response = client.post(f"/pe/cases/{cid}/submit", headers=headers, json={})
+        assert response.status_code == 200, response.text
+        with SessionLocal() as db:
+            case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+            assert case.company_name == ("Existing Company" if guard == "real_name" else
+                                         "My Company" if guard else "주식회사질경이")
+            assert case.nib == ("123-45-67890" if guard == "number_conflict" else None if guard else "264-81-15047")
+            if guard == "number_conflict":
+                assert any(row["reason"] == "nib_conflict" for row in doc.fields["_autofill"]["conflicts"])
 
 
 def test_registration_fills_pending_case_but_preserves_real_org_name(client, actors, registration_extract):
@@ -1563,14 +1659,216 @@ def test_request_document_choices_follow_case_scheme(client, actors, scheme, sco
         assert labels.count(pe._dictionary()[lang]["other"]) == 1
         assert all(key in pe._doc_labels(lang) for key in types)
     if scheme == "product":
-        assert required == m.intake.REQUIRED_DOCS
+        assert required == [key for key in m.intake.REQUIRED_DOCS if key != "sjph_manual"]
         assert not set(types) & {"logistics_scope", "warehouse_layout", "vehicle_list", "cleaning_sop"}
         assert {"material_list", "product_list", "halal_certificate"} <= set(types)
     else:
-        assert required == m.intake.logistics_required_docs(scope)
-        assert set(m.intake.logistics_required_docs(scope)) <= set(types)
+        assert required == [key for key in m.intake.logistics_required_docs(scope) if key != "sjph_manual"]
+        assert set(required) <= set(types)
         assert not set(types) & {"material_list", "product_list", "factory_registration"}
         if scope: assert "warehouse_layout" not in types
+
+
+@pytest.mark.parametrize("lang", ["ko", "en", "id"])
+def test_preassess_requires_factory_but_never_requests_sjph(client, actors, lang):
+    cid = create(client, actors); documents(cid)
+    detail = client.get(f"/pe/cases/{cid}?lang={lang}", headers=actors["applicant"]["headers"]).json()
+    assert "sjph_manual" not in detail["required_doc_types"]
+    assert "sjph_manual" not in detail["request_doc_types"]
+    assert "factory_registration" in detail["required_doc_types"]
+    with SessionLocal() as db:
+        check = pe._intake_check(db, db.get(models.CaseApplication, cid), lang)
+    assert "sjph_manual" not in {row["doc_type"] for row in check["missing"]}
+    assert "factory_registration" in {row["doc_type"] for row in check["missing"]}
+    assert "sjph_manual" not in {row.get("doc_type") for row in check["actions"]}
+    _, body = pe._intake_mail(cid, check)
+    assert pe._doc_label("sjph_manual", lang) not in body
+    assert pe._doc_label("factory_registration", lang) in body
+
+
+def test_main_required_documents_and_empty_intake_keep_origin_contract(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+    # origin/main 1c99df6, product/reguler/Korea requirements and empty intake result.
+    expected = ["nib_business_license", "factory_registration", "product_list", "process_flow",
+                "material_list", "halal_certificate", "sjph_manual"]
+    assert m.intake.doc_requirements("reguler", "KR", False)["required"] == expected
+    result = m.intake.intake_zip(b"", files=[])
+    assert [row["doc_type"] for row in result["checklist"]] == expected
+    assert result["missing"] == [m.intake.DOC_KO[key] for key in expected]
+    assert result["complete"] is False
+
+
+@pytest.mark.parametrize("owner", ["matched", "alias", "other", "pending"])
+def test_form12_autofill_keeps_ownership_and_existing_values(client, actors, owner):
+    cid = create(client, actors)
+    text = ("(Form.1) Client Intake Form 고객 접수 양식\n"
+            "Client Organization / Company Name 고객 기관/회사 이름\nJILGYUNGYI CO., LTD.\n"
+            "Client Name 고객 이름\nCHOI WON SEOG\nEmail Address 메일 주소\nform@example.test\n"
+            "Office Phone 사무실 전화번호\n+82-2-1234-5678\nCell Phone 핸드폰 전화번호\n+82-10-1234-5678\n"
+            "Address 회사 주소\n10 Test Road, Seoul\nPerson In Charge (PIC) Name 담당자 이름\nPARK TEST\n"
+            "Contact Person (CP) Name 업무담당자 이름\nLEE TEST\nRegistration Type 등록유형\nCosmetic\n"
+            "Product Type 제품유형\nCosmetic\nTotal Employee 총 직원 수\n39\n"
+            "(Form.2) Facility Data Form 시설 데이터 양식\nManufacturer Name 제조업체 이름\n"
+            "JILGYUNGYI CO., LTD.\nManufacturer Address 제조업체 주소\n20 Factory Road\n")
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        case.company_name = {"matched": "JILGYUNGYI CO., LTD.", "alias": "주식회사질경이",
+                             "other": "Another Company", "pending": "My Company"}[owner]
+        if owner == "alias":
+            case.profile_ext = {"company_name_en": "JILGYUNGYI CO., LTD."}
+        db.get(models.Org, case.org_id).name = case.company_name
+        case.email = "manual@example.test"
+        # Mimic deterministic extraction; the integration must enforce ownership independently.
+        fields = {"company_name": "JILGYUNGYI CO., LTD.", "responsible_person": "CHOI WON SEOG",
+            "office_phone": "+82-2-1234-5678", "phone": "+82-10-1234-5678",
+            "email": "form@example.test", "address": "10 Test Road, Seoul", "pic_name": "PARK TEST",
+            "cp_name": "LEE TEST", "registration_type": "Cosmetic", "product_type": "Cosmetic",
+            "employee_count": "39", "factory_company_name": "JILGYUNGYI CO., LTD.", "factory_address": "20 Factory Road"}
+        doc = models.DocumentAsset(case_id=cid, filename="fORM 1 -2.docx", doc_type="application_form",
+            text_full=text, confidence=.99, fields=fields)
+        db.add(doc); db.commit()
+        m._apply_owned_autofill(db, case, doc); db.commit()
+        m._verify_doc(db, doc, case)
+        assert case.email == "manual@example.test"
+        if owner in ("matched", "alias"):
+            assert case.address == "10 Test Road, Seoul" and case.factory_address == "20 Factory Road"
+            assert case.responsible_person == "CHOI WON SEOG"
+            assert case.profile_ext["office_phone"] == "+82-2-1234-5678" and case.phone == "+82-10-1234-5678"
+            assert case.profile_ext["pic_name"] == "PARK TEST" and case.profile_ext["cp_name"] == "LEE TEST"
+            assert case.profile_ext["registration_type"] == case.profile_ext["product_type"] == "Cosmetic"
+            assert case.profile_ext["total_employee"] == "39"
+            assert any(row["field"] == "email" and row["reason"] == "value_conflict"
+                       for row in doc.fields["_autofill"]["conflicts"])
+        else:
+            assert case.address is None and case.factory_address is None
+            assert not (case.profile_ext or {}).get("pic_name")
+            assert doc.fields["_autofill"]["conflicts"]
+
+
+def test_form12_foreign_factory_stays_pending(client, actors):
+    cid = create(client, actors)
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        case.company_name = "Applicant Co"
+        text = ("(Form.1) Client Intake Form\nClient Organization / Company Name\nApplicant Co\n"
+                "Address\nApplicant Road\n(Form.2) Facility Data Form\nManufacturer Name\nForeign Co\n"
+                "Manufacturer Address\nForeign Road\n")
+        fields = m.intake.classify("form.docx", text)["fields"]
+        doc = models.DocumentAsset(case_id=cid, filename="form.docx", doc_type="application_form",
+                                   text_full=text, fields=fields, confidence=.99)
+        db.add(doc); db.commit()
+        m._apply_owned_autofill(db, case, doc); db.commit()
+        assert case.address == "Applicant Road" and case.factory_address is None
+        assert any(row["field"] == "factory_address" and row["reason"] == "company_conflict"
+                   for row in doc.fields["_autofill"]["conflicts"])
+
+
+@pytest.mark.parametrize("lang", ["ko", "en", "id"])
+def test_unknown_files_and_photos_need_staff_review_not_reupload(client, actors, lang):
+    cid = create(client, actors)
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        docs = [models.DocumentAsset(case_id=cid, filename=name, doc_type=kind, text_full=text,
+            confidence=confidence, fields={}) for name, kind, text, confidence in [
+                ("unclassified.pdf", "other", "Readable unknown", .2),
+                ("JilGyungYi Pro.jpg", "product_photo", "", .3),
+                ("empty.pdf", "other", "", 0)]]
+        db.add_all(docs); db.commit()
+        check = pe._intake_check(db, case, lang)
+        actions = {row.get("document_id") for row in check["actions"]}
+        assert docs[0].document_id not in actions and docs[1].document_id not in actions
+        assert docs[2].document_id in actions
+        assert {row["filename"]: row["status"] for row in check["documents"]} == {
+            "unclassified.pdf": "unrecognized", "JilGyungYi Pro.jpg": "attached", "empty.pdf": "unreadable"}
+        assert check["documents"][1]["status_label"] == pe._dictionary()[lang]["intake_doc_photo_review"]
+        draft = pe._build_draft(db, case, docs)
+        assert any(row.get("document_id") == docs[0].document_id and row["code"] == "UNRECOGNIZED_DOCUMENT"
+                   for row in draft["sections"]["documents"]["grounds"])
+        _, body = pe._intake_mail(cid, check)
+        request_lines = "\n".join(line for line in body.splitlines() if line[:1].isdigit())
+        assert "unclassified.pdf" not in request_lines and "JilGyungYi Pro.jpg" not in request_lines
+        assert "empty.pdf" in request_lines
+
+
+@pytest.mark.parametrize("photo_first", [False, True])
+def test_product_photo_links_by_filename_in_either_upload_order(client, actors, photo_first):
+    cid = create(client, actors)
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        photo = models.DocumentAsset(case_id=cid, filename="JilGyungYi Pro.jpg", doc_type="product_photo",
+            text_full="역X3", fields={}, confidence=.3)
+        db.add(photo); db.commit()
+        if photo_first:
+            m._apply_agg_to_case(db, case, {"products": [], "materials": [], "pending": []}, documents=[photo])
+            assert photo.product_id is None
+        catalog = models.DocumentAsset(case_id=cid, filename="products.txt", doc_type="product_list", confidence=.99,
+            text_full="Product list\nJilGyungYi Pro", fields={"product_names": ["JilGyungYi Pro"],
+                                                             "_sources": {"product_names": "structural"}})
+        db.add(catalog); db.commit()
+        m._apply_agg_to_case(db, case, {"products": ["JilGyungYi Pro"], "materials": [], "pending": []}, documents=[catalog])
+        if not photo_first:
+            m._apply_agg_to_case(db, case, {"products": [], "materials": [], "pending": []}, documents=[photo])
+        db.commit()
+        product = db.query(models.Product).filter_by(case_id=cid).one()
+        assert photo.product_id == product.product_id
+
+
+@pytest.mark.parametrize("text", ["", "역X3 70091X 2262"])
+def test_sparse_photo_upload_and_reprocess_uses_photo_status(client, actors, monkeypatch, text):
+    from PIL import Image
+    buf = BytesIO(); Image.new("RGB", (16, 16), "white").save(buf, format="JPEG")
+    cid = create(client, actors)
+    monkeypatch.setattr(m.intake, "parse_file", lambda *a, **k: m.intake._ParsedText(text, {}))
+    def no_llm(*a, **k):
+        raise AssertionError("A sparse photograph must not call the text LLM")
+    monkeypatch.setattr(m.intake.ai_local, "llm_json", no_llm)
+    response = client.post(f"/cases/{cid}/documents", headers=actors["applicant"]["headers"],
+        json={"filename": "JilGyungYi Pro.jpg", "file_b64": base64.b64encode(buf.getvalue()).decode()})
+    assert response.status_code == 200, response.text
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        doc = db.query(models.DocumentAsset).filter_by(case_id=cid).one()
+        result = m._reprocess_doc(db, doc, case)
+        assert result["doc_type"] == "product_photo" and result["confidence"] == .3
+        assert not result["fields"].get("_empty")
+        assert pe._document_data(doc, "ko")["status"] == "attached"
+        before = copy.deepcopy(doc.fields)
+        m._verify_doc(db, doc, case)
+        assert doc.fields == before
+
+
+def test_photo_linking_preserves_manual_links_and_leaves_ambiguous_names(client, actors):
+    cid = create(client, actors)
+    other_cid = create(client, actors, "other")
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        products = [models.Product(case_id=cid, name=name) for name in ("Product A", "Product B")]
+        foreign = models.Product(case_id=other_cid, name="Foreign Product")
+        db.add_all([*products, foreign]); db.flush()
+        case.profile_ext = {"product_aliases": {p.product_id: ["Shared Alias"] for p in products}}
+        photos = [models.DocumentAsset(case_id=cid, filename=name, doc_type="product_photo", confidence=.3)
+                  for name in ("Shared Alias.jpg", "Foreign Product.jpg", "Product A.jpg")]
+        photos[-1].product_id = products[-1].product_id
+        db.add_all(photos); db.commit()
+        m._apply_agg_to_case(db, case, {"products": [], "materials": [], "pending": []}, documents=photos)
+        db.commit()
+        assert [p.product_id for p in photos] == [None, None, products[-1].product_id]
+
+
+def test_late_registration_does_not_apply_a_stale_verification(late_registration, monkeypatch):
+    cid, did, _ = late_registration
+    def changed_while_verifying(*args):
+        with SessionLocal() as other:
+            doc = other.get(models.DocumentAsset, did)
+            doc.fields = {"company_name": "Changed by reviewer"}
+            other.commit()
+        return {"verdict": "ok", "doc_type_ok": True, "field_issues": [], "summary": "Old input"}
+    monkeypatch.setattr(m.intake, "verify_extraction", changed_while_verifying)
+    with SessionLocal() as db:
+        case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+        m._verify_doc(db, doc, case)
+        assert case.company_name == "My Company" and case.nib is None
+        assert doc.fields == {"company_name": "Changed by reviewer"}
 
 
 @pytest.mark.parametrize("header, delimiter", [

@@ -7523,9 +7523,13 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
     edition_on = edition.enabled()
     replaceable_name = edition.company_name_pending if edition_on else _is_co_placeholder
     is_nib = doc.doc_type == "nib_business_license"
+    is_form = doc.doc_type == "application_form"
     candidates = ({k: f.get(k) for k in ("company_name", "nib", "address", "responsible_person")}
                   if is_nib else {k: f.get(k) for k in ("factory_reg_no", "factory_address")})
-    if not is_nib and not candidates.get("factory_address"):
+    if is_form:
+        candidates = {k: f.get(k) for k in ("company_name", "address", "responsible_person",
+                                           "email", "phone", "factory_address")}
+    if not is_nib and not is_form and not candidates.get("factory_address"):
         candidates["factory_address"] = f.get("address")
     profile_keys = (("city", "city"), ("country", "country"), ("zip", "zip"),
                     ("office_phone", "phone"), ("business_type", "business_type"),
@@ -7533,6 +7537,12 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
                     ("company_name_ko", "company_name_ko"), ("company_name_en", "company_name_en"),
                     ("responsible_person_en", "responsible_person_en"), ("address_en", "address_en"),
                     ("total_employee", "employee_count")) if is_nib else (("total_employee", "employee_count"),)
+    if is_form:
+        profile_keys = tuple((key, key) for key in (
+            "city", "country", "zip", "office_phone", "business_type", "pic_name", "pic_title", "pic_phone", "pic_email",
+            "cp_name", "cp_title", "cp_phone", "cp_email", "registration_type", "application_type",
+            "registration_status", "product_type", "marketing_type", "production_capacity", "si_halal")) + (
+                ("total_employee", "employee_count"),)
     profile = {k: f.get(src) for k, src in profile_keys}
     if is_nib:
         for key in ("company_name", "responsible_person"):
@@ -7633,6 +7643,9 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         if current == value or (not authoritative and _autofill_key(current, src) == _autofill_key(value, src)):
             return
         blocked = reason
+        if (is_form and field == "factory_address" and f.get("factory_company_name")
+                and _autofill_company_key(f["factory_company_name"]) != company_key):
+            blocked = "company_conflict"
         if first_registration_nib_only and scope == "case" and field == "nib":
             blocked = None
         if base_case is not None and scope in ("case", "profile"):
@@ -7675,7 +7688,7 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         applied[key] = value
 
     # 번호와 주소가 다른 공장이라면 일부 빈 필드도 섞지 않는다.
-    if not is_nib and not reason:
+    if not is_nib and not is_form and not reason:
         if any(getattr(c, k) and _autofill_key(getattr(c, k)) != _autofill_key(v)
                for k, v in candidates.items()):
             reason = "factory_conflict"
@@ -7697,7 +7710,7 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
             org.name = applied["company_name"]
 
     # 신청 업체와 일치하는 공장만 조직 자산으로 등록한다. OEM 등은 사람이 선택한다.
-    if not is_nib and reason in (None, "factory_conflict") and candidates and company_matches:
+    if not is_nib and not is_form and reason in (None, "factory_conflict") and candidates and company_matches:
         facilities = db.query(models.Facility).filter_by(org_id=c.org_id).all()
         same_company = [v for v in facilities if _autofill_key(v.name) in {_autofill_key(n) for n in names}]
         linked = [v for v in same_company if v.facility_id in (c.facility_ids or [])]
@@ -8029,6 +8042,25 @@ def _material_source_names(fields):
              if item["kind"] == "material_names"])
 
 
+def _link_product_photos(db, c):
+    """Link an unassigned photo only to one existing same-case name or confirmed alias."""
+    db.flush()
+    products = db.query(models.Product).filter_by(case_id=c.case_id).all()
+    aliases = (c.profile_ext or {}).get("product_aliases") or {}
+    keys = {}
+    for product in products:
+        for name in [product.name, *aliases.get(product.product_id, [])]:
+            key = intake._norm_key(name)
+            if key:
+                keys.setdefault(key, set()).add(product.product_id)
+    for photo in (db.query(models.DocumentAsset).filter_by(case_id=c.case_id, doc_type="product_photo",
+                  product_id=None).populate_existing().with_for_update()):
+        name = os.path.splitext(os.path.basename(photo.filename or ""))[0]
+        matches = keys.get(intake._norm_key(name), set())
+        if len(matches) == 1:
+            photo.product_id = next(iter(matches))
+
+
 @automatic(when=lambda arguments: bool(arguments.get("documents")))
 def _apply_agg_to_case(db, c, agg, documents=(), *, material_sources=None, base_case=None):
     """목록 집계만 직접 반영한다. 업체·공장은 원문 문서별 소유권 게이트를 통과해야 한다."""
@@ -8038,6 +8070,7 @@ def _apply_agg_to_case(db, c, agg, documents=(), *, material_sources=None, base_
         _lock_autofill_cases(db, c.case_id)
     rejected_products = sm.rejected_product_autofill_names(db, c.case_id) if documents else set()
     if (agg.get("products") or agg.get("product_aliases") or rejected_products or
+            any(d.doc_type == "product_photo" for d in documents) or
             any(x["kind"] == "product_names" for x in agg.get("pending", []))):
         # 분석 대기 중 끝난 합치기·프로필 저장을 제품 판정 전에 읽는다.
         # 제품 작업이 없는 원료 전용 업로드는 기존처럼 스크리닝 이후에 잠근다.
@@ -8111,6 +8144,8 @@ def _apply_agg_to_case(db, c, agg, documents=(), *, material_sources=None, base_
                 raise
             return _apply_agg_to_case(db, c, agg, documents=documents, material_sources=material_sources, base_case=base_case)
     applied["products"], deferred = _autofill_products(db, c, agg, documents, rejected_products)
+    if agg.get("products") or any(d.doc_type == "product_photo" for d in documents):
+        _link_product_photos(db, c)
     applied["pending"] += deferred
     have_m = {_norm_material(m.name) for m in db.query(models.Material).filter_by(case_id=c.case_id)}
     structural_materials = {_norm_material(name) for doc in documents
@@ -8284,6 +8319,8 @@ _verify_lock = threading.Lock()
 def _verify_doc(db, d, c):
     """비동기 판정을 저장하고 실패한 문서의 미확인 자동 반영만 되돌린다."""
     from .routers import preassess_edition as edition
+    if d.doc_type == "product_photo":
+        return  # A photograph has no textual extraction to verify.
     if edition.enabled() and edition.attachment_status(d.filename):
         return  # ZIP intake already stored these attachments; no later text verification writes.
     doc_id, doc_type, filename = d.document_id, d.doc_type, d.filename
@@ -8341,6 +8378,10 @@ def _verify_doc(db, d, c):
                  {k: v for k, v in fields.items() if not k.startswith("_")})
     if c is not None and unchanged and (fl.get("_verify") or {}).get("verdict") == "fail":
         _revert_failed_autofill(db, c, d)
+    elif (edition.enabled() and unchanged and d.doc_type in intake._APPLICANT_DOCS
+          and (fl.get("_verify") or {}).get("verdict") in ("ok", "warn")):
+        # Late extraction / old skipped candidates use the same locked ownership gate.
+        _apply_owned_autofill(db, c, d)
     db.commit()
 
 

@@ -76,6 +76,7 @@ def _ctype(name):
 DOC_TYPES = [
     "nib_business_license",     # NIB/사업자등록증
     "factory_registration",     # 공장등록증
+    "application_form",         # GLHAC Form.1·2 (신청인·시설 정보)
     "product_list",             # 제품 목록
     "process_flow",             # 공정 흐름도
     "halal_certificate",        # 공급사 할랄 인증서
@@ -97,7 +98,7 @@ DOC_TYPES = [
 # 다른 경로가 직접 기록하는 유형(sjph_evidence — SJPH 증빙 적재 엔드포인트가 쓴다)을
 # 여기 넣으면 분류기가 일반 문서를 그쪽으로 끌어간다.
 # 선언된 전체 어휘는 DOC_TYPES_ALL 로 따로 둔다.
-DOC_TYPES_ALL = DOC_TYPES + ["sjph_evidence"]
+DOC_TYPES_ALL = DOC_TYPES + ["sjph_evidence", "product_photo"]
 
 # 서류명 3개 언어 — 도메인 사전(domain_dict.json)의 DOC 축에서 파생한다.
 # 전에는 여기 세 벌을 손으로 유지했는데, 같은 말을 사전과 코드가 따로 갖고 있어
@@ -1401,7 +1402,7 @@ def _parsed_result(result, text):
             _merge_tail_scan(fields, value)
         else:
             fields[key] = value
-    if not (text or "").strip():
+    if not (text or "").strip() and doc_type != "product_photo":
         fields["_empty"] = True
         result["confidence"] = 0.0
     if fields.get("_ocr_error"):
@@ -1711,6 +1712,20 @@ def _bounded_office_text(parts, limit):
 
 
 def _docx_parts(document):
+    from .application_form import is_application_form
+    formal = any(is_application_form(cell.text) for table in document.tables
+                 for row in table.rows for cell in row.cells)
+    if formal:
+        # These forms put labels and values in paragraphs within merged cells.
+        # Keep their boundaries and emit each XML cell once, including vertical merges.
+        for table in document.tables:
+            seen = set()
+            for row in table.rows:
+                for cell in row.cells:
+                    if cell._tc not in seen:
+                        seen.add(cell._tc)
+                        yield cell.text
+        return
     for paragraph in document.paragraphs:
         if paragraph.text.strip():
             yield paragraph.text
@@ -2025,6 +2040,17 @@ def _title_lines(text):
     return out
 
 
+def _korean_business_registration(text):
+    """NTS notices can precede the title in PDF/OCR reading order."""
+    text = (text or "")[:12000]
+    if not re.search(r"(?m)^\s*사\s*업\s*자\s*등\s*록\s*증(?:\s*명(?:\s*원)?)?[ \t]*$", text):
+        return False
+    compact = re.sub(r"\s+", "", text)
+    # A mention in a checklist is insufficient: require the registration form's labels.
+    return ("등록번호" in compact and sum(bool(re.search(pattern, compact)) for pattern in
+        (r"상호|법인명", r"대표자|성명", r"사업장소재지", r"개업[연년]월일")) >= 2)
+
+
 def certificate_invalid_marker(filename, text):
     """미발급/무효 표지를 인증서의 내용으로 해석하지 않는다(Sample ID는 제외)."""
     context = str(filename or "") + "\n" + str(text or "")
@@ -2086,6 +2112,9 @@ def refine_doctype_reason(name, llm_type, text=None):
     # 신청 목적이 명시된 제목만 우선한다. 본문의 Application No/용도는 근거가 아니다.
     if certificate_invalid_marker(name, text):
         return "other", "CERT_NOT_VALID"
+    from .application_form import is_application_form
+    if is_application_form(text):
+        return "application_form", "GLHAC Form.1·2 제목"
     if _request_document(name, text):
         return "other", _NAME_RULES[0][2]
     for pat, dt, why in _NAME_RULES:
@@ -2111,6 +2140,8 @@ def refine_doctype_reason(name, llm_type, text=None):
             ev = evidence_key_of(title)
             return dt, "제목줄 '%s' → 도메인사전 %s%s" % (
                 title[:40], key, ("·증빙 " + ev) if ev else "")
+    if _korean_business_registration(text):
+        return "nib_business_license", "국세청 사업자등록증 제목·등록번호·신청인 항목"
     return llm_type, None
 
 
@@ -2778,6 +2809,9 @@ _NAME_DECIDES = {"sjph_manual", "supplier_declaration", "process_flow",
 def _deterministic_fields(doc_type, text, *, explicit_only=False):
     """지원하는 유형의 명시적 필드만 읽는다. None은 파서 없음, {}는 근거 없음."""
     fields = {}
+    if doc_type == "application_form":
+        from .application_form import parse_fields
+        return parse_fields(text)
     if doc_type in ("halal_certificate", "quality_cert"):
         labels = {
             "cert_no": r"(?:certificate[ \t]*(?:no\.?|number|№)|cert[ \t]*no\.?|"
@@ -3309,8 +3343,31 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
     return _reference_document(result, filename, text)
 
 
+def _form_or_photo(name, text):
+    from .application_form import is_application_form
+    if is_application_form(text):
+        fields = _deterministic_fields("application_form", text)
+        fields["_sources"] = {key: "structural" for key in fields}
+        fields["_classification"] = {"source": "rule", "review": False, "rule_type": "application_form"}
+        return {"doc_type": "application_form", "confidence": .99, "fields": fields,
+                "field_sources": fields["_sources"], "decided_by": "rule"}
+    if (name.lower().rsplit(".", 1)[-1] in _IMG and len(re.sub(r"\s+", "", text or "")) < 40
+            and not getattr(text, "parse_fields", {}).get("_ocr_error")):
+        rule_type, reason = refine_doctype_reason(name, None, text)
+        if reason and rule_type != "product_photo" and not (
+                rule_type == "other" and ("전용 유형 없음" in reason or "제품 라벨" in reason)):
+            return None  # Preserve identified documents, including operational records.
+        return {"doc_type": "product_photo", "confidence": .3, "decided_by": "rule",
+                "fields": {"_classification": {"source": "rule", "review": True,
+                           "rule_type": "product_photo", "reason": "sparse_image"}}}
+    return None
+
+
 def classify(name, text):
     name = _nfc(name)
+    special = _form_or_photo(name, text)
+    if special is not None:
+        return _parsed_result(special, text)
     if ai_local.provider() != "none" and (text or "").strip():
         result = _extract_ai_document(name, text, stage="classify")
     else:
@@ -3422,6 +3479,7 @@ def _classify_text(name, text):
 
 # 개별 업로드 컨텍스트 파싱 — doc_type별 추출 필드 스펙
 _FIELD_SPEC = {
+    "application_form": ("GLHAC Form.1·2 신청인·시설 정보(명시 라벨만 결정론 추출)", "{}"),
     "nib_business_license": ("회사명, NIB(사업자등록번호), 주소(도·시·국가 전체), 도시, 도(주), 국가, 우편번호, 회사 전화번호, 사업의 종류/업태, 개업일(YYYY-MM-DD), 법인등록번호, 대표자(성명), 영문 대표자명, 영문 회사명, 영문 주소",
                              '{"company_name":null,"nib":null,"address":null,"city":null,"province":null,"country":null,"zip":null,"phone":null,"business_type":null,"establishment_date":null,"corporate_reg_no":null,"responsible_person":null,"responsible_person_en":null,"company_name_en":null,"address_en":null}'),
     "factory_registration": ("등록된 회사명, 사업자번호(있으면), 공장등록번호, 공장 주소(도·시·국가 전체), 도시, 도(주), 국가, 우편번호, 공장 전화번호(Tel), 총 직원 수(숫자)",
@@ -3671,13 +3729,18 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
             key = {"reg_no": "factory_reg_no", "address": "factory_address", "city": "factory_city",
                    "country": "factory_country", "zip": "factory_zip", "phone": "factory_phone"}.get(key, key)
         elif change.get("scope") == "profile":
-            key = {"office_phone": "phone", "total_employee": "employee_count"}.get(key, key)
+            key = {"office_phone": "office_phone" if doc_type == "application_form" else "phone",
+                   "total_employee": "employee_count"}.get(key, key)
         if key:
             candidates.append((key, change.get("value")))
+    form_rules = _deterministic_fields(doc_type, text) if doc_type == "application_form" else None
     for key, value in candidates:
         if key in ("measurements", "measurements_meta"):
             continue
-        if not _field_value_grounded(key, value, text) and not any(x["field"] == key for x in issues):
+        grounded = (isinstance(value, str) and key in form_rules and
+                    normalized_text(value) == normalized_text(form_rules[key])) if form_rules is not None else (
+                        _field_value_grounded(key, value, text))
+        if not grounded and not any(x["field"] == key for x in issues):
             issues.append({"field": key, "code": "ungrounded_value", "issue": "원문 값·역할·형식 대조 불일치"})
     for key, value in (fields or {}).get("_rejected_identifiers", {}).items():
         if not autofill_value_in_text(key, value, text) and not any(x["field"] == key for x in issues):
@@ -3686,6 +3749,16 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
             and _field_value_grounded("company_name", shown["company_name"], text)
             and company_key(shown["company_name"]) != company_key(case_company)):
         issues.append({"field": "company_name", "code": "company_name_mismatch", "issue": "등록 업체명과 원문 업체명이 다름"})
+    if form_rules is not None:
+        actual_type, _ = refine_doctype_reason("", None, text)
+        mismatch = actual_type != "application_form"
+        if mismatch:
+            issues.append({"field": "document", "code": "document_type_mismatch", "issue": "GLHAC Form.1·2 제목 없음"})
+        failed = any(row["code"] != "company_name_mismatch" for row in issues)
+        return {"verdict": "fail" if failed else "warn" if issues else "ok",
+                "summary": "GLHAC Form.1·2 라벨 대조 불일치" if failed else "GLHAC Form.1·2 라벨 대조 완료",
+                "doc_type_ok": not mismatch, "detected_type": actual_type if mismatch else None,
+                "field_issues": issues, "source": "rule", "applicant_action_required": mismatch}
     provider = ai_local.provider()
     shown_json = json.dumps(shown, ensure_ascii=False)
     limits = {}
@@ -3766,6 +3839,11 @@ def parse_typed(doc_type, filename, data):
 def parse_typed_text(doc_type, filename, text):
     """확보한 본문에서 해당 유형의 필드만 추출 — 칸 교정 때 파일·OCR을 다시 읽지 않는다."""
     filename = _nfc(filename)
+    special = _form_or_photo(filename, text)
+    if special is not None and (special["doc_type"] != "product_photo" or
+                                doc_type in (None, "other", "product_photo")):
+        special.update(text=text, text_len=len(text or ""), excerpt=(text or "")[:300])
+        return _parsed_result(special, text)
     if ai_local.provider() != "none" and (text or "").strip():
         result = _extract_ai_document(filename, text, doc_type=doc_type)
     else:
@@ -3857,7 +3935,7 @@ def _parse_typed_text(doc_type, filename, text):
     return out
 
 
-_APPLICANT_DOCS = ("nib_business_license", "factory_registration")
+_APPLICANT_DOCS = ("nib_business_license", "factory_registration", "application_form")
 # 제품/원재료명을 신뢰할 카탈로그 문서 유형(기록·타목록의 오염 방지)
 # material_list(전성분표)도 시트명 기반 완제품 추출 대상이므로 포함
 _PRODUCT_SRC = {"product_list", "sjph_manual", "material_list", "coa_msds", "product_label"}
