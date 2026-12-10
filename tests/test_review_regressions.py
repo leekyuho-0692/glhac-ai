@@ -383,12 +383,12 @@ def test_10_crlf_registration_and_cross_field_negation(case):
     assert not screening.screen_text("does not\ncontain pork")["haram_hits"]
 
 
-def test_10_non_halal_quantitative_fail_still_blocks_draft(case):
+def test_10_non_halal_quantitative_fail_requires_visible_supplement(case):
     db, c = case
     document(case, fields={"material_names": ["Water"]})
     db.add(models.MaterialMeasurement(case_id=c.case_id, param_key="lead_ppm", value=100, verdict="fail")); db.commit()
     draft = pe._build_draft(db, c, pe._documents(db, c.case_id))
     section = draft["sections"]["materials"]
-    assert m._case_quant_verdict(db, c.case_id) == "fail" and section["verdict"] == "reject"
+    assert m._case_quant_verdict(db, c.case_id) == "fail" and section["verdict"] == "supplement"
     assert section["other_measurements"][0]["verdict"] == "fail"
-    assert not any(g.get("parameter") == "lead_ppm" for g in draft["grounds"])
+    assert any(g.get("parameter") == "lead_ppm" for g in draft["grounds"])

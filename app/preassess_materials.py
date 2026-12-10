@@ -7,7 +7,7 @@ import re
 import unicodedata
 from functools import lru_cache
 
-from . import intake, screening
+from . import intake, screening, preassess_context
 
 
 GROUPS = ("product", "packaging", "processing_aid")
@@ -59,7 +59,13 @@ def source_group(doc):
     context += " " + " ".join(re.findall(
         r"(?:recommended\s*use|identified\s*use|권고\s*용도|제품의\s*용도)\s*[:：]\s*([^\n]+)",
         doc.text_full or doc.text_excerpt or "", re.I))
-    if re.search(r"제조\s*관련\s*물질|세정|윤활|cleaning|lubricant|machinery", context, re.I):
+    if doc.doc_type == "coa_msds":
+        body = doc.text_full or doc.text_excerpt or ""
+        if re.search(r"살충|방역|살균제|구서제|pesticide|insecticide|rodenticide|"
+                     r"fipronil|deltamethrin|dinotefuran", body, re.I):
+            context += " facility chemical"
+    if re.search(r"제조\s*관련\s*물질|세정|세척|살충|방역|시설관리|유한락스|퐁퐁|latex|"
+                 r"윤활|cleaning|lubricant|machinery|facility chemical", context, re.I):
         return "processing_aid", "manufacturing_document"
     if re.search(r"포장|packaging|lid\s*paper|al\s*foil|실린지|syringe|pvdc\s*film", context, re.I):
         return "packaging", "packaging_document"
@@ -72,12 +78,18 @@ _SOURCE_CHECK = re.compile(r"collagen|콜라겐|gelatin|젤라틴|stear|스테�
     r"tallow|beef|bovine|blood|혈액|hemoglobin|casein|카제인|enzyme|효소|"
     r"lard|돈지|라드|우지|swine|rennet|레넷|whey|유청|유당|cysteine|시스테인|"
     r"chondroitin|콘드로이틴|squalane|스쿠알란|lanolin|라놀린|keratin|케라틴|"
-    r"carmine|카민|cochineal|코치닐|wine|와인|shellac|셸락|쉘락", re.I)
+    r"carmine|카민|cochineal|코치닐|wine|와인|shellac|셸락|쉘락|erucamide|oleamide|에루카|올레아|"
+    r"fragrance|flavou?r|향료|unknown|미상|혼합|mixture|blend", re.I)
 _SYNTHETIC = {_key(n) for n in (
     "Polyethylene", "Polyethylene terephthalate (PET)", "Polypropylene", "PP",
     "PVC", "PVDC", "Polyvinyl chloride", "Polyvinylidene chloride", "HDPE", "LDPE", "LLDPE",
     "1-Butene polymer with ethene", "폴리염화비닐", "폴리염화비닐리덴", "MEK", "Methyl ethyl ketone",
     "Ethyl acetate", "초산에틸", "Aluminium", "Aluminum", "Al foil", "알루미늄", "Lead chromate", "크롬산 연")}
+_PACKAGING_LOW = re.compile(r"poly[\s(]*(?:ethylene|propylene|ester|olefin|vinyl)|폴리에|폴리올레핀|"
+    r"\b(?:LLDPE|HDPE|LDPE|PET|PVC|PVDC|PE|PP)\b|copolymer|\bpolymer\b|중합체|"
+    r"titanium\s*dioxide|이산화\s*티타|산화철|iron\s*oxide|calcium\s*carbonate|탄산칼슘|"
+    r"lead\s*chromate|크롬산\s*연|\bpaper\b|종이|\balumini?um\b|알루미늄|^AL\s*\(\d+\)$|"
+    r"methyl\s*ethyl\s*ketone|메틸\s*에틸\s*케톤|ethyl\s*acetate|초산\s*에틸", re.I)
 _PLANTS = re.compile(r"^(?:병풀|레몬|보검선인장|싸리나무껍질|도둑놈의지팡이뿌리|알로에|녹차|"
     r"알로에베라잎|은행나무잎|참당귀뿌리|코치닐선인장|티트리잎|페퍼민트잎|"
     r"centella\s+asiatica|citrus\s+limon|aloe(?:\s+barbadensis)?|camellia\s+sinensis)\s*"
@@ -99,6 +111,9 @@ def classify_row(row):
     if row.get("certificates"):
         # Receipt linkage is not a validity decision. The label deliberately says linked.
         return "certificate_linked", ["certificate_document_linked"]
+    if row.get("group") == "packaging" and all(_key(n) in _SYNTHETIC or _PACKAGING_LOW.search(identity(n)[1])
+                                               for n in dict.fromkeys([canonical, *names])):
+        return "low_risk", ["synthetic_or_mineral_packaging"]
     try:
         if names and all(intake._material_screening_safe(screening.screen_merged(n))
                          for n in dict.fromkeys([canonical, *names])):
@@ -112,19 +127,31 @@ def certificate_products(doc):
     """Exact rows under certificate product headings; filenames are never proof."""
     text = doc.text_full or doc.text_excerpt or ""
     fields = doc.fields or {}
-    names, in_products = [], False
+    names, in_products, description_table, next_product = [], False, False, False
     for line in text.splitlines():
         line = line.strip()
         if re.search(r"daftar\s*produk|nama\s*produk\s*/\s*product\s*name|^products?\s*[:：]|"
-                     r"^product\s*name\s*[:：]|^제품명\s*[:：]", line, re.I):
+                     r"^product\s*name\s*[:：]|^제품명\s*[:：]|^DESCRIPTION\s*:", line, re.I):
             in_products = True
+            description_table = bool(re.match(r"^DESCRIPTION\s*:", line, re.I))
             inline = re.split(r"[:：]", line, maxsplit=1)
             if len(inline) == 2 and inline[1].strip():
                 names.append(inline[1].strip())
             continue
         if in_products and re.match(r"^(?:Hal\s+\d|Page\s+\d|Diterbitkan|Issued\s|KEPALA|REPUBLIK|"
-                                    r"Nomor|Certificate\s*Number|Nama\s*Pelaku|Company|Factory|Alamat)", line, re.I):
+                                    r"Nomor|Certificate\s*Number|Nama\s*Pelaku|Company|Factory|Alamat|"
+                                    r"This\s+certificate|Terms|Conditions|Validity)", line, re.I):
             in_products = False
+        if in_products and description_table:
+            if re.fullmatch(r"\d{1,3}", line):
+                next_product = True
+            elif re.match(r"^\d{1,3}[.)]?\s+\D", line):
+                names.append(re.sub(r"^\d+[.)]?\s+", "", line))
+                next_product = False
+            elif next_product and line and not re.fullmatch(r"\d+|CODE:", line, re.I):
+                names.append(line)
+                next_product = False
+            continue
         if in_products and line and not re.fullmatch(r"\d+|no\.?|nama\s*produk.*|product\s*name", line, re.I):
             names.append(re.sub(r"^\d+[.)]?\s+", "", line))
     # Structured fields still need an exact name in the body (not a filename).
@@ -159,11 +186,14 @@ def certificate_facts(doc):
 
 
 @lru_cache(maxsize=128)
-def _document_scan(text, ontology_token):
+def _document_scan(text, ontology_token, doc_type="", filename="", products=()):
     """Polling the receipt and draft must not rescan unchanged long MSDS bodies."""
-    scan = screening.screen_text(intake._material_scan_text(text))
+    contextual, exclusions, declarations = preassess_context.prepare(text, doc_type, filename, products)
+    scan = screening.screen_text(intake._material_scan_text(contextual))
+    scan["context_exclusions"] = exclusions + scan.get("context_exclusions", [])
+    scan["negated_hits"] = declarations + scan.get("negated_hits", [])
     hits = [h for h in scan["ontology_hits"] if h["status"] in ("haram", "mushbooh") or h["severity"] == "high"]
-    return scan, {h["uid"]: screening.risk_evidence(text, h["uid"]) for h in hits}
+    return scan, {h["uid"]: screening.risk_evidence(contextual, h["uid"]) for h in hits}
 
 
 def project(sources):
@@ -171,11 +201,15 @@ def project(sources):
     docs = sources["docs"]
     ontology_token = (id(screening._CACHE["by_alias"]), id(screening._CACHE["negated"]))
     by_doc = {d.document_id: d for d in docs}
-    rows, suspects, findings, declarations = {}, [], [], []
+    rows, suspects, findings, declarations, exclusions = {}, [], [], [], []
+    resolved_findings = set()
     raw, seen_raw = [], set()
     # Only names on the same numbered row are bilingual aliases. A shared generic
     # name on another row must not connect two different substances transitively.
-    sheet_rows, sheet_names, canonical_rows = {}, {}, {}
+    sheet_rows, sheet_names, conflicting_rows = {}, {}, set()
+    sheet_details = {}
+    product_names = {_key(n) for d in docs for f in (d.fields or {}).get("_sheet_forms", [])
+                     for row in f.get("products", []) for n in row["names"]}
     for doc in docs:
         for form in (doc.fields or {}).get("_sheet_forms", []):
             for material in form.get("materials", []):
@@ -185,7 +219,11 @@ def project(sources):
                 canonical = next((_IDENTITIES[_key(n)] for n in names if _key(n) in _IDENTITIES), names[0])
                 location = (doc.document_id, form["sheet"], material["row"])
                 sheet_rows[location] = identity(canonical)
-                canonical_rows.setdefault(identity(canonical)[0], set()).add(location)
+                sheet_details[location] = {k: material[k] for k in ("material_type", "manufacturer") if material.get(k)}
+                known = {it.ingredient_uid for n in names
+                         if (it := screening._CACHE['by_alias'].get(screening._norm_key(n)))}
+                if len(known) > 1:
+                    conflicting_rows.add(location)
                 for name in names:
                     sheet_names.setdefault((doc.document_id, _key(name)), set()).add(location)
 
@@ -215,7 +253,15 @@ def project(sources):
                               "row": material["row"]})
         text = doc.text_full or doc.text_excerpt or ""
         can_scan = bool(text and screening._CACHE["by_alias"])
-        scan, evidence = (_document_scan(text, ontology_token) if can_scan else (fields.get("_tail_screening", {}), {}))
+        scan, evidence = (_document_scan(text, ontology_token, doc.doc_type, doc.filename,
+            tuple(certificate_products(doc)) if doc.doc_type == "halal_certificate" else ()) if can_scan
+            else (fields.get("_tail_screening", {}), {}))
+        context_exclusions = list(scan.get("context_exclusions", []))
+        context_exclusions.extend(item for item in (fields.get("_tail_screening") or {}).get("context_exclusions", [])
+                                  if item not in context_exclusions)
+        exclusions.extend({**item, "document_id": doc.document_id, "filename": doc.filename}
+                          for item in context_exclusions)
+        excluded_uids = {item['uid'] for item in context_exclusions}
         old_hits = (fields.get("_tail_screening") or {}).get("risk_hits",
                     (fields.get("_tail_screening") or {}).get("haram_hits", []))
         current_hits = scan.get("risk_hits", scan.get("haram_hits", []) if not can_scan else
@@ -225,9 +271,17 @@ def project(sources):
         negated = {item.ingredient_uid for declaration in scan.get("negated_hits", [])
                    for alias, item in screening._CACHE["by_alias"].items()
                    if screening._contains_alias(screening._norm_key(declaration["declaration"]), alias, item)}
+        negated.update(item['uid'] for item in scan.get('negated_hits', []) if item.get('uid'))
         for hit in [*current_hits, *[h for h in old_hits if h["uid"] not in current]]:
             missing_context = not can_scan or fields.get("_truncated") or fields.get("_truncations")
             resolved = not missing_context and hit["uid"] in negated and hit["uid"] not in current
+            if resolved:
+                resolved_findings.add((doc.document_id, hit['name']))
+            if resolved and any(item.get("uid") == hit["uid"] and item.get("reason") == "negative_test_result"
+                                for item in scan.get("negated_hits", [])):
+                continue
+            if not missing_context and hit["uid"] in excluded_uids and hit["uid"] not in current:
+                continue  # Full source sentence is retained in context_exclusions.
             disposition = ("negative_declaration" if resolved else
                            "evidence_unavailable" if missing_context and (not can_scan or hit["uid"] not in current) else
                            "not_reproduced" if hit["uid"] not in current else "risk_keyword")
@@ -249,7 +303,9 @@ def project(sources):
         doc = by_doc.get(item.get("document_id"))
         # A tail risk is an ontology concept, not an extracted composition row.
         if item.get("reason") == "source_risk":
-            if not any(f["name"] == name and f["document_id"] == item.get("document_id") for f in findings):
+            if (item.get('document_id'), name) in resolved_findings:
+                continue
+            if not any(f.get("name") == name and f["document_id"] == item.get("document_id") for f in findings + exclusions):
                 unavailable = not doc or not (doc.text_full or doc.text_excerpt) or (doc.fields or {}).get("_truncated")
                 findings.append({"name": name, "document_id": item.get("document_id"),
                     "filename": doc.filename if doc else item.get("filename"), "evidence": [],
@@ -266,6 +322,12 @@ def project(sources):
                 # already preserve each occurrence and its exact bilingual pair.
                 continue
         flags = intake._material_suspicion(name)
+        if _key(name) in product_names and doc:
+            exclusions.append({"name": name, "reason": "finished_product", "disposition": "context_excluded",
+                "document_id": doc.document_id, "filename": doc.filename,
+                "evidence": f"{item.get('sheet', '')} · {item.get('row', '')} · {name}",
+                "needs_confirmation": True})
+            flags = {"suspect": "product_material_conflict", "suspect_reason": "제품 목록과 원재료 목록에 중복 기재됨"}
         if item.get("suspect"):
             flags = {**flags, "suspect": item["suspect"], "suspect_reason": item.get("suspect_reason")
                      or flags.get("suspect_reason") or intake._MATERIAL_SUSPECT_REASONS.get(item["suspect"], "원문 확인 필요")}
@@ -278,7 +340,9 @@ def project(sources):
                 suspects.append(suspect)
             continue
         key, canonical = sheet_rows.get(location, identity(name))
-        storage_key = (key, location) if location in sheet_rows and len(canonical_rows[key]) > 1 else key
+        # Exact normalized identities merge across documents/sheets. Conflicting
+        # bilingual pairs cannot create a transitive alias bridge (Water ↔ Lard).
+        storage_key = (key, location) if location in conflicting_rows else key
         row = rows.setdefault(storage_key, {"normalized_name": key, "name": canonical, "value": canonical,
             "document_id": item.get("document_id"),
             "original_names": [], "sources": [], "groups": [], "material_ids": [], "risk_reasons": [],
@@ -292,6 +356,7 @@ def project(sources):
                 row["groups"].append(group)
             source = {"document_id": doc.document_id, "filename": doc.filename, "group": group,
                       "group_reason": basis, "original_name": name,
+                      **sheet_details.get(location, {}),
                       **{k: item[k] for k in ("sheet", "row") if k in item}}
             if source not in row["sources"]:
                 row["sources"].append(source)
@@ -344,4 +409,5 @@ def project(sources):
     ordered = sorted(rows.values(), key=lambda r: (GROUPS.index(r["group"]), r["normalized_name"]))
     return {"rows": ordered, "groups": [{"key": group, "count": sum(r["group"] == group for r in ordered),
             "rows": [r for r in ordered if r["group"] == group]} for group in GROUPS],
-            "suspects": suspects, "risk_keywords": findings, "negative_declarations": declarations}
+            "suspects": suspects, "risk_keywords": findings, "negative_declarations": declarations,
+            "context_exclusions": exclusions}

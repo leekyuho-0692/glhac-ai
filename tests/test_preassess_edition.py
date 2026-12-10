@@ -371,11 +371,11 @@ def test_submit_guards_then_idempotent_assignment_and_new_drafts(client, actors,
     assert submit(client, actors, cid).json()["detail"]["code"] == "NO_DOCUMENTS"
     did = documents(cid, pending=True)
     r = submit(client, actors, cid)
-    assert r.status_code == 409 and r.json()["detail"]["code"] == "ANALYSIS_IN_PROGRESS"
+    assert r.status_code == 200 and r.json()["submit_requested"]
     with SessionLocal() as db:
         db.get(models.DocumentAsset, did).confidence = .99; db.commit()
     monkeypatch.setattr(m, "_verify_inflight", {did})
-    assert submit(client, actors, cid).status_code == 409
+    assert submit(client, actors, cid).json()["submit_requested"]
     monkeypatch.setattr(m, "_verify_inflight", set())
     assert submit(client, actors, cid).json() == {"ok": True, "case_id": cid,
         "reviewer": actors["reviewer"]["username"], "draft_status": "draft"}
@@ -413,11 +413,12 @@ def test_concurrent_submit_assigns_once(client, actors, monkeypatch, reviewer_ke
     monkeypatch.setenv("GLHAC_PE_REVIEWER", reviewer["username"])
     cid = create(client, actors); documents(cid)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda _: submit(client, actors, cid), range(2)))
+        responses = list(pool.map(lambda _: client.post(f"/pe/cases/{cid}/submit",
+            headers=actors['applicant']['headers'], json={'request_id': 'same-click'}), range(2)))
     assert all(r.status_code == 200 for r in responses), [r.text for r in responses]
     assert events(cid, "ops.auditor_assigned") == [{"auditor_id": reviewer["uid"],
                                                   "auditor_name": reviewer["username"]}]
-    assert len(events(cid, "pe.draft")) == 2
+    assert len(events(cid, "pe.draft")) == 1
 
 
 def test_private_drafts_lists_current_assignment_and_file_abac(client, actors):
@@ -750,7 +751,8 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
     assert {row["name"]: row.get("certificate_numbers", []) for row in section["materials"]} == expected
     suspects = section["suspect_candidates"]
     assert {"Germany", "ID00110012345", "PT Sugar Labs"} <= {row["value"] for row in suspects}
-    assert len({row["document_id"] for row in suspects if row["value"] == "Germany"}) >= 2
+    assert len({row["document_id"] for row in suspects if row["value"] == "Germany"}) == 1
+    assert any(row["status"] == "duplicate" for row in check["documents"])
     assert len(intake_mail) == 1
     mail = intake_mail[0]
     assert "4. 다음 원재료의 공급사 할랄인증서를 올려 주세요: Gelatin" in mail["text"]

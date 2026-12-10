@@ -260,6 +260,7 @@ def startup_warning():
             if _reviewer(db) is None:
                 _m.log.warning("PE_REVIEWER_NOT_CONFIGURED: GLHAC_PE_REVIEWER must name an existing auditor or admin")
         _start_intake_notice_reaper()
+        resume_requested_submissions()
 
 
 def install(app):
@@ -273,6 +274,9 @@ def _latest(db, case_id, action):
     if action == "pe.draft":
         drafts = _drafts(db, case_id)
         return drafts[-1] if drafts else None
+    if action in ("pe.submit_requested", "pe.submit_completed"):
+        return max(db.query(_m.models.WorkflowEvent).filter_by(case_id=case_id, action=action),
+                   key=lambda e: ((e.payload or {}).get("request_sequence", 0), e.created_at, e.event_id), default=None)
     return (db.query(_m.models.WorkflowEvent).filter_by(case_id=case_id, action=action)
             .order_by(_m.models.WorkflowEvent.created_at.desc(), _m.models.WorkflowEvent.event_id.desc()).first())
 
@@ -300,6 +304,32 @@ def _documents(db, case_id):
             .order_by(_m.models.DocumentAsset.created_at, _m.models.DocumentAsset.document_id).all())
 
 
+def _unique_documents(docs):
+    """Identical bytes count once; retain every uploaded file in the receipt."""
+    unique, duplicates, hashes = [], {}, {}
+    for doc in docs:
+        if doc.file_hash and doc.file_hash in hashes:
+            duplicates[doc.document_id] = hashes[doc.file_hash]
+        else:
+            unique.append(doc)
+            if doc.file_hash:
+                hashes[doc.file_hash] = doc.document_id
+    return unique, duplicates
+
+
+def _edition_measurements(db, case_id, docs):
+    document_ids = {d.document_id for d in _unique_documents(docs)[0]}
+    measurements = {}
+    def rank(row):
+        return (_m._QUANT_RANK[_m._measurement_verdict(row)], row.value if row.value is not None else float('-inf'))
+    for row in db.query(_m.models.MaterialMeasurement).filter_by(case_id=case_id):
+        if row.param_key not in _m.QUANT_CRITERIA or (row.document_id and row.document_id not in document_ids):
+            continue
+        if row.param_key not in measurements or rank(row) > rank(measurements[row.param_key]):
+            measurements[row.param_key] = row
+    return measurements
+
+
 _ATTACHMENT_STATUSES = {**dict.fromkeys((".mp4", ".mov", ".webm", ".m4v"), "attached"),
                         **dict.fromkeys((".hwp", ".doc", ".xls"), "unsupported")}
 
@@ -310,26 +340,32 @@ def attachment_status(filename):
 
 def _busy(docs):
     # NULL confidence also covers queue overflow / disabled / other worker processes.
-    docs = [d for d in docs if not attachment_status(d.filename) and d.doc_type != "product_photo"]
+    docs = [d for d in _unique_documents(docs)[0] if not attachment_status(d.filename) and d.doc_type != "product_photo"]
     return _m._problem_documents_busy(docs) or any(
         d.confidence is None and not (d.fields or {}).get("_ocr_error") for d in docs)
 
 
 def _revision(db, case_id, docs):
+    docs = _unique_documents(docs)[0]
     materials = _m.sm.materials(db, case_id)
     value = {"documents": [[d.document_id, d.row_version, d.file_hash, d.confidence, d.fields]
                            for d in docs],
              "materials": sorted([[m.material_id, m.name, m.screen_result, m.screen_status,
                                     m.evidence_provided, m.source_known, m.source, m.cert, m.cert_no] for m in materials]),
-             "quant": _m._quant_blockers(db, case_id)}
+             "quant": [{"param_key": key, "verdict": _m._measurement_verdict(row), "value": row.value,
+                        "measurement_id": row.measurement_id, "document_id": row.document_id}
+                       for key, row in sorted(_edition_measurements(db, case_id, docs).items())]}
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
 def _intake_sources(db, c, docs):
     """Shared stored intake facts; retain candidates without deciding eligibility."""
+    all_docs = docs
+    docs, duplicates = _unique_documents(docs)
+    document_ids = {d.document_id for d in docs}
     aggregate = _m.aggregate_document_fields(docs)
     pending = [dict(item) for item in _m._pending_extractions(db, c.case_id)
-               if item.get("kind") == "material_names"]
+               if item.get("kind") == "material_names" and item.get("document_id") in document_ids]
     # Also retain raw candidates if a legacy dismissal hid them from pending_extractions.
     known = {(p.get("document_id"), p.get("value")) for p in pending}
     for doc in docs:
@@ -398,7 +434,7 @@ def _intake_sources(db, c, docs):
         if numbers and not item.get("suspect"):
             item.update(certificate_numbers=numbers, risk_reasons=["cert_number_present"])
     pending.sort(key=lambda item: (str(item.get("document_id", "")), str(item.get("value", ""))))
-    return {"docs": docs, "aggregate": aggregate, "pending": pending,
+    return {"docs": docs, "all_docs": all_docs, "duplicates": duplicates, "aggregate": aggregate, "pending": pending,
             "certificate_numbers": certificate_numbers, "materials": materials,
             "certificate_links": certificate_links}
 
@@ -406,6 +442,7 @@ def _intake_sources(db, c, docs):
 def _build_draft(db, c, docs, *, sources=None):
     """Read existing deterministic verdicts; keep all conclusions staff-only."""
     sources = sources or _intake_sources(db, c, docs)
+    docs = sources["docs"]
     aggregate, pending = sources["aggregate"], sources["pending"]
     presentation = preassess_materials.project(sources)
     material_rows = presentation["rows"]
@@ -443,18 +480,30 @@ def _build_draft(db, c, docs, *, sources=None):
         reasons.append(_ground("documents", "BUSINESS_REGISTRATION_MISSING", "business_registration_missing"))
     reasons.append(_ground("documents", "DOCUMENTS_ANALYZED", "documents_analyzed", count=len(docs)))
     blocked = any(row.get("blocked") for row in material_rows)
-    measurements = _m._worst_measurements(db, c.case_id)
+    measurements = _edition_measurements(db, c.case_id, docs)
     halal_parameters = {"ethanol_pct", "pork_dna"}
-    quant = _m._case_quant_verdict(db, c.case_id)
-    material_verdict = "reject" if blocked or quant == "fail" else "ready"
+    quant = max((_m._measurement_verdict(r) for r in measurements.values()), key=_m._QUANT_RANK.get, default="unknown")
+    halal_fail = any(key in halal_parameters and _m._measurement_verdict(row) == "fail"
+                     for key, row in measurements.items())
+    material_verdict = "reject" if blocked or halal_fail else "ready"
     if material_verdict == "ready" and (not material_rows or presentation["suspects"] or
             any(r["needs_confirmation"] or r.get("certificate_review_required")
-                for r in material_rows + presentation["risk_keywords"]) or quant == "review"):
+                for r in material_rows + presentation["risk_keywords"]) or quant in ("review", "fail")):
         material_verdict = "supplement"
     if material_verdict != "ready":
         reasons.append(_ground("materials", "MATERIAL_BLOCKED" if blocked else "MATERIAL_REVIEW", "material_review"))
-    for issue in _m._quant_blockers(db, c.case_id):
+    for key, row in measurements.items():
+        verdict = _m._measurement_verdict(row)
+        if verdict == "pass":
+            continue
+        issue = {"param_key": key, "code": "MEASUREMENT_FAILED" if verdict == "fail" else "MEASUREMENT_REVIEW_REQUIRED",
+                 "document_id": row.document_id, "measurement_id": row.measurement_id}
         if issue["param_key"] not in halal_parameters:
+            doc = next((d for d in docs if d.document_id == row.document_id), None)
+            reasons.append({**_ground("materials", "NON_HALAL_MEASUREMENT_REVIEW", "non_halal_measurement_review",
+                filename=doc.filename if doc else "-", parameter=key), **issue,
+                "code": "NON_HALAL_MEASUREMENT_REVIEW", "filename": doc.filename if doc else None,
+                "parameter": key})
             continue
         reasons.append({**_ground("materials", issue["code"], "measurement_review", parameter=issue["param_key"]),
                         "document_id": issue["document_id"], "measurement_id": issue["measurement_id"]})
@@ -482,6 +531,7 @@ def _build_draft(db, c, docs, *, sources=None):
         confirmation_needed=[r for r in material_rows if not r["registered"]],
         material_groups=presentation["groups"], suspect_candidates=presentation["suspects"],
         risk_keywords=presentation["risk_keywords"], negative_declarations=presentation["negative_declarations"],
+        context_exclusions=presentation.get("context_exclusions", []),
         other_measurements=[{"param_key": key, "value": row.value, "unit": row.unit,
             "verdict": _m._measurement_verdict(row), "document_id": row.document_id,
             "measurement_id": row.measurement_id} for key, row in measurements.items() if key not in halal_parameters])
@@ -499,7 +549,7 @@ def _intake_lang(lang=None):
     return lang if lang in ("ko", "en", "id") else "ko"
 
 
-def _document_data(doc, lang):
+def _document_data(doc, lang, duplicate_of=None):
     """One reading status for the checklist, file list, receipt and email."""
     tr = _dictionary()[_intake_lang(lang)]
     status = attachment_status(doc.filename)
@@ -515,11 +565,16 @@ def _document_data(doc, lang):
         else:
             status = ("recognized" if doc.doc_type in _m.intake.DOC_TYPES_ALL and doc.doc_type != "other"
                       else "unrecognized")
+    if duplicate_of:
+        status = "duplicate"
     label_key = ("intake_doc_photo_review" if status == "attached" and doc.doc_type == "product_photo"
                  and doc.confidence is not None and doc.confidence < .5 else "intake_doc_" + status)
     return {"document_id": doc.document_id, "filename": doc.filename, "doc_type": doc.doc_type,
             "label": _doc_label(doc.doc_type, _intake_lang(lang)) or tr["other"],
-            "status": status, "status_label": tr[label_key]}
+            "status": status, "status_label": tr[label_key],
+            "auxiliary_doc_types": ["product_list"] if any(f.get("products") for f in (doc.fields or {}).get("_sheet_forms", [])
+                                                            if f.get("form") in (3, 4)) else [],
+            **({"duplicate_of": duplicate_of} if duplicate_of else {})}
 
 
 def _intake_check(db, c, lang, *, sources=None):
@@ -528,7 +583,8 @@ def _intake_check(db, c, lang, *, sources=None):
     tr = _dictionary()[lang]
     sources = sources or _intake_sources(db, c, _documents(db, c.case_id))
     docs, actions = sources["docs"], []
-    document_rows = [_document_data(doc, lang) for doc in docs]
+    document_rows = [_document_data(doc, lang, sources.get("duplicates", {}).get(doc.document_id))
+                     for doc in sources.get("all_docs", docs)]
     for row in document_rows:
         status = row["status"]
         if status in ("unreadable", "unsupported"):
@@ -546,21 +602,24 @@ def _intake_check(db, c, lang, *, sources=None):
             {"field": key, "label": tr["intake_field_" + key], "value": value if filled else None})
     presentation = preassess_materials.project(sources)
     reviewer_values = {_m.intake._norm_key(str(p.get("value") or "")) for p in presentation["suspects"]}
-    registered, confirmation, evidence_needed, name_needed = [], [], [], []
+    registered, confirmation, evidence_needed, name_needed, packaging_needed = [], [], [], [], []
     for candidate in presentation["rows"]:
         # Public receipt only: no screen verdicts, source sentences or staff judgments.
         row = {key: candidate[key] for key in ("name", "original_names", "group", "groups",
                                                "certificate_linked", "certificate_numbers")}
         row["certificate_issuers"] = list(dict.fromkeys(c["issuer"] for c in candidate["certificates"]))
-        needs_evidence = candidate["needs_confirmation"] and not row["certificate_linked"]
+        needs_evidence = (candidate["needs_confirmation"] and not row["certificate_linked"]
+                          and row["group"] != "processing_aid")
         if needs_evidence:
-            evidence_needed.append(row["name"])
+            (packaging_needed if row["group"] == "packaging" else evidence_needed).append(row["name"])
         if candidate["registered"]:
             registered.append({"material_id": candidate["material_id"], **row})
         else:
             codes = []
             if needs_evidence:
-                codes.append("certificate_missing")
+                codes.append("origin_missing" if row["group"] == "packaging" else "certificate_missing")
+            elif row["group"] == "processing_aid" and candidate["needs_confirmation"]:
+                codes.append("staff_review")
             confirmation.append({**row, "reason_codes": codes,
                                  "reasons": [tr["intake_reason_" + code] for code in codes]})
             if "name_confirmation" in codes:
@@ -570,8 +629,12 @@ def _intake_check(db, c, lang, *, sources=None):
             names=", ".join(name_needed))})
     if evidence_needed:
         actions.append({"code": "material_evidence", "text": tr["intake_action_certificates"].format(
-            names=", ".join(evidence_needed))})
+            names=", ".join(dict.fromkeys(evidence_needed)))})
+    if packaging_needed:
+        actions.append({"code": "material_evidence", "evidence_type": "origin_declaration",
+            "text": tr["intake_action_packaging_origin"].format(names=", ".join(dict.fromkeys(packaging_needed)))})
     uploaded = {d.doc_type for d in docs}
+    uploaded.update(kind for d in docs for kind in _document_data(d, lang)["auxiliary_doc_types"])
     missing = [{"doc_type": kind, "label": _doc_label(kind, lang)}
                for kind in _required_doc_types(c) if kind not in uploaded]
     actions = [{"code": "missing_document", "doc_type": row["doc_type"],
@@ -603,7 +666,9 @@ def _intake_mail(case_id, check):
         lines.extend(["", tr[title]])
         for row in check["materials"][key]:
             certificate = (tr["intake_certificate_linked"].format(numbers=", ".join(row["certificate_numbers"]))
-                           if row["certificate_linked"] else tr["intake_reason_certificate_missing"])
+                           if row["certificate_linked"] else tr["intake_reason_staff_review"] if row["group"] == "processing_aid"
+                           else tr["intake_reason_origin_missing"] if row["group"] == "packaging"
+                           else tr["intake_reason_certificate_missing"])
             lines.append(f"- {row['name']} · {certificate}")
         if not check["materials"][key]:
             lines.append(tr["intake_none"])
@@ -836,9 +901,10 @@ def _case_data(db, c, user, *, detail=False, lang=None):
             "reviewer": asg.get("auditor_name"), "result": _event_data(final)}
     if detail:
         docs = _documents(db, c.case_id)
+        _, duplicates = _unique_documents(docs)
         document_rows = []
         for doc in docs:
-            row = _document_data(doc, lang)
+            row = _document_data(doc, lang, duplicates.get(doc.document_id))
             document_rows.append({**row, "has_file": bool(doc.content_b64),
                                   "analysis_pending": row["status"] == "pending",
                                   "recognized": row["status"] == "recognized",
@@ -848,6 +914,7 @@ def _case_data(db, c, user, *, detail=False, lang=None):
                     intake_notice=_intake_notice_data(db, c.case_id, draft),
                     required_doc_types=_required_doc_types(c),
                     documents=document_rows,
+                    submit_requested=bool(_pending_submit_request(db, c.case_id)),
                     analysis_pending=_busy(docs), doc_request_history=_m._preassess_doc_requests(db, c.case_id),
                     draft_outdated=bool(draft and not final and
                         (draft.payload or {}).get("source_revision") != _revision(db, c.case_id, docs)))
@@ -891,6 +958,13 @@ def get_case(case_id: str, lang: str | None = None, user=Depends(_m.auth.get_cur
 
 class SubmitRequest(BaseModel):
     lang: Literal["ko", "en", "id"] | None = None
+    request_id: str | None = Field(default=None, max_length=128)
+
+
+def _pending_submit_request(db, case_id):
+    request = _latest(db, case_id, "pe.submit_requested")
+    completed = _latest(db, case_id, "pe.submit_completed")
+    return request if request and (not completed or (completed.payload or {}).get("request_id") != request.event_id) else None
 
 
 @router.post("/cases/{case_id}/submit")
@@ -904,11 +978,45 @@ def submit(case_id: str, background_tasks: BackgroundTasks, body: SubmitRequest 
     docs = _documents(db, case_id)
     if not docs:
         raise HTTPException(422, {"code": "NO_DOCUMENTS"})
-    if _busy(docs):
-        raise HTTPException(409, {"code": "ANALYSIS_IN_PROGRESS"})
     reviewer = _reviewer(db)
     if not reviewer:
         return JSONResponse({"code": "PE_REVIEWER_NOT_CONFIGURED"}, status_code=503)
+    request = _pending_submit_request(db, case_id)
+    if body and body.request_id:
+        previous = next((event for event in db.query(_m.models.WorkflowEvent).filter_by(
+            case_id=case_id, action="pe.submit_requested") if (event.payload or {}).get("client_request_id") == body.request_id), None)
+        if previous and (not request or previous.event_id != request.event_id):
+            return {"ok": True, "case_id": case_id, "draft_status": "draft", "idempotent": True,
+                    "reviewer": reviewer.username}
+    if not request:
+        request = _m.sm.record_event(db, c, c.status, c.status, "pe.submit_requested", user["role"], user["uid"],
+                                     {"lang": _intake_lang(body.lang if body else None),
+                                      "client_request_id": body.request_id if body else None,
+                                      "request_sequence": db.query(_m.models.WorkflowEvent).filter_by(
+                                          case_id=case_id, action="pe.submit_requested").count() + 1})
+        db.commit()  # Durable intent precedes any long draft work or token expiry.
+    if _busy(docs):
+        return {"ok": True, "case_id": case_id, "draft_status": "analysis_pending", "submit_requested": True}
+    _m._lock_autofill_cases(db, case_id)
+    c = guard_submission(db, case_id)
+    return _complete_submission(db, c, request, background_tasks)
+
+
+def _complete_submission(db, c, request, background_tasks=None):
+    """Same submission transaction for HTTP and authenticated, persisted intent."""
+    case_id = c.case_id
+    pending = _pending_submit_request(db, case_id)
+    if not pending or pending.event_id != request.event_id:
+        return {"ok": True, "case_id": case_id, "draft_status": "draft", "idempotent": True}
+    _m._assert_case_open(c)
+    guard_submission(db, case_id, locked=True)
+    docs = _documents(db, case_id)
+    if not docs or _busy(docs):
+        return {"ok": True, "case_id": case_id, "draft_status": "analysis_pending", "submit_requested": True}
+    reviewer = _reviewer(db)
+    if not reviewer:
+        return {"ok": False, "code": "PE_REVIEWER_NOT_CONFIGURED"}
+    user = {"role": request.actor_type, "uid": request.actor_id}
     if company_name_pending(c.company_name):
         for doc in docs:
             verification = (doc.fields or {}).get("_verify") or {}
@@ -927,15 +1035,46 @@ def submit(case_id: str, background_tasks: BackgroundTasks, body: SubmitRequest 
     draft["draft_sequence"] = len(_drafts(db, case_id)) + 1
     org = db.get(_m.models.Org, c.org_id)
     recipient = ((org.profile_ext or {}).get("company_email") or "").strip() if org else ""
-    check = draft["intake_checks"][_intake_lang(body.lang if body else None)]
+    check = draft["intake_checks"][_intake_lang((request.payload or {}).get("lang"))]
     draft["intake_delivery"] = {"to": recipient, "lang": check["lang"]}
     draft_event = _m.sm.record_event(db, c, c.status, c.status, "pe.draft", user["role"], user["uid"], draft)
     _queue_intake_notice(db, c, draft_event, check, user["uid"])
     notice = _m._notify(db, c, "pe.draft", "Pre-assessment review requested", role=reviewer.role)
     notice.payload = {"recipient_user_id": reviewer.user_id}
+    _m.sm.record_event(db, c, c.status, c.status, "pe.submit_completed", "system", "auto",
+                       {"request_id": request.event_id, "draft_id": draft_event.event_id,
+                        "request_sequence": (request.payload or {}).get("request_sequence", 1)})
     db.commit()
-    background_tasks.add_task(_deliver_intake_notice, case_id)
+    if background_tasks is not None:
+        background_tasks.add_task(_deliver_intake_notice, case_id)
     return {"ok": True, "case_id": case_id, "reviewer": reviewer.username, "draft_status": "draft"}
+
+
+def resume_requested_submissions(case_id=None):
+    """Completion/restart hook. A persisted request needs no applicant token."""
+    if not enabled():
+        return 0
+    with _m.SessionLocal() as db:
+        query = db.query(_m.models.WorkflowEvent.case_id).filter_by(action="pe.submit_requested")
+        if case_id:
+            query = query.filter_by(case_id=case_id)
+        ids = [row[0] for row in query.distinct()]
+    completed = 0
+    for cid in ids:
+        try:
+            with _m.SessionLocal() as db:
+                _m._lock_autofill_cases(db, cid)
+                c = _m._lock_case(db, cid)
+                request = _pending_submit_request(db, cid)
+                if not c or not request or _m.sm.is_terminal(c.status):
+                    continue
+                result = _complete_submission(db, c, request)
+                completed += bool(result.get("draft_status") == "draft")
+        except HTTPException as exc:
+            _m.log.info("Pre-assessment submission deferred %s: %s", cid, exc.detail)
+        except Exception:
+            _m.log.exception("Pre-assessment submission recovery failed %s", cid)
+    return completed
 
 
 @router.post("/cases/{case_id}/intake-notice/resend")

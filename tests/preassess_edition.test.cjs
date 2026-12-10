@@ -184,6 +184,40 @@ const documentGroups = app => app.all().filter(n => hasClass(n, 'file-group'));
 const fileSummary = app => app.all().find(n => hasClass(n, 'file-summary')).textContent;
 const summaryText = (lang, total, recognized, unrecognized, pending) => dict[lang].files_summary
   .replace('{total}', total).replace('{recognized}', recognized).replace('{unrecognized}', unrecognized).replace('{pending}', pending);
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} saved submission survives an expired follow-up read`, async () => {
+    const app = await appHarness('applicant', lang); await app.click(app.company);
+    app.model.analysis_pending = true;
+    app.responses.set('/pe/cases/case1/submit', {status: 200,
+      body: JSON.stringify({ok: true, submit_requested: true, draft_status: 'analysis_pending'})});
+    app.responses.set('/pe/cases/case1?lang=' + lang, {status: 401, body: '{}'});
+    await app.click(dict[lang].submit);
+    assert.equal(app.get('message').textContent, dict[lang].submit_requested);
+    assert.equal(app.timers.length, 0);
+    assert.equal(app.calls.filter(c => c.url.endsWith('/submit')).length, 1);
+    assert.ok(app.all().some(n => n.textContent === dict[lang].submit_requested));
+  });
+
+  test(`real ${lang} duplicate files are labeled and counted separately`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.documents = [fileFixture('material_list', 1), fileFixture('material_list', 2, 'duplicate')];
+    await app.click(app.company);
+    assert.match(fileSummary(app), new RegExp(dict[lang].files_count_duplicate.replace('{count}', 1)));
+    assert.ok(app.all().some(n => n.textContent === dict[lang].intake_doc_duplicate));
+  });
+}
+
+test('reviewer sees contextual exclusion reason, filename and original sentence', async () => {
+  const app = await appHarness('auditor', 'ko');
+  app.model.draft.sections.materials.context_exclusions = [{name: 'Blood', filename: 'safety.pdf',
+    disposition: 'context_excluded', reason: 'msds_safety_section', evidence: 'Medium: blood'}];
+  await app.click(app.company);
+  const list = app.all().find(n => hasClass(n, 'context_exclusions'));
+  assert.ok(list.textContent.includes('safety.pdf') && list.textContent.includes('Medium: blood'));
+  assert.ok(list.textContent.includes(dict.ko.context_msds_safety_section));
+});
+
 function fileFixture(doc_type, index, status = 'recognized') {
   return {document_id: 'file-' + index, filename: 'evidence-' + index + '.pdf', doc_type, status,
     recognized: status === 'recognized', analysis_pending: status === 'pending', has_file: true};
@@ -726,7 +760,7 @@ test('analysis completion updates the pending company name and checklist without
   assert.equal(app.calls.length, reads, 'Completed draft preparation does not keep polling');
 });
 
-test('real applicant UI treats hostile strings as text and awaits upload AND analysis before submitting', async () => {
+test('real applicant UI saves submission after upload without waiting for analysis', async () => {
   const app = await appHarness();
   assert.ok(app.get('header').textContent.includes(app.company));
   assert.equal(app.all().filter(n => ['script', 'img', 'svg'].includes(n.tagName)).length, 0);
@@ -738,9 +772,8 @@ test('real applicant UI treats hostile strings as text and awaits upload AND ana
   await tick(); assert.equal(app.xhrs.length, 1);
   assert.ok(!app.calls.some(c => c.url.endsWith('/submit')));
   app.xhrs[0].finish(); await tick(); await tick();
-  assert.ok(!app.calls.some(c => c.url.endsWith('/submit')));
-  assert.equal(app.timers.length, 1);
-  app.completeAnalysis(); app.timers.shift()(); await submitting;
+  await submitting;
+  assert.equal(app.timers.length, 0);
   assert.equal(app.calls.filter(c => c.url.endsWith('/submit')).length, 1);
   assert.ok(app.get('main').textContent.includes(dict.en.waiting));
   assert.ok(!app.get('main').textContent.includes(dict.en.ai_draft));
@@ -1081,7 +1114,8 @@ for (const lang of ['ko', 'en', 'id']) {
     assert.ok(!app.get('main').textContent.includes(dict[lang].waiting));
     assert.ok(app.calls.some(c => c.url.endsWith('?lang=' + lang)));
     await app.click(dict[lang].resubmit);
-    assert.deepEqual(app.calls.find(c => c.url.endsWith('/submit')).body, {lang});
+    const sent = app.calls.find(c => c.url.endsWith('/submit')).body;
+    assert.equal(sent.lang, lang); assert.ok(sent.request_id);
     assert.ok(app.get('message').textContent.includes(dict[lang].intake_resubmit));
   });
 

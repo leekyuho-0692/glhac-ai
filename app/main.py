@@ -2099,6 +2099,13 @@ def _problem_document_reasons(document, measurements=()):
         reasons.append({"code": "VERIFY_ERROR", "params": {}})
     issues = [x for x in (verify.get("field_issues") or []) if isinstance(x, dict)
               and x.get("code") != "partial_verification"]
+    from .routers import preassess_edition as edition
+    if edition.enabled() and any(x.get("code") == "company_name_mismatch" for x in issues):
+        from sqlalchemy.orm import object_session
+        session = object_session(document)
+        case = session.get(models.CaseApplication, document.case_id) if session else None
+        if case and edition.company_name_pending(case.company_name):
+            issues = [x for x in issues if x.get("code") != "company_name_mismatch"]
     if verify.get("verdict") == "fail":
         details = ["%s: %s" % (x.get("field") or "?", x.get("issue") or x.get("code") or "?") for x in issues]
         reasons.append({"code": "VERIFY_FAILED", "params": {"fields": "; ".join(details) or verify.get("summary") or "?"}})
@@ -6941,6 +6948,9 @@ def _apply_document_measurements(db, c, doc):
         measurements["pork_dna"] = None
     if not measurements:
         return 0
+    source_text = doc.text_full or doc.text_excerpt or ""
+    source_meta = {}
+    source_values = intake.extract_measurements(source_text, source_meta)
     # 큐·수동 재처리가 동시에 처음 반영해도 조회~삽입을 직렬화한다(기존 DB 잠금 관례).
     lock_chain_tail(db, "measurements:" + c.case_id)
     db.flush()  # autoflush=False: 문서·원재료 PK와 같은 ZIP의 앞 측정값을 확정한다.
@@ -6954,6 +6964,9 @@ def _apply_document_measurements(db, c, doc):
         if len(matches) == 1:
             material_id = matches[0]
     count = 0
+    corrected_values = dict(fields.get("measurements") or {})
+    corrected_meta = dict(fields.get("measurements_meta") or {})
+    corrected = False
     for key, value in measurements.items():
         if key not in QUANT_CRITERIA:
             continue
@@ -6968,14 +6981,35 @@ def _apply_document_measurements(db, c, doc):
             except (ValueError, AttributeError):
                 return 0
         rows.sort(key=occurrence)
+        corrected_observations, invalid_source = [], False
         for index, observation in enumerate(observations):
             value = observation.get("value")
             row_meta = {k: v for k, v in observation.items() if k not in ("value", "observations")}
-            if row_meta.get("qualifier") in ("ND", "<", "≤", "<="):
-                if row_meta.get("lod") is not None:
-                    value = row_meta["lod"]
-                elif row_meta["qualifier"] == "ND" or value == 0:
-                    value = None
+            def stored_value(item):
+                value = item.get("value")
+                if item.get("qualifier") in ("ND", "<", "≤", "<="):
+                    if item.get("lod") is not None:
+                        return item["lod"]
+                    if item["qualifier"] == "ND" or value == 0:
+                        return None
+                return value
+            value = stored_value(observation)
+            source_observations = (source_meta.get(key, {}).get("observations") or
+                [{"value": source_values[key], **source_meta.get(key, {})}]) if key in source_values else []
+            numeric_keys = [k for k in ("lod", "lower", "upper") if row_meta.get(k) is not None]
+            grounded = any(stored_value(item) == value and
+                           (observation.get("value") is None or item.get("value") == observation["value"]) and
+                           all(item.get(k) == row_meta[k] for k in numeric_keys)
+                           for item in source_observations)
+            quote = row_meta.get("evidence")
+            if ((observation.get("value") is not None or value is not None or numeric_keys) and not grounded or
+                    quote and quote not in source_text or row_meta.get("in_source") is False):
+                value = None
+                row_meta = {"qualifier": "unparsed", "reason": "not_in_source", "in_source": False}
+                invalid_source = True
+                corrected_observations.append({"value": None, **row_meta})
+            else:
+                corrected_observations.append(observation)
             if value is None and not row_meta.get("qualifier") and not (key == "pork_dna" and unclear):
                 continue
             if index < len(rows):
@@ -6992,10 +7026,19 @@ def _apply_document_measurements(db, c, doc):
             row.note = ("돼지 DNA 결과 불명확 — 원문 확인 필요" if key == "pork_dna" and unclear else
                         json.dumps({"measurement_meta": row_meta, "occurrence": index}, ensure_ascii=False))
             count += 1
+        if invalid_source:
+            corrected = True
+            representative = max(corrected_observations, key=lambda item:
+                                 item.get("value") if item.get("value") is not None else float('-inf'))
+            corrected_values[key] = representative.get("value")
+            corrected_meta[key] = {**{k: v for k, v in representative.items() if k != "value"},
+                                   "observations": corrected_observations}
         # 재추출로 결과가 줄어도 이전 위험을 조용히 삭제하지 않고 확인 대기로 보존한다.
         for row in rows[len(observations):]:
             if row.verdict != "fail":
                 row.verdict = "review"
+    if corrected:
+        doc.fields = {**fields, "measurements": corrected_values, "measurements_meta": corrected_meta}
     db.flush()
     return count
 
@@ -7635,6 +7678,17 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
 
     # 요청 경로에서는 원문 규칙만 쓴다. LLM 검증은 커밋 뒤 verify_enqueue에서 수행한다.
     confirmed_type, _ = intake.refine_doctype_reason("", None, text)
+    verification = f.get("_verify") or {}
+    if (edition_on and is_nib and confirmed_type is None
+            and (f.get("_classification") or {}).get("rule_type") == "nib_business_license"
+            and verification.get("verdict") in ("ok", "warn") and verification.get("doc_type_ok") is not False):
+        confirmed_type = "nib_business_license"
+    if edition_on and replaceable_name(c.company_name):
+        mismatch = [i for i in verification.get("field_issues", []) if i.get("code") == "company_name_mismatch"]
+        if mismatch:
+            f["_verify"] = {**verification, "field_issues": [i for i in verification.get("field_issues", [])
+                                                           if i not in mismatch],
+                            "context_exclusions": list(verification.get("context_exclusions", [])) + mismatch}
     nib, current_nib = _autofill_key(f.get("nib"), "nib"), _autofill_key(c.nib, "nib")
     refs = _autofill_references(db, c)
     different_ref = next((r for r in refs if _autofill_key(r["value"], "nib") != nib), None) if nib else None
@@ -7651,7 +7705,9 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
         number_matches = (is_nib or
                           _autofill_current_source(db, c, "nib", c.nib, doc.document_id)["source"] != "ai_unconfirmed")
     reason = None
-    if is_nib and not nib:
+    if edition_on and (verification.get("verdict") == "fail" or verification.get("doc_type_ok") is False):
+        reason = "verify_failed"
+    elif is_nib and not nib:
         reason = "no_nib"
     elif nib and (different_ref or (current_nib and current_nib != nib)):
         reason = "nib_conflict"
@@ -8306,9 +8362,11 @@ def _autoparse_worker():
         doc_id, keep_dt = item if isinstance(item, tuple) else (item, False)
         _autoparse_state["running"] = doc_id
         db = SessionLocal()
+        case_id = None
         try:
             d = db.get(models.DocumentAsset, doc_id)
             if d is not None and d.content_b64:
+                case_id = d.case_id
                 c = db.get(models.CaseApplication, d.case_id)
                 if c is not None:
                     _reprocess_doc(db, d, c, keep_doc_type=keep_dt)
@@ -8322,6 +8380,9 @@ def _autoparse_worker():
             _autoparse_state["running"] = None
             with _autoparse_lock:
                 _autoparse_inflight.discard(doc_id)   # 성공·실패 모두 투입 목록에서 뺀다
+            if case_id:
+                from .routers.preassess_edition import resume_requested_submissions
+                resume_requested_submissions(case_id)
             _autoparse_q.task_done()
 
 
@@ -8462,7 +8523,8 @@ def _verify_doc(db, d, c):
     # 실제 상호 불일치는 보존하되, 법인 형태 차이로 생긴 이전 오경고는 제거한다.
     previous = intake.normalise_verification(fl.get("_verify"), internal=True)
     current_name = _autofill_company_key(fl.get("company_name"))
-    same_company = bool(current_name and current_name == _autofill_company_key(c.company_name))
+    same_company = bool(current_name and current_name == _autofill_company_key(c.company_name)) or (
+        edition.enabled() and edition.company_name_pending(c.company_name))
     name_issues = [issue for issue in previous["field_issues"]
                    if isinstance(issue, dict) and issue.get("code") == "company_name_mismatch" and not same_company]
     if name_issues:
@@ -8495,9 +8557,11 @@ def _verify_worker():
     while True:
         doc_id = _verify_q.get()
         db = SessionLocal()
+        case_id = None
         try:
             d = db.get(models.DocumentAsset, doc_id)
             if d is not None:
+                case_id = d.case_id
                 c = db.get(models.CaseApplication, d.case_id)
                 if c is not None:
                     _verify_doc(db, d, c)
@@ -8510,6 +8574,9 @@ def _verify_worker():
             db.close()
             with _verify_lock:
                 _verify_inflight.discard(doc_id)
+            if case_id:
+                from .routers.preassess_edition import resume_requested_submissions
+                resume_requested_submissions(case_id)
             _verify_q.task_done()
 
 

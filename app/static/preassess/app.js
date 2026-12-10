@@ -202,6 +202,7 @@
       state.selected = null; state.editor = null; await loadList();
     }, '', locked()), button('refresh', reloadCase, '', locked())); main.append(top);
     if (view.waiting) main.append(notice(t('waiting')));
+    if (c.submit_requested) main.append(notice(t('submit_requested')));
     if (c.draft_outdated) main.append(notice(t(state.user.role === 'applicant' ? 'resubmit_changed' : 'awaiting_resubmission'), true));
     if (c.status === 'reject') main.append(notice(t('rejected_hint')));
     const title = el('div', null, 'case-heading'), headline = el('div', null, 'case-title');
@@ -305,7 +306,7 @@
   }
   function documentState(doc) {
     // Reading/attachment facts only; never use analysis or halal verdict fields.
-    return ['recognized', 'unrecognized', 'unreadable', 'pending', 'attached', 'unsupported'].includes(doc.status)
+    return ['recognized', 'unrecognized', 'unreadable', 'pending', 'attached', 'unsupported', 'duplicate'].includes(doc.status)
       ? doc.status : doc.analysis_pending ? 'pending' : doc.recognized ? 'recognized' : 'unrecognized';
   }
   function documentStatus(doc) {
@@ -318,11 +319,11 @@
   function documentsView(parent) {
     const c = state.selected, labels = (state.config.doc_types || {})[state.lang] || {};
     const card = el('section', null, 'card document-files'); card.append(el('h2', t('files')));
-    const counts = {recognized: 0, unrecognized: 0, pending: 0, attached: 0, unsupported: 0, unreadable: 0};
+    const counts = {recognized: 0, unrecognized: 0, pending: 0, attached: 0, unsupported: 0, unreadable: 0, duplicate: 0};
     for (const doc of c.documents) counts[documentState(doc)]++;
     let summary = t('files_summary').replace('{total}', c.documents.length)
       .replace('{recognized}', counts.recognized).replace('{unrecognized}', counts.unrecognized).replace('{pending}', counts.pending);
-    for (const status of ['attached', 'unsupported', 'unreadable']) {
+    for (const status of ['attached', 'unsupported', 'unreadable', 'duplicate']) {
       if (counts[status]) summary += ' · ' + t('files_count_' + status).replace('{count}', counts[status]);
     }
     const toolbar = el('div', null, 'file-toolbar'), total = el('p', summary, 'file-summary');
@@ -384,7 +385,8 @@
   function checklistView(parent) {
     const c = state.selected, card = el('section', null, 'card document-checklist');
     const types = [...new Set(c.required_doc_types || [])];
-    const submitted = types.filter(type => c.documents.some(doc => doc.doc_type === type)).length;
+    const submitted = types.filter(type => c.documents.some(doc => doc.doc_type === type ||
+      (doc.auxiliary_doc_types || []).includes(type))).length;
     const heading = el('div', null, 'checklist-heading');
     const progressText = t('checklist_progress').replace('{count}', submitted).replace('{total}', types.length);
     heading.append(el('h2', t('document_checklist')), el('span', progressText, 'checklist-count'));
@@ -392,7 +394,7 @@
     progress.setAttribute('aria-label', progressText); card.append(heading, progress);
     const list = el('ul'), labels = (state.config.doc_types || {})[state.lang] || {};
     for (const type of types) {
-      const docs = c.documents.filter(d => d.doc_type === type);
+      const docs = c.documents.filter(d => d.doc_type === type || (d.auxiliary_doc_types || []).includes(type));
       const row = el('li');
       const statuses = el('span', null, 'checklist-statuses');
       statuses.append(el('span', docs.length ? '✓ ' + t('checklist_submitted') : t('checklist_missing'),
@@ -570,14 +572,15 @@
       if (state.uploadTask) await state.uploadTask;
       if (state.uploads.some(item => item.status === 'failed')) throw codeError('UPLOAD_FAILED');
       const cid = encodeURIComponent(state.selected.case_id);
-      // Server remains authoritative if verification starts between polling and submission.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        await waitAnalysis();
-        try {await json('/pe/cases/' + cid + '/submit', 'POST', {lang: state.lang}); break;}
-        catch (error) {if (error.code !== 'ANALYSIS_IN_PROGRESS' || attempt === 2) throw error;}
-      }
-      state.uploads = []; await reloadCase();
-      message(t(state.selected.intake_check?.ok === false ? 'intake_resubmit' : 'waiting'));
+      state.submitRequestId ||= Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+      const receipt = await json('/pe/cases/' + cid + '/submit', 'POST', {lang: state.lang, request_id: state.submitRequestId});
+      state.submitRequestId = null;
+      state.uploads = [];
+      state.selected.submit_requested = !!receipt.submit_requested;
+      // The server has acknowledged the request even if this follow-up read expires.
+      try {await reloadCase();} catch (_) {}
+      message(t(receipt.submit_requested ? 'submit_requested' :
+        state.selected.intake_check?.ok === false ? 'intake_resubmit' : 'waiting'));
     } catch (error) {showError(error);} finally {state.submitting = false; render();}
   }
   function reviewerView(parent) {
@@ -609,6 +612,8 @@
             if ((material.original_names || []).length > 1) row.append(el('p', t('original_names') + ': ' + material.original_names.join(' / ')));
             const files = [...new Set((material.sources || []).map(source => source.filename))];
             for (const filename of files) row.append(el('p', filename));
+            const origins = [...new Set((material.sources || []).map(source => source.material_type).filter(Boolean))];
+            for (const origin of origins) row.append(el('p', origin));
             if ((material.groups || []).length > 1) row.append(el('p', material.groups.map(g => t('material_group_' + g)).join(' / ')));
             materials.append(row);
           }
@@ -625,13 +630,15 @@
           }
           part.append(suspects);
         }
-        for (const [field, title] of [['risk_keywords', 'risk_keywords'], ['negative_declarations', 'negative_declarations']]) {
+        for (const [field, title] of [['risk_keywords', 'risk_keywords'], ['negative_declarations', 'negative_declarations'],
+                                     ['context_exclusions', 'context_exclusions']]) {
           if (!(section[field] || []).length) continue;
           part.append(el('h3', t(title)));
           const list = el('ul', null, field);
           for (const finding of section[field]) {
             const row = el('li', (finding.name || finding.declaration) + ' · ' + finding.filename);
             if (finding.disposition) row.append(el('span', t('keyword_' + finding.disposition), 'badge'));
+            if (finding.reason) row.append(el('p', t('context_' + finding.reason)));
             for (const evidence of Array.isArray(finding.evidence) ? finding.evidence : [finding.evidence]) {
               if (evidence) row.append(el('p', evidence));
             }

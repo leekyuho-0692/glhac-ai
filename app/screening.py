@@ -221,10 +221,13 @@ def risk_evidence(text, uid):
     for sentence in re.split(r"(?<=[.!?])\s+|\n", text or ""):
         # Most MSDS lines contain no alias for this concept. Avoid constructing
         # every normalized/negated variant for those unrelated lines.
-        key = _norm_key(sentence)
+        contextual = sentence
+        for phrase, _ in _CONTEXT_PHRASES:
+            contextual = phrase.sub(lambda m: ' ' * len(m[0]), contextual)
+        key = _norm_key(contextual)
         if not any(alias in key for alias, _ in aliases):
             continue
-        keys = _name_keys(sentence)
+        keys = _name_keys(contextual)
         if any(_contains_alias(key, alias, it) for alias, it in aliases for key in keys):
             if sentence.strip() and sentence.strip() not in out:
                 out.append(sentence.strip())
@@ -700,13 +703,34 @@ def screen_merged(name, e_number=None, source=None, cert_no=None,
     return out
 
 
+_CONTEXT_PHRASES = (
+    (re.compile(r"개\s*업\s*(?:[연년]\s*월\s*)?일"), "business_registration_label"),
+    (re.compile(r"\broll\s+stock\b", re.I), "packaging_roll_stock"),
+    (re.compile(r"\bProbability\b", re.I), "probability_label"),
+)
+
+
 def screen_text(text):
     """v1 AI 성분 스캐너(텍스트 붙여넣기) 상속 + ontology 매칭."""
+    source_text = text
+    exclusions = []
+    for pattern, reason in _CONTEXT_PHRASES:
+        def mask(match):
+            start = text.rfind('\n', 0, match.start()) + 1
+            end = text.find('\n', match.end())
+            evidence = source_text[start:end if end >= 0 else len(text)].strip()
+            for _, item in scan_text(match[0]):
+                if item.default_status in ("haram", "mushbooh") or item.severity == "high":
+                    exclusions.append({"uid": item.ingredient_uid, "name": item.canonical_name,
+                        "reason": reason, "evidence": evidence, "disposition": "context_excluded"})
+            return ' ' * len(match[0])
+        text = pattern.sub(mask, text)
     risk = analyze_text_risk(text)
     hits = [{"name": it.canonical_name, "status": it.default_status, "severity": it.severity,
              "uid": it.ingredient_uid} for _, it in scan_text(text)]
     haram = [h for h in hits if h["status"] == "haram"]
     return {"keyword_risk": risk, "ontology_hits": hits, "haram_hits": haram,
+            "context_exclusions": exclusions,
             "negated_hits": negated_declarations(text),
             "verdict": "high" if (haram or risk == "high") else risk}
 

@@ -1,0 +1,72 @@
+"""Document-context exclusions for the edition, with original evidence retained."""
+import re
+
+from . import intake, screening
+
+
+_SAFETY = re.compile(r"^(?:section\s*)?(4|5|8|11|12)\s*[.:)．-]?\s*(?:응급|폭발|화재|소화|노출|독성|환경|생태|"
+                     r"first|fire|exposure|toxic|ecolog)", re.I)
+_SECTION = re.compile(r"^(?:section\s*)?(?:1[0-6]|[1-9])\s*[.:)．-]\s*(?:화학|유해|구성|응급|폭발|화재|소화|"
+    r"취급|노출|물리|안정|독성|환경|생태|폐기|운송|법적|그\s*밖|identification|hazard|composition|first|fire|"
+    r"accidental|handling|exposure|physical|stability|toxic|ecolog|disposal|transport|regulat|other)", re.I)
+_SAFETY_WORDS = re.compile(r"alcoholic\s+beverages?|alcohol|ethanol|blood(?:\s+plasma)?|hemoglobin|"
+                           r"헤모글로빈|혈장\s*단백질|혈액|에탄올|알코올|guinea\s+pig", re.I)
+_SAFETY_SENTENCE = re.compile(r"do\s+not\s+give\s+milk|alcohol[ -]resistant\s+foam|"
+                              r"(?:medium|lead\s+in)\s*:?\s*blood|\bblood\s+(?:Pb|lead)\b", re.I)
+
+
+def prepare(text, doc_type, filename, products=()):
+    """Mask occurrences, never a whole concept/document; a real second hit survives."""
+    exclusions, declarations, output = [], [], []
+    safety = False
+    nutrition = False
+    ingredient_list = False
+    certificate_rows = {intake._norm_key(p) for p in products}
+    pork_result = intake._pork_measurement(text) if re.search(r"pork[ -]*id", text, re.I) else {}
+    pork_negative = pork_result.get("pork_dna") == 0 and not pork_result.get("pork_dna_unclear")
+    catalogue = bool(re.search(r"카탈로그|catalog|каталог", filename or "", re.I))
+
+    def exclude(pattern, line, reason):
+        original = line.strip()
+        def mask(match):
+            for _, item in screening.scan_text(match[0]):
+                if item.default_status in ("haram", "mushbooh") or item.severity == "high":
+                    exclusions.append({"uid": item.ingredient_uid, "name": item.canonical_name,
+                        "evidence": original, "reason": reason, "disposition": "context_excluded"})
+            return ' ' * len(match[0])
+        return pattern.sub(mask, line)
+
+    for line in text.splitlines(keepends=True):
+        stripped = line.strip()
+        if re.search(r"ingredients?\s*[:：]|원재료\s*[:：]|성분\s*[:：]", stripped, re.I):
+            ingredient_list = True
+        elif re.match(r"(?:product\s*(?:name)?|제품명)\s*[:：]", stripped, re.I):
+            ingredient_list = False
+        if _SECTION.match(stripped):
+            safety = bool(_SAFETY.match(stripped))
+        if doc_type == "coa_msds" and (safety or _SAFETY_SENTENCE.search(line)):
+            # Explicit composition/use assertions still require review even in a
+            # misnumbered safety section or mixed document.
+            if not re.search(r"ingredients?\s*[:：]|성분\s*[:：]|원료\s*[:：]|used\s+in\s+production", line, re.I):
+                line = exclude(_SAFETY_WORDS, line, "msds_safety_section")
+        if re.search(r"영양\s*성분|nutrition(?:al)?\s*(?:facts|information)", stripped, re.I):
+            nutrition = True
+        if nutrition and re.search(r"ingredients?\s*[:：]|원재료\s*[:：]", stripped, re.I):
+            nutrition = False
+        if nutrition and re.search(r"콜레스테롤|cholesterol", stripped, re.I):
+            line = exclude(re.compile(r"콜레스테롤|cholesterol", re.I), line, "nutrition_label")
+        if catalogue and not ingredient_list and not re.search(r"ingredients?|원재료|성분", stripped, re.I):
+            line = exclude(re.compile(r"\bcheese\b|치즈", re.I), line, "catalogue_product")
+        if doc_type == "halal_certificate" and intake._norm_key(re.sub(r"^\d+[.)]?\s+", "", stripped)) in certificate_rows:
+            line = exclude(re.compile(r".+"), line, "certified_product")
+        if intake._is_form_instruction(stripped):
+            line = exclude(re.compile(r".+"), line, "form_instruction")
+        if pork_negative and re.search(r"pork[ -]*id", line, re.I):
+            evidence = re.search(r"pork[ -]*id\s*(?:[|:]\s*)?(?:음성|불검출|negative|not\s+detected)", text, re.I)
+            if evidence:
+                declarations.append({"declaration": "Pork-ID negative", "evidence": evidence[0],
+                                     "reason": "negative_test_result", "uid": "ing.pork"})
+                line = re.sub(r"pork[ -]*id", "       ", line, flags=re.I)
+        output.append(line)
+    declarations = list({(item['uid'], item['evidence']): item for item in declarations}.values())
+    return ''.join(output), exclusions, declarations

@@ -1367,6 +1367,10 @@ def _merge_tail_scan(fields, scan):
     declarations.extend(item for item in scan.get("negated_hits", []) if item not in declarations)
     if declarations:
         fields["_tail_screening"]["negated_hits"] = declarations
+    exclusions = list((previous or {}).get("context_exclusions") or [])
+    exclusions.extend(item for item in scan.get("context_exclusions", []) if item not in exclusions)
+    if exclusions:
+        fields["_tail_screening"]["context_exclusions"] = exclusions
 
 
 def _parsed_result(result, text):
@@ -1740,6 +1744,11 @@ def _xlsx_form_sheet(title, rows):
     pattern = (re.compile(r"^\s*(?:product\s*name|nama\s*produk|제품명)", re.I)
                if number == 3 else _ID_NAME_HDR_RE)
     name_col = next((j for j, c in enumerate(rows[index]) if c and pattern.match(_hdr_first_line(c))), None)
+    product_rows = number == 3
+    if os.environ.get("GLHAC_EDITION") == "preassess" and number == 4 and name_col is None:
+        name_col = next((j for j, c in enumerate(rows[index]) if c and re.match(
+            r"product\s*name|nama\s*produk|제품명", _hdr_first_line(c), re.I)), None)
+        product_rows = name_col is not None
     columns = [name_col] if name_col is not None else []
     # Only explicit KOR/ENG subheaders authorize multiple spellings of one row.
     if name_col is not None:
@@ -1759,7 +1768,27 @@ def _xlsx_form_sheet(title, rows):
                                   if j < len(row) and not _blank_material_name(row[j])
                                   and not _is_form_instruction(row[j])))
         if names and number in (3, 4, 5):
-            result["products" if number == 3 else "materials"].append({"row": row_no, "names": names})
+            record = {"row": row_no, "names": names}
+            if os.environ.get("GLHAC_EDITION") == "preassess" and not product_rows:
+                for key, label in (("material_type", r"jenis\s*bahan|material\s*type|재료유형"),
+                                   ("manufacturer", r"produsen|manufacturer|제조사")):
+                    col = next((j for j, h in enumerate(rows[index]) if h and re.search(label, str(h), re.I)), None)
+                    if col is not None and col < len(row) and row[col]:
+                        record[key] = str(row[col]).strip()
+            result["products" if product_rows else "materials"].append(record)
+    if os.environ.get("GLHAC_EDITION") == "preassess" and number == 4:
+        # Product columns and material rows have separate roles in this matrix.
+        start = next((j for j, c in enumerate(rows[index]) if c and re.search(
+            r"all\s+production\s+products|전체\s*생산\s*제품", str(c), re.I)), None)
+        if start is not None:
+            for ri, row in enumerate(rows[index + 1:index + 5], index + 2):
+                if not any(_ID_SUB_HDR_RE.fullmatch(str(v or '').strip()) for v in row):
+                    continue
+                for j in range(start, len(row)):
+                    value = str(row[j] or '').strip()
+                    value = re.sub(r"^Product\s+[A-Z]\s*(?:\n|$)", "", value, flags=re.I).strip()
+                    if value and not _blank_material_name(value):
+                        result["products"].append({"row": ri, "column": j + 1, "names": value.splitlines()})
     return result
 
 
@@ -2428,6 +2457,8 @@ _SPEC_HEADER = r"specification|spec|limit|standard|batas|syarat|규격|기준"
 _RESULT_HEADER = r"(?:(?:initial|repeat|retest|duplicate(?:\s+assay)?)\s+)?(?:result|hasil|결과|측정값)"
 _ASSAY_STATUS = re.compile(r"\b(?:run|test|assay|analysis)\s+(?:status\s*[:=]?\s*)|실험\s*상태", re.I)
 _QUANT_TOKEN = re.compile(r"(?:<=|>=|[<>≤≥])?\s*" + _QUANT_NUMBER + r"\s*" + _QUANT_UNIT, re.I)
+_QUANT_LIMIT = re.compile(r"\b(?:does\s+not\s+exceed|not\s+more\s+than|less\s+than|"
+                          r"max(?:imum)?|limit|specification)\b|이하|기준", re.I)
 
 
 def _quant_suffix(key, after):
@@ -2463,7 +2494,11 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     # 자유문장을 건너뛰지 않는다. 항목의 별칭·CAS·결과 라벨만 수치 앞에 올 수 있다.
     if _quant_absence_claim(line, match):
         return None
+    if re.search(r"제품명|product\s*name|simulant|시험\s*용액", line[:match.start()], re.I):
+        return _quant_review(key, line, "product_or_test_medium")
     after = _quant_suffix(key, line[match.end():])
+    if _QUANT_LIMIT.search(line[:match.start()]) or _QUANT_LIMIT.search(after):
+        return _quant_review(key, after, "regulatory_limit")
     if re.search(_QUANT_UNCLEAR, after, re.I):
         return _quant_review(key, after, "unconfirmed_result")
     result = _QUANT_RESULT.match(after)
@@ -2493,6 +2528,10 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
         return None
     # 해석하지 못한 구간/주석을 버리고 첫 정상 숫자로 승인하지 않는다.
     tail = after[result.end():]
+    # A flattened PDF table may put the simulant (3% acetic acid) after the
+    # analyte. Its concentration is not the analyte's measurement.
+    if value and unit and re.search(r"\b(?:acetic\s+acid|ethanol|simulant|solution)\b|초산|시험용액", tail, re.I):
+        return _quant_review(key, after, "test_medium_not_result")
     if (re.match(r"\s*(?:[−～±~]|\+/-|to\b|[-–—]\s*\d)", tail, re.I)
             or tail.lstrip().startswith("*")):
         return _quant_review(key, after, "unparsed_result_tail")
@@ -2707,6 +2746,8 @@ def _invalid_assay_context(text, controls=False):
 
 
 def _pork_measurement(text):
+    marker = (_PORK_TEST_MARKER if os.environ.get("GLHAC_EDITION") != "preassess" else
+              re.compile(_PORK_TEST_MARKER.pattern + r"|pork[\s-]*id\b", re.I))
     # 같은 줄의 별도 DNA 시험도 독립 블록이다(대조군/시료 셀 구분은 유지).
     text = re.sub(r"[;|]\s*(?=(?:porcine|pork|swine|pig|babi|돼지)\b[^;|\n]*(?:DNA|PCR))",
                   "\n", text, flags=re.I)
@@ -2718,14 +2759,14 @@ def _pork_measurement(text):
             header_line = line
         elif len(_table_cells(line)) <= 1:
             table_header = None
-        if not (_PORK_MARKER.search(line) and (_PORK_TEST_MARKER.search(line) or
-                (i > 0 and _PORK_TEST_MARKER.search(lines[i - 1])))):
+        if not (_PORK_MARKER.search(line) and (marker.search(line) or
+                (i > 0 and marker.search(lines[i - 1])))):
             continue
         found = True
         # 문서 제목과 시료명은 시험 결과 블록이 아니다. 뒤의 실제 항목이 결과를 제공한다.
         if (re.search(r"\b(?:test\s+)?report\s*$|시험\s*성적서\s*$", line, re.I)
                 and not _pork_result_words(line)
-                and any(_PORK_MARKER.search(row) and _PORK_TEST_MARKER.search(row) for row in lines[i + 1:])):
+                and any(_PORK_MARKER.search(row) and marker.search(row) for row in lines[i + 1:])):
             continue
         # 앞줄의 Sample|Control 머리글은 해당 시험 행의 열 위치로 연결한다.
         header = table_header or (_sample_column(lines[i - 1]) if i else None)
@@ -2740,7 +2781,7 @@ def _pork_measurement(text):
             continue
         block = [line]
         for following in lines[i + 1:]:
-            if _PORK_MARKER.search(following) and _PORK_TEST_MARKER.search(following):
+            if _PORK_MARKER.search(following) and marker.search(following):
                 break
             if (_SAMPLE_LINE.search(following) or _CONTROL.search(following)
                     or _sample_column(following)
@@ -2801,6 +2842,7 @@ def extract_measurements(text, metadata=None):
         return {}
     out = {}
     lines = text.splitlines()
+    source_lines = text.splitlines(keepends=True)
     observations = {}
     columns = None
     previous_analyte, wrapped_line = None, None
@@ -2867,7 +2909,11 @@ def extract_measurements(text, metadata=None):
                     if result:
                         wrapped_line = index + 1
             for value, meta in results:
-                observations.setdefault(key, []).append({"value": value, **meta, "line": index + 1})
+                evidence = ''.join(source_lines[index:index + (2 if wrapped_line == index + 1 else 1)]).strip()
+                # Store the original evidence, including units before conversion.
+                # Synthetic table candidates must never become source quotations.
+                observations.setdefault(key, []).append({"value": value, **meta, "line": index + 1,
+                    "evidence": evidence, "in_source": evidence in text})
     for key, items in observations.items():
         if _invalid_assay_context(text):
             value, meta = _quant_review(key, text, "invalid_assay")
@@ -3815,6 +3861,8 @@ def normalise_verification(response, *, internal=False):
 def verify_extraction(doc_type, filename, text, fields, case_company=None):
     """전체 원문으로 검산한 불일치만 field_issues로 쓴다. AI 의견은 오디터 참고용."""
     import json
+    if os.environ.get("GLHAC_EDITION") == "preassess" and (case_company or "").strip() in ("", "My Company"):
+        case_company = None
     shown = {k: v for k, v in (fields or {}).items() if not str(k).startswith("_")}
     if not (text or "").strip():
         return {"verdict": "unknown", "summary": "전문 없음 — 재처리 필요",
