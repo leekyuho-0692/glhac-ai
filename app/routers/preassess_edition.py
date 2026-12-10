@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from io import BytesIO
@@ -22,11 +23,12 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import literal_column
 from typing import Literal
+from types import SimpleNamespace
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import get_route_path
 
-from .. import main as _m, mail_delivery, preassess_materials
+from .. import main as _m, mail_delivery, preassess_materials, measurement_context
 
 
 def enabled():
@@ -305,23 +307,99 @@ def _documents(db, case_id):
 
 
 def _unique_documents(docs):
-    """Identical bytes count once; retain every uploaded file in the receipt."""
+    """Count bytes once, but union extraction evidence from every copy."""
     unique, duplicates, hashes = [], {}, {}
     for doc in docs:
-        if doc.file_hash and doc.file_hash in hashes:
-            duplicates[doc.document_id] = hashes[doc.file_hash]
-        else:
-            unique.append(doc)
-            if doc.file_hash:
-                hashes[doc.file_hash] = doc.document_id
+        hashes.setdefault(doc.file_hash or ("id", doc.document_id), []).append(doc)
+
+    def quality(doc):
+        fields = doc.fields or {}
+        errors = any(fields.get(k) for k in ("_ocr_error", "_llm_error", "_empty"))
+        extracted = sum(len(fields.get(k) or []) for k in ("material_names", "product_names", "measurements"))
+        extracted += sum(len(form.get(k) or []) for form in fields.get("_sheet_forms", []) for k in ("materials", "products"))
+        extracted += len((fields.get("_tail_screening") or {}).get("risk_hits", []))
+        return (not errors, extracted, doc.doc_type != "other", len(doc.text_full or doc.text_excerpt or ""),
+                doc.confidence is not None)
+
+    def union(first, second):
+        if isinstance(first, dict) and isinstance(second, dict):
+            return {k: union(first[k], second[k]) if k in first and k in second else
+                    deepcopy(first[k] if k in first else second[k]) for k in first.keys() | second.keys()}
+        if isinstance(first, list) and isinstance(second, list):
+            return first + [deepcopy(v) for v in second if v not in first]
+        return deepcopy(first if first is not None else second)
+
+    for copies in hashes.values():
+        if len(copies) == 1:
+            unique.append(copies[0])
+            continue
+        representative = max(copies, key=quality)
+        ordered = [representative, *[d for d in copies if d is not representative]]
+        fields = deepcopy(representative.fields or {})
+        for doc in ordered[1:]:
+            fields = union(fields, doc.fields or {})
+            duplicates[doc.document_id] = representative.document_id
+        # An unsuccessful copy's diagnostics must not replace the successful
+        # extraction, while its risk candidates and source rows remain in union.
+        for key in ("_ocr_error", "_llm_error", "_empty"):
+            if not (representative.fields or {}).get(key):
+                fields.pop(key, None)
+        # Scalar representatives cannot overwrite a conflicting observation in
+        # another parse of the same bytes. Keep the complete distinct set.
+        measurements, metadata = {}, {}
+        for copy in ordered:
+            for key, value in ((copy.fields or {}).get("measurements") or {}).items():
+                if key not in _m.QUANT_CRITERIA:
+                    continue
+                meta = ((copy.fields or {}).get("measurements_meta") or {}).get(key) or {}
+                observations = meta.get("observations") or [{"value": value, **meta}]
+                target = metadata.setdefault(key, [])
+                target.extend(deepcopy(item) for item in observations if item not in target)
+        for key, observations in metadata.items():
+            chosen = max(observations, key=lambda item: (
+                _m._QUANT_RANK.get(_m._quant_verdict(key, item.get("value"), item), 1),
+                item.get("value") if item.get("value") is not None else float('-inf')))
+            measurements[key] = chosen.get("value")
+            fields.setdefault("measurements_meta", {})[key] = {
+                **{k: v for k, v in chosen.items() if k != "value"}, "observations": observations}
+        if measurements:
+            fields["measurements"] = {**fields.get("measurements", {}), **measurements}
+        fields["_duplicate_document_ids"] = list(dict.fromkeys(
+            did for d in copies for did in [d.document_id, *(d.fields or {}).get("_duplicate_document_ids", [])]))
+        fields["_source_groups"] = list(dict.fromkeys(group for d in copies
+            for group in (d.fields or {}).get("_source_groups", [preassess_materials.source_group(d)[0]])))
+        merged = SimpleNamespace(**{k: getattr(representative, k) for k in _m.models.DocumentAsset.__table__.columns.keys()})
+        merged.fields = fields
+        merged.text_full = "\n".join(dict.fromkeys(d.text_full or d.text_excerpt or "" for d in ordered))
+        unique.append(merged)
     return unique, duplicates
 
 
+def _measurement_source(db, row):
+    doc = db.get(_m.models.DocumentAsset, row.document_id) if row.document_id else None
+    if not doc:
+        return {"test_result": False, "evidence": row.note or "", "filename": "-", "reason": None}
+    try:
+        meta = json.loads(row.note or "{}").get("measurement_meta", {})
+    except (ValueError, AttributeError):
+        meta = {}
+    text = doc.text_full or doc.text_excerpt or ""
+    context = measurement_context.locate(row.param_key, {**meta, "value": row.value}, text,
+        measurement_context.lines(text, doc.doc_type, doc.filename, doc.fields))
+    return {**context, "filename": doc.filename or "-"}
+
+
+def _edition_measurement_verdict(db, row):
+    if row.param_key in {"ethanol_pct", "pork_dna"} and not _measurement_source(db, row)["test_result"]:
+        return "review"
+    return _m._measurement_verdict(row)
+
+
 def _edition_measurements(db, case_id, docs):
-    document_ids = {d.document_id for d in _unique_documents(docs)[0]}
+    document_ids = {did for d in docs for did in [d.document_id, *(d.fields or {}).get("_duplicate_document_ids", [])]}
     measurements = {}
     def rank(row):
-        return (_m._QUANT_RANK[_m._measurement_verdict(row)], row.value if row.value is not None else float('-inf'))
+        return (_m._QUANT_RANK[_edition_measurement_verdict(db, row)], row.value if row.value is not None else float('-inf'))
     for row in db.query(_m.models.MaterialMeasurement).filter_by(case_id=case_id):
         if row.param_key not in _m.QUANT_CRITERIA or (row.document_id and row.document_id not in document_ids):
             continue
@@ -362,14 +440,15 @@ def _intake_sources(db, c, docs):
     """Shared stored intake facts; retain candidates without deciding eligibility."""
     all_docs = docs
     docs, duplicates = _unique_documents(docs)
-    document_ids = {d.document_id for d in docs}
     aggregate = _m.aggregate_document_fields(docs)
     for doc in docs:
         for product in _report_products(doc, c.company_name):
             if product not in aggregate["products"]:
                 aggregate["products"].append(product)
     pending = [dict(item) for item in _m._pending_extractions(db, c.case_id)
-               if item.get("kind") == "material_names" and item.get("document_id") in document_ids]
+               if item.get("kind") == "material_names"]
+    for item in pending:
+        item["document_id"] = duplicates.get(item.get("document_id"), item.get("document_id"))
     report_ids = {d.document_id for d in docs if d.doc_type == "coa_msds" and
                   (d.fields or {}).get("_manufacturing_report")}
     for item in pending:
@@ -424,8 +503,10 @@ def _intake_sources(db, c, docs):
                 if (item.get("document_id"), item.get("value")) == (doc.document_id, number) and not item.get("suspect"):
                     item["suspect"] = "certificate"
     materials = _m.sm.materials(db, c.case_id)
-    certificate_links = {(link.document_id, link.material_id) for link in
+    certificate_links = {(duplicates.get(link.document_id, link.document_id), link.material_id) for link in
                          db.query(_m.models.MaterialEvidenceLink).filter_by(case_id=c.case_id)}
+    certificate_links.update((duplicates.get(d.document_id, d.document_id), d.material_id)
+                             for d in all_docs if d.doc_type == "halal_certificate" and d.material_id)
     # Both views use the same receipt facts: table mentions, stored numbers and
     # explicit document links. None of these establish certificate validity.
     for material in sorted(materials, key=lambda m: (m.name, m.material_id)):
@@ -507,18 +588,47 @@ def _build_draft(db, c, docs, *, sources=None):
     blocked = any(row.get("blocked") for row in material_rows)
     measurements = _edition_measurements(db, c.case_id, docs)
     halal_parameters = {"ethanol_pct", "pork_dna"}
-    quant = max((_m._measurement_verdict(r) for r in measurements.values()), key=_m._QUANT_RANK.get, default="unknown")
-    halal_fail = any(key in halal_parameters and _m._measurement_verdict(row) == "fail"
+    exclusions = []
+    for doc in docs:
+        fields, _ = measurement_context.filter_fields(doc.fields or {}, doc.text_full or doc.text_excerpt or "",
+                                                     doc.doc_type, doc.filename)
+        for item in fields.get(measurement_context.EXCLUSIONS, []):
+            exclusions.append({**item, "document_id": doc.document_id, "filename": doc.filename})
+    halal_reviews = []
+    source_ids = {d.document_id for d in sources["all_docs"]}
+    for row in db.query(_m.models.MaterialMeasurement).filter_by(case_id=c.case_id):
+        if row.param_key not in halal_parameters or (row.document_id and row.document_id not in source_ids):
+            continue
+        source = _measurement_source(db, row)
+        if not source["test_result"] or source["reason"]:
+            halal_reviews.append({"param_key": row.param_key, "value": row.value, "document_id": row.document_id,
+                                  "measurement_id": row.measurement_id, **source})
+            if source["reason"]:
+                item = measurement_context.exclusion(row.param_key, {"value": row.value}, source, source["filename"])
+                measurement_context.append_exclusion(exclusions, {**item, "document_id": row.document_id})
+    halal_reviews.extend(item for item in exclusions if item["param_key"] in halal_parameters)
+    quant = max((_edition_measurement_verdict(db, r) for r in measurements.values()), key=_m._QUANT_RANK.get, default="unknown")
+    halal_fail = any(key in halal_parameters and _edition_measurement_verdict(db, row) == "fail"
                      for key, row in measurements.items())
     material_verdict = "reject" if blocked or halal_fail else "ready"
     if material_verdict == "ready" and (not material_rows or presentation["suspects"] or
-            any(r["needs_confirmation"] or r.get("certificate_review_required")
+            halal_reviews or any(r["needs_confirmation"] or r.get("certificate_review_required")
                 for r in material_rows + presentation["risk_keywords"]) or quant in ("review", "fail")):
         material_verdict = "supplement"
     if material_verdict != "ready":
         reasons.append(_ground("materials", "MATERIAL_BLOCKED" if blocked else "MATERIAL_REVIEW", "material_review"))
+    seen_reviews = set()
+    for item in halal_reviews:
+        signature = tuple(item.get(k) for k in ("document_id", "param_key", "value", "evidence"))
+        if signature in seen_reviews:
+            continue
+        seen_reviews.add(signature)
+        reasons.append({**_ground("materials", "HALAL_MEASUREMENT_SOURCE_REVIEW", "halal_measurement_source_review",
+            filename=item["filename"], parameter=item["param_key"], value=item["value"] if item["value"] is not None else "—",
+            evidence=item.get("evidence") or "-"),
+            **{k: item.get(k) for k in ("document_id", "filename", "param_key", "value", "evidence")}})
     for key, row in measurements.items():
-        verdict = _m._measurement_verdict(row)
+        verdict = _edition_measurement_verdict(db, row)
         if verdict == "pass":
             continue
         issue = {"param_key": key, "code": "MEASUREMENT_FAILED" if verdict == "fail" else "MEASUREMENT_REVIEW_REQUIRED",
@@ -530,8 +640,20 @@ def _build_draft(db, c, docs, *, sources=None):
                 "code": "NON_HALAL_MEASUREMENT_REVIEW", "filename": doc.filename if doc else None,
                 "parameter": key})
             continue
-        reasons.append({**_ground("materials", issue["code"], "measurement_review", parameter=issue["param_key"]),
-                        "document_id": issue["document_id"], "measurement_id": issue["measurement_id"]})
+        ground = {**_ground("materials", issue["code"], "measurement_review", parameter=issue["param_key"]),
+                  "document_id": issue["document_id"], "measurement_id": issue["measurement_id"]}
+        try:
+            meta = json.loads(row.note or "{}").get("measurement_meta", {})
+        except (ValueError, AttributeError):
+            meta = {}
+        if meta.get("reason") == "not_in_source":
+            ground.update(value=row.value, previous_verdict=meta.get("previous_verdict"), source_review="원문 근거 미확인")
+            for lang, label in (("ko", "원문 근거 미확인 · 기존값/판정"),
+                                ("en", "Source evidence unconfirmed · previous value/verdict"),
+                                ("id", "Bukti sumber belum dikonfirmasi · nilai/hasil sebelumnya")):
+                ground["text_by_lang"][lang] += f" · {label}: {meta.get('previous_value')} / {meta.get('previous_verdict')}"
+            ground["text"] = ground["text_by_lang"]["ko"]
+        reasons.append(ground)
     reasons.append(_ground("materials", "MATERIAL_RESULTS", "material_results", count=len(material_rows)))
     process_steps = list(dict.fromkeys(clean for d in docs if d.doc_type == "process_flow"
         for step in _m.intake._normalise_names((d.fields or {}).get("process_steps"))
@@ -556,7 +678,7 @@ def _build_draft(db, c, docs, *, sources=None):
         confirmation_needed=[r for r in material_rows if not r["registered"]],
         material_groups=presentation["groups"], suspect_candidates=presentation["suspects"],
         risk_keywords=presentation["risk_keywords"], negative_declarations=presentation["negative_declarations"],
-        context_exclusions=presentation.get("context_exclusions", []),
+        context_exclusions=presentation.get("context_exclusions", []) + exclusions,
         other_measurements=[{"param_key": key, "value": row.value, "unit": row.unit,
             "verdict": _m._measurement_verdict(row), "document_id": row.document_id,
             "measurement_id": row.measurement_id} for key, row in measurements.items() if key not in halal_parameters])
@@ -658,19 +780,25 @@ def _intake_check(db, c, lang, *, sources=None):
         # Public receipt only: no screen verdicts, source sentences or staff judgments.
         row = {key: candidate[key] for key in ("name", "original_names", "group", "groups",
                                                "certificate_linked", "certificate_numbers")}
+        row.update({key: candidate[key] for key in ("manufacturer", "supplier") if candidate.get(key)})
+        if candidate.get("own_product"):
+            row["own_product"] = True
         row["certificate_issuers"] = list(dict.fromkeys(c["issuer"] for c in candidate["certificates"]))
         needs_evidence = (candidate["needs_confirmation"] and not row["certificate_linked"]
+                          and not candidate.get("own_product")
                           and row["group"] != "processing_aid")
         if needs_evidence:
-            (packaging_needed if row["group"] == "packaging" else evidence_needed).append(row["name"])
+            makers = list(dict.fromkeys(row[k] for k in ("manufacturer", "supplier") if row.get(k)))
+            request_name = row["name"] + (" (" + " / ".join(makers) + ")" if makers else "")
+            (packaging_needed if row["group"] == "packaging" else evidence_needed).append(request_name)
+        codes = []
+        if needs_evidence:
+            codes.append("origin_missing" if row["group"] == "packaging" else "certificate_missing")
+        elif row["group"] == "processing_aid" and candidate["needs_confirmation"]:
+            codes.append("staff_review")
         if candidate["registered"]:
-            registered.append({"material_id": candidate["material_id"], **row})
+            registered.append({"material_id": candidate["material_id"], **row, "reason_codes": codes})
         else:
-            codes = []
-            if needs_evidence:
-                codes.append("origin_missing" if row["group"] == "packaging" else "certificate_missing")
-            elif row["group"] == "processing_aid" and candidate["needs_confirmation"]:
-                codes.append("staff_review")
             confirmation.append({**row, "reason_codes": codes,
                                  "reasons": [tr["intake_reason_" + code] for code in codes]})
             if "name_confirmation" in codes:
@@ -717,10 +845,11 @@ def _intake_mail(case_id, check):
         lines.extend(["", tr[title]])
         for row in check["materials"][key]:
             certificate = (tr["intake_certificate_linked"].format(numbers=", ".join(row["certificate_numbers"]))
-                           if row["certificate_linked"] else tr["intake_reason_staff_review"] if row["group"] == "processing_aid"
-                           else tr["intake_reason_origin_missing"] if row["group"] == "packaging"
-                           else tr["intake_reason_certificate_missing"])
-            lines.append(f"- {row['name']} · {certificate}")
+                           if row["certificate_linked"] else " · ".join(
+                               tr["intake_reason_" + code] for code in row.get("reason_codes", [])))
+            if not certificate and row["group"] != "packaging" and not row.get("own_product"):
+                certificate = tr["intake_reason_staff_review" if row["group"] == "processing_aid" else "intake_reason_certificate_missing"]
+            lines.append(f"- {row['name']}" + (f" · {certificate}" if certificate else ""))
         if not check["materials"][key]:
             lines.append(tr["intake_none"])
     if count := check["materials"].get("reviewer_confirmation_count"):
@@ -1024,7 +1153,8 @@ def submit(case_id: str, background_tasks: BackgroundTasks, body: SubmitRequest 
     _role(user, "applicant")
     _case(db, case_id, user)
     _m._lock_autofill_cases(db, case_id)
-    c = guard_submission(db, case_id)
+    c = _m._lock_case(db, case_id)
+    guard_submission(db, case_id, locked=True)
     _m._assert_case_open(c)
     docs = _documents(db, case_id)
     if not docs:
@@ -1098,6 +1228,8 @@ def _complete_submission(db, c, request, background_tasks=None):
     db.commit()
     if background_tasks is not None:
         background_tasks.add_task(_deliver_intake_notice, case_id)
+    else:
+        _deliver_intake_notice(case_id)
     return {"ok": True, "case_id": case_id, "reviewer": reviewer.username, "draft_status": "draft"}
 
 

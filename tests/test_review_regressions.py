@@ -164,8 +164,11 @@ def test_04_extracts_and_fermentable_materials_require_confirmation(case, name):
 def test_04_each_bilingual_name_is_screened(case, alias):
     document(case, fields={"material_names": ["정제수"], "_sheet_forms": [{"sheet": "Form.5", "form": 5,
         "materials": [{"row": 3, "names": ["정제수", alias]}]}]})
-    row, = project(case)["rows"]
+    rows = project(case)["rows"]
+    row = next(r for r in rows if alias in r["original_names"])
     assert row["needs_confirmation"] and alias in row["original_names"]
+    assert "정제수" not in row["original_names"]
+    assert any("정제수" in r["original_names"] for r in rows)
 
 
 def test_04_low_risk_requires_every_alias_to_pass_screening(case, monkeypatch):
@@ -187,7 +190,7 @@ def test_04_distinct_sheet_rows_do_not_merge_and_blank_names_disappear(case):
     fields = intake.classify("Form.5.xlsx", text)["fields"]
     document(case, text=str(text), fields=fields)
     rows = project(case)["rows"]
-    assert len(rows) == 2
+    assert {r["name"] for r in rows} == {"향료", "Lard", "Water"}
     assert not any({"Lard", "Water"} <= set(r["original_names"]) for r in rows)
     assert not any(p["value"] in ("-", "N/A", "none", "해당없음") for p in project(case)["suspects"])
 
@@ -196,9 +199,9 @@ def test_04_repeated_canonical_name_does_not_merge_numbered_rows(case):
     document(case, fields={"material_names": ["정제수"], "_sheet_forms": [{"sheet": "Form.5", "form": 5,
         "materials": [{"row": 3, "names": ["정제수", "Lard"]}, {"row": 4, "names": ["정제수", "Water"]}]}]})
     rows = project(case)["rows"]
-    assert len(rows) == 2 and all(r["name"] == "Water" for r in rows)
-    assert {tuple(sorted(r["original_names"])) for r in rows} == {tuple(sorted(n)) for n in
-        (["정제수", "Lard"], ["정제수", "Water"])}
+    assert len(rows) == 2 and {r["name"] for r in rows} == {"Water", "Lard"}
+    assert next(r for r in rows if r["name"] == "Lard")["original_names"] == ["Lard"]
+    assert set(next(r for r in rows if r["name"] == "Water")["original_names"]) == {"정제수", "Water"}
 
 
 def test_05_form2_never_supplies_applicant_name_and_fields_are_bounded():

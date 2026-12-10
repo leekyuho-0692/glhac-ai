@@ -2275,15 +2275,15 @@ def test_intake_notice_pending_concurrent_submits_deliver_latest_once(client, ac
     tasks = []
     monkeypatch.setattr(pe.BackgroundTasks, "add_task", lambda self, fn, *a, **kw: tasks.append((fn, a, kw)))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda _: submit(client, actors, cid), range(2)))
+        responses = list(pool.map(lambda _: client.post(f"/pe/cases/{cid}/submit",
+            headers=actors["applicant"]["headers"], json={"request_id": "same-browser-click"}), range(2)))
     assert all(r.status_code == 200 for r in responses)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda task: task[0](*task[1], **task[2]), tasks))
     assert len(intake_mail) == 1
     with SessionLocal() as db:
         drafts = pe._drafts(db, cid)
-        assert len(drafts) == 2
-        assert pe._intake_notice_data(db, cid, drafts[0]) is None
+        assert len(drafts) == 1
         assert pe._intake_notice_data(db, cid, drafts[-1])["status"] == "sent"
 
 

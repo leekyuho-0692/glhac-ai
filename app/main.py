@@ -6941,19 +6941,36 @@ def _case_blockers(db, c):
 def _apply_document_measurements(db, c, doc):
     """자동 추출을 (출처 문서, 항목, 결과 순번)별 보존한다. 수동 입력은 유지한다."""
     import json
-    fields = doc.fields or {}
+    from . import measurement_context as context
+    source_text = doc.text_full or doc.text_excerpt or ""
+    # Classify before storing, including legacy rows left by a previous parse.
+    # 큐·수동 재처리의 조회~삽입을 같은 잠금으로 직렬화한다.
+    lock_chain_tail(db, "measurements:" + c.case_id)
+    db.flush()
+    fields, contexts = context.filter_fields(doc.fields or {}, source_text, doc.doc_type, doc.filename)
+    excluded = list(fields.get(context.EXCLUSIONS, []))
+    for row in db.query(models.MaterialMeasurement).filter_by(
+            case_id=c.case_id, document_id=doc.document_id, recorded_by="ai").all():
+        try:
+            meta = json.loads(row.note or "{}").get("measurement_meta", {})
+        except (ValueError, AttributeError):
+            meta = {}
+        observation = {**meta, "value": row.value}
+        source = context.locate(row.param_key, observation, source_text, contexts)
+        if source["reason"]:
+            context.append_exclusion(excluded, context.exclusion(row.param_key, observation, source, doc.filename))
+            db.delete(row)
+    if excluded:
+        fields[context.EXCLUSIONS] = excluded
+    if fields != (doc.fields or {}):
+        doc.fields = fields
+    db.flush()
     measurements = dict(fields.get("measurements") or {})
     unclear = measurements.pop("pork_dna_unclear", False)
     if unclear:
         measurements["pork_dna"] = None
     if not measurements:
         return 0
-    source_text = doc.text_full or doc.text_excerpt or ""
-    source_meta = {}
-    source_values = intake.extract_measurements(source_text, source_meta)
-    # 큐·수동 재처리가 동시에 처음 반영해도 조회~삽입을 직렬화한다(기존 DB 잠금 관례).
-    lock_chain_tail(db, "measurements:" + c.case_id)
-    db.flush()  # autoflush=False: 문서·원재료 PK와 같은 ZIP의 앞 측정값을 확정한다.
     materials = db.query(models.Material).filter_by(case_id=c.case_id).all()
     material_id = next((m.material_id for m in materials if m.material_id == doc.material_id), None)
     if material_id is None:
@@ -6994,22 +7011,34 @@ def _apply_document_measurements(db, c, doc):
                         return None
                 return value
             value = stored_value(observation)
-            source_observations = (source_meta.get(key, {}).get("observations") or
-                [{"value": source_values[key], **source_meta.get(key, {})}]) if key in source_values else []
             numeric_keys = [k for k in ("lod", "lower", "upper") if row_meta.get(k) is not None]
-            grounded = any(stored_value(item) == value and
-                           (observation.get("value") is None or item.get("value") == observation["value"]) and
-                           all(item.get(k) == row_meta[k] for k in numeric_keys)
-                           for item in source_observations)
-            quote = row_meta.get("evidence")
-            if ((observation.get("value") is not None or value is not None or numeric_keys) and not grounded or
-                    quote and quote not in source_text or row_meta.get("in_source") is False):
-                value = None
-                row_meta = {"qualifier": "unparsed", "reason": "not_in_source", "in_source": False}
+            grounded = intake.measurement_in_source(key, observation, source_text)
+            previous_fail = (key in ("ethanol_pct", "pork_dna") and index < len(rows) and
+                             (rows[index].verdict == "fail" or _measurement_verdict(rows[index], doc) == "fail"))
+            if key in ("ethanol_pct", "pork_dna") and index < len(rows):
+                try:
+                    previous_fail |= json.loads(rows[index].note or "{}").get("measurement_meta", {}).get("previous_verdict") == "fail"
+                except (ValueError, AttributeError):
+                    pass
+            if value is None and previous_fail:
+                value = rows[index].value
+                grounded = False
+            if (observation.get("value") is not None or value is not None or numeric_keys) and not grounded:
+                previous_verdict = _quant_verdict(key, value, row_meta)
+                if row_meta.get("previous_verdict") == "fail" or previous_fail:
+                    previous_verdict = "fail"
+                row_meta = {**row_meta, "qualifier": "unparsed", "reason": "not_in_source", "in_source": False,
+                            "source_review": "원문 근거 미확인", "previous_verdict": previous_verdict,
+                            "previous_value": value}
+                if key not in ("ethanol_pct", "pork_dna"):
+                    value = None
                 invalid_source = True
-                corrected_observations.append({"value": None, **row_meta})
+                corrected_observations.append({"value": value, **row_meta})
             else:
-                corrected_observations.append(observation)
+                row_meta["in_source"] = grounded
+                if row_meta.get("evidence") and row_meta["evidence"] not in source_text:
+                    row_meta["previous_evidence"] = row_meta.pop("evidence")
+                corrected_observations.append({"value": observation.get("value"), **row_meta})
             if value is None and not row_meta.get("qualifier") and not (key == "pork_dna" and unclear):
                 continue
             if index < len(rows):
@@ -7023,10 +7052,10 @@ def _apply_document_measurements(db, c, doc):
             row.unit = QUANT_CRITERIA[key]["unit"]
             row.verdict = "review" if key == "pork_dna" and unclear else _quant_verdict(key, value, row_meta)
             row.lab_name = fields.get("issuer")
-            row.note = ("돼지 DNA 결과 불명확 — 원문 확인 필요" if key == "pork_dna" and unclear else
+            row.note = ("돼지 DNA 결과 불명확 — 원문 확인 필요" if key == "pork_dna" and unclear and not invalid_source else
                         json.dumps({"measurement_meta": row_meta, "occurrence": index}, ensure_ascii=False))
             count += 1
-        if invalid_source:
+        if invalid_source or corrected_observations != observations:
             corrected = True
             representative = max(corrected_observations, key=lambda item:
                                  item.get("value") if item.get("value") is not None else float('-inf'))
@@ -10305,7 +10334,8 @@ def _document_visible_fields(fields, role):
     if isinstance(fields, dict):
         return {k: _document_visible_fields(v, role) for k, v in fields.items()
                 if k != "_upload_id" and (role in STAFF_ROLES or k not in (
-                    "advisory", "_analysis", "_measurement_excluded", "measurement_excluded"))}
+                    "advisory", "_analysis", "_measurement_excluded", "measurement_excluded",
+                    "_measurement_context_exclusions"))}
     if isinstance(fields, (list, tuple)):
         return [_document_visible_fields(v, role) for v in fields]
     return fields

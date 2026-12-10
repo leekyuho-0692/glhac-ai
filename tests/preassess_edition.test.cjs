@@ -218,6 +218,17 @@ test('reviewer sees contextual exclusion reason, filename and original sentence'
   assert.ok(list.textContent.includes(dict.ko.context_msds_safety_section));
 });
 
+for (const lang of ['ko', 'en', 'id']) test(`reviewer sees excluded MSDS number and source in ${lang}`, async () => {
+  const app = await appHarness('auditor', lang);
+  app.model.draft.sections.materials.context_exclusions = [{kind: 'measurement', param_key: 'ethanol_pct', value: 95,
+    name: 'ethanol_pct: 95 %', filename: '17-1 MSDS 자료.pdf', disposition: 'context_excluded',
+    reason: 'msds_toxic_exposure', evidence: 'TWA 1000 ppm (에틸 알코올 95%기준)'}];
+  await app.click(app.company);
+  const list = app.all().find(n => hasClass(n, 'context_exclusions'));
+  for (const text of ['ethanol_pct: 95 %', '17-1 MSDS 자료.pdf', 'TWA 1000 ppm (에틸 알코올 95%기준)',
+    dict[lang].context_msds_toxic_exposure]) assert.ok(list.textContent.includes(text));
+});
+
 function fileFixture(doc_type, index, status = 'recognized') {
   return {document_id: 'file-' + index, filename: 'evidence-' + index + '.pdf', doc_type, status,
     recognized: status === 'recognized', analysis_pending: status === 'pending', has_file: true};

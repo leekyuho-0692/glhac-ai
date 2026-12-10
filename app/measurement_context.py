@@ -1,0 +1,156 @@
+"""Source context for measurements; excluded numbers remain inspectable evidence."""
+import re
+from types import SimpleNamespace
+
+
+EXCLUSIONS = "_measurement_context_exclusions"
+_SDS = re.compile(r"(?<![a-z])(?:MSDS|SDS)(?![a-z])|(?:material\s+)?safety\s+data\s+sheet|물질\s*안전\s*보건\s*자료", re.I)
+_REPORT = re.compile(r"(?<![a-z])CoA(?![a-z])|certificate\s+of\s+analysis|(?:test|analytical|analysis)\s+report|시험\s*성적서|분석\s*성적서", re.I)
+_SECTION = re.compile(
+    r"^\s*(?:section\s*)?(1[0-6]|[1-9])\s*[.:)．-]?\s*(?:화학|유해|구성|응급|폭발|화재|소화|누출|"
+    r"취급|노출|물리|안정|독성|환경|생태|폐기|운송|법적|그\s*밖|chemical|product|identification|hazard|"
+    r"composition|first|fire|accidental|handling|exposure|physical|stability|toxic|ecolog|disposal|transport|regulat|other)", re.I)
+_TOXIC = re.compile(r"\b(?:TWA|STEL|[LE]C\s*50|LD\s*50|BOD\s*\d*|COD)\b|노출\s*기준|독성|"
+                    r"\b(?:toxicity|toxicological|exposure\s+limits?)\b", re.I)
+_COMPOSITION = re.compile(r"성분|함량|농도|composition|ingredients?|concentration|content|%|ppm|mg\s*/\s*(?:kg|l)", re.I)
+REASONS = {"msds_toxic_exposure": "MSDS 독성/노출 문맥",
+           "msds_composition": "MSDS 구성성분 문맥",
+           "facility_chemical_concentration": "시설 약품 성분 농도"}
+
+
+def source_group(text, filename, fields):
+    # Reuse the existing purpose classifier, including labelled section 1 uses.
+    from .preassess_materials import source_group as classify
+    explicit = {fields.get(k) for k in ("source_group", "group", "material_type", "category")
+                if isinstance(fields.get(k), str)}
+    if explicit & {"processing_aid", "facility"}:
+        return "processing_aid"
+    return classify(SimpleNamespace(fields=fields, filename=filename, text_full=text, text_excerpt=""))[0]
+
+
+def lines(text, doc_type="coa_msds", filename="", fields=None):
+    from . import intake
+    fields = fields or {}
+    filename = filename or ""
+    group = source_group(text, filename, fields)
+    sds = bool(_SDS.search(filename))
+    report = bool(_REPORT.search(filename)) and not sds
+    section, result, previous = None, [], ""
+    for number, line in enumerate(text.splitlines(keepends=True), 1):
+        # A combined PDF may contain a real CoA after an SDS (or vice versa).
+        if _SDS.search(line) and len(line.strip()) < 160:
+            sds, report, section = True, False, None
+        elif _REPORT.search(line) and len(line.strip()) < 160:
+            sds, report, section = False, True, None
+        if match := _SECTION.match(line):
+            section = int(match[1])
+        reason = None
+        continuation = bool(_TOXIC.search(previous) and (line.lstrip().startswith('(') or
+                            re.fullmatch(r"\s*(?:" + _TOXIC.pattern + r")\s*[:：]?\s*", previous, re.I)))
+        if _TOXIC.search(line) or continuation:
+            reason = "msds_toxic_exposure"
+        elif sds and section in (2, 3, 8, 11, 12):
+            reason = "msds_composition" if section in (2, 3) else "msds_toxic_exposure"
+        elif group == "processing_aid" and (_COMPOSITION.search(line) or
+                any(re.search(pattern, line, re.I) for pattern in intake._QUANT_PATTERNS.values())):
+            reason = "facility_chemical_concentration"
+        result.append({"line": number, "evidence": line, "reason": reason,
+                       "test_result": report and not sds and group == "product" and not reason})
+        previous = line
+    return result
+
+
+def locate(key, observation, text, contexts):
+    """Prefer the exact observation; otherwise keep any plausible genuine result."""
+    from . import intake
+    candidates, exact = [], []
+    evidence = observation.get("evidence")
+    own_line = observation.get("line")
+    for index, context in enumerate(contexts):
+        sentence = context["evidence"].strip()
+        pattern = intake._QUANT_PATTERNS.get(key, intake._PORK_MARKER.pattern if key == "pork_dna" else None)
+        if not sentence or not pattern or not re.search(pattern, sentence, re.I):
+            continue
+        # A labelled assay may wrap across method/result rows. Do not cross
+        # another numbered section or a different source context.
+        block = context["evidence"]
+        for following in contexts[index + 1:index + 4]:
+            if (_SECTION.match(following["evidence"]) or following["reason"] != context["reason"]
+                    or following["test_result"] != context["test_result"]):
+                break
+            if intake.measurement_in_source(key, observation, block):
+                break
+            block += following["evidence"]
+            if len(block) > 300:
+                break
+        if not intake.measurement_in_source(key, observation, block):
+            continue
+        candidate = {**context, "evidence": block.strip()}
+        # Metadata is useful only if it still matches the original source.
+        if evidence and evidence in text:
+            if own_line == context["line"] and block.strip().startswith(evidence.strip()):
+                return candidate
+            if evidence.strip() == candidate["evidence"]:
+                exact.append(candidate)
+        candidates.append(candidate)
+    candidates = exact or candidates
+    return next((item for item in candidates if not item["reason"] and item["test_result"]),
+                next((item for item in candidates if not item["reason"]), candidates[0] if candidates else
+                     {"evidence": evidence if evidence and evidence in text else "", "reason": None,
+                      "test_result": False}))
+
+
+def exclusion(key, observation, context, filename):
+    value = observation.get("value")
+    unit = observation.get("unit") or ("%" if key == "ethanol_pct" else "" if key == "pork_dna" else "ppm")
+    return {"kind": "measurement", "param_key": key, "value": value, "unit": unit,
+            "name": f"{key}: {value if value is not None else '—'} {unit}".strip(), "filename": filename,
+            "evidence": context["evidence"].strip(), "line": context.get("line"),
+            "reason": context["reason"], "reason_text": REASONS[context["reason"]],
+            "disposition": "context_excluded"}
+
+
+def append_exclusion(items, item):
+    identity = lambda entry: tuple(entry.get(k) for k in
+        ("document_id", "filename", "param_key", "value", "evidence", "reason", "line"))
+    for index, existing in enumerate(items):
+        if identity(existing) == identity(item):
+            items[index] = {**existing, **item}
+            return
+    items.append(item)
+
+
+def filter_fields(fields, text, doc_type, filename):
+    """Apply the same policy to AI/legacy observations before database storage."""
+    fields = dict(fields)
+    values, metadata = dict(fields.get("measurements") or {}), dict(fields.get("measurements_meta") or {})
+    contexts = lines(text, doc_type, filename, fields)
+    excluded = [dict(item, filename=filename) for item in fields.get(EXCLUSIONS, [])]
+    for key, value in list(values.items()):
+        if key == "pork_dna_unclear":
+            continue
+        meta = metadata.get(key) or {}
+        observations = meta.get("observations") or [{"value": value, **meta}]
+        kept = []
+        for observation in observations:
+            context = locate(key, observation, text, contexts)
+            if context["reason"]:
+                append_exclusion(excluded, exclusion(key, observation, context, filename))
+            else:
+                kept.append(observation)
+        if len(kept) == len(observations):
+            continue
+        if kept:
+            representative = max(kept, key=lambda item: item.get("value") if item.get("value") is not None else float('-inf'))
+            values[key] = representative.get("value")
+            metadata[key] = {**{k: v for k, v in representative.items() if k != "value"}, "observations": kept}
+        else:
+            values.pop(key, None)
+            metadata.pop(key, None)
+    if "measurements" in fields:
+        fields["measurements"] = values
+    if "measurements_meta" in fields:
+        fields["measurements_meta"] = metadata
+    if excluded:
+        fields[EXCLUSIONS] = excluded
+    return fields, contexts

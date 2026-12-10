@@ -41,28 +41,76 @@ def parse(text):
                 report[key] = value
                 report[key + "_evidence"] = line if value in line else line + "\n" + lines[index + 1]
                 break
-    in_table = False
+    in_table, pending_number, expected_count, table_rows = False, None, None, 0
+    numbers = []
+    end_headers = {"용도", "용법", "용도용법", "용도및용법", "보관", "보관방법", "포장", "포장재질",
+                   "포장방법", "영양성분", "작성방법", "품목의특성", "보고합니다", "위생관리법", "식품위생법"}
+
+    def unread(line, index, reason):
+        item = {"evidence": line, "line": index + 1, "reason": reason}
+        if item not in report["unread_rows"]:
+            report["unread_rows"].append(item)
+
     for index, line in enumerate(lines):
         compact = re.sub(r"\s+", "", line)
-        if re.search(r"원재료명|성분명", compact):
+        if re.search(r"원재료명|성분명", compact) and re.search(r"배합|함량|또는|^원재료명$|^성분명$", compact):
+            if count := re.search(r"총\s*(\d+)\s*(?:종|개|건)", line):
+                expected_count = int(count[1])
             in_table = True
+            table_rows = 0
             continue
-        if re.search(r"용도|용법|보관|포장|영양성분|작성방법|품목의특성|보고합니다|위생관리법|식품위생법", compact):
-            in_table = False
-        if not in_table:
+        if not in_table or not compact:
             continue
-        row = re.match(r"^\s*(\d{1,3})(?:\s*[.)|]\s*|\s+)(.+)", line)
-        if not row:
-            continue
-        value = re.split(r"\s{2,}|[|ㅣ]", row[2])[0]
-        value = re.sub(r"\s+\d+(?:\.\d+)?\s*%(?:혼합)?\s*$", "", value)
-        value = value.strip(" |\t")
-        if not re.search(r"[가-힣A-Za-z]", value) or re.search(r"배합|성분명|원재료명|해당|제조일|년.*월", value):
-            continue
-        if value.count('(') != value.count(')') or value.count('[') != value.count(']'):
-            report["unread_rows"].append({"evidence": line, "line": index + 1, "reason": "incomplete_row"})
-            continue
-        report["ingredients"].append({"name": value, "evidence": line, "line": index + 1, "in_source": True})
+        cells = [c.strip() for c in re.split(r"\s{2,}|[|ㅣ\t]|(?<=%)\s+(?=\d{1,3}\s+[가-힣A-Za-z])", line) if c.strip()]
+        has_ratio = bool(re.search(r"\d+(?:\.\d+)?\s*%", line))
+        for column, cell in enumerate(cells):
+            header = re.sub(r"^\d{1,2}[.)]\s*", "", cell)
+            if re.sub(r"\s+", "", header) in end_headers:
+                if pending_number is not None or column and column < len(cells) - 1:
+                    unread(line, index, "early_termination")
+                in_table = False
+                pending_number = None
+                break
+            if re.fullmatch(r"(?:번호|순번|배합비율|함량|비율|비고|기타|%)", cell):
+                continue
+            if re.fullmatch(r"\d+(?:\.\d+)?\s*%(?:혼합)?", cell):
+                continue
+            row = re.match(r"^(\d{1,3})(?:\s*[.)]\s*|\s+)(.+)", cell)
+            if re.fullmatch(r"\d{1,3}[.)]?", cell):
+                if pending_number is not None:
+                    unread(line, index, "missing_name")
+                pending_number = int(cell.rstrip('.)'))
+                continue
+            number = int(row[1]) if row else pending_number
+            value = row[2] if row else cell
+            pending_number = None
+            value = re.sub(r"\s+\d+(?:\.\d+)?\s*%(?:혼합)?\s*$", "", value).strip()
+            if (not re.search(r"[가-힣A-Za-z]", value) or
+                    (re.fullmatch(r"[가-힣A-Za-z]", value) and not has_ratio) or
+                    re.search(r"판독|기재|뒤쪽|별첨|해당|제조일|발급번호|품목제조보고|처리부서|처리자|년.*월|https?://|"
+                              r"합니다|하여야|적습니다|귀하|서명\s*또는|^제품정보|^및\s*포장재질|^용도\s*용법", value) or
+                    number == 0 or
+                    value.count('(') != value.count(')') or value.count('[') != value.count(']')):
+                unread(line, index, "incomplete_row")
+                continue
+            # Unnumbered continuation names remain readable, but loose OCR
+            # paragraphs/footer fragments are retained as unread evidence. They
+            # must not become invented ingredients, nor silently end the table.
+            single_name = bool(re.fullmatch(r"[가-힣]{2,}|[A-Za-z][A-Za-z-]{2,}", value))
+            if number is None and not has_ratio and not (table_rows and single_name):
+                unread(line, index, "unread_continuation")
+                continue
+            if number is not None:
+                numbers.append(number)
+            table_rows += 1
+            report["ingredients"].append({"name": value, "evidence": line, "line": index + 1,
+                                          "column": column + 1, "number": number, "in_source": True})
+    if pending_number is not None:
+        unread(lines[-1], len(lines) - 1, "missing_name")
+    if numbers and set(numbers) != set(range(1, max(numbers) + 1)):
+        unread("원재료 행 번호: " + ", ".join(map(str, numbers)), len(lines) - 1, "row_count_mismatch")
+    if expected_count is not None and len(report["ingredients"]) != expected_count:
+        unread(f"총 {expected_count}종 / 판독 {len(report['ingredients'])}종", len(lines) - 1, "row_count_mismatch")
     report["composition_read"] = bool(report["ingredients"]) and not report["unread_rows"]
     return report
 

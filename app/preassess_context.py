@@ -6,9 +6,12 @@ from . import intake, screening
 
 _SAFETY = re.compile(r"^(?:section\s*)?(4|5|8|11|12)\s*[.:)．-]?\s*(?:응급|폭발|화재|소화|노출|독성|환경|생태|"
                      r"first|fire|exposure|toxic|ecolog)", re.I)
-_SECTION = re.compile(r"^(?:section\s*)?(?:1[0-6]|[1-9])\s*[.:)．-]\s*(?:화학|유해|구성|응급|폭발|화재|소화|"
-    r"취급|노출|물리|안정|독성|환경|생태|폐기|운송|법적|그\s*밖|identification|hazard|composition|first|fire|"
+_SECTION = re.compile(r"^(?:section\s*)?(?:1[0-6]|[1-9])\s*[.:)．-]?\s*(?:화학|유해|구성|응급|폭발|화재|소화|누출|"
+    r"취급|노출|물리|안정|독성|환경|생태|폐기|운송|법적|그\s*밖|chemical|product|identification|hazard|composition|first|fire|"
     r"accidental|handling|exposure|physical|stability|toxic|ecolog|disposal|transport|regulat|other)", re.I)
+_INGREDIENT_HEADER = re.compile(
+    r"(?<![가-힣A-Za-z])(?:원재료명(?:\s*및\s*함량)?|원재료|원료|전성분|성분명|성분|"
+    r"ingredients?|komposisi|bahan)(?=\s|[:：|]|$)", re.I)
 _SAFETY_WORDS = re.compile(r"alcoholic\s+beverages?|alcohol|ethanol|blood(?:\s+plasma)?|hemoglobin|"
                            r"헤모글로빈|혈장\s*단백질|혈액|에탄올|알코올|guinea\s+pig", re.I)
 _SAFETY_SENTENCE = re.compile(r"do\s+not\s+give\s+milk|alcohol[ -]resistant\s+foam|"
@@ -38,20 +41,22 @@ def prepare(text, doc_type, filename, products=()):
 
     for line in text.splitlines(keepends=True):
         stripped = line.strip()
-        if re.search(r"ingredients?\s*[:：]|원재료\s*[:：]|성분\s*[:：]", stripped, re.I):
-            ingredient_list = True
-        elif re.match(r"(?:product\s*(?:name)?|제품명)\s*[:：]", stripped, re.I):
-            ingredient_list = False
         if _SECTION.match(stripped):
             safety = bool(_SAFETY.match(stripped))
+            ingredient_list = False
+        if _INGREDIENT_HEADER.search(stripped):
+            ingredient_list = True
+            nutrition = False
+        elif re.match(r"(?:product\s*(?:name)?|제품명)\s*[:：]", stripped, re.I):
+            ingredient_list = False
         if doc_type == "coa_msds" and (safety or _SAFETY_SENTENCE.search(line)):
             # Explicit composition/use assertions still require review even in a
             # misnumbered safety section or mixed document.
-            if not re.search(r"ingredients?\s*[:：]|성분\s*[:：]|원료\s*[:：]|used\s+in\s+production", line, re.I):
+            if not ingredient_list and not re.search(r"used\s+in\s+production", line, re.I):
                 line = exclude(_SAFETY_WORDS, line, "msds_safety_section")
         if re.search(r"영양\s*성분|nutrition(?:al)?\s*(?:facts|information)", stripped, re.I):
             nutrition = True
-        if nutrition and re.search(r"ingredients?\s*[:：]|원재료\s*[:：]", stripped, re.I):
+        if nutrition and _INGREDIENT_HEADER.search(stripped):
             nutrition = False
         if nutrition and re.search(r"콜레스테롤|cholesterol", stripped, re.I):
             line = exclude(re.compile(r"콜레스테롤|cholesterol", re.I), line, "nutrition_label")
@@ -62,9 +67,9 @@ def prepare(text, doc_type, filename, products=()):
         if intake._is_form_instruction(stripped):
             line = exclude(re.compile(r".+"), line, "form_instruction")
         if pork_negative and re.search(r"pork[ -]*id", line, re.I):
-            evidence = re.search(r"pork[ -]*id\s*(?:[|:]\s*)?(?:음성|불검출|negative|not\s+detected)", text, re.I)
+            evidence = next((e for e in intake._pork_id_evidence(text) if e["values"] == {0.0}), None)
             if evidence:
-                declarations.append({"declaration": "Pork-ID negative", "evidence": evidence[0],
+                declarations.append({"declaration": "Pork-ID negative", "evidence": evidence["evidence"],
                                      "reason": "negative_test_result", "uid": "ing.pork"})
                 line = re.sub(r"pork[ -]*id", "       ", line, flags=re.I)
         output.append(line)

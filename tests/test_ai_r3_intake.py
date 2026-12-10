@@ -142,7 +142,9 @@ def test_legacy_zero_pass_uses_document_metadata(case, qualifier, lod, expected)
     db.commit()
     db.refresh(row)
     assert row.value == lod
-    assert row.verdict == expected
+    # Reapplying an old numeric claim without any source requires review; keep
+    # the halal value, but do not promote an ungrounded ND claim to pass.
+    assert row.verdict == 'review'
 
 
 @pytest.mark.parametrize('extension', ['xlsx', 'pdf'])

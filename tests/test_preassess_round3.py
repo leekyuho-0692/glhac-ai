@@ -109,9 +109,8 @@ def test_conflicting_expiry_labels_keep_every_source():
     text = 'Expiry Date: 2026-09-28\nExpiry Date: 2027-09-28'
     fields = {}
     intake._supplement_halal_fields(fields, text)
-    assert fields['expiry_date'] == '2026-09-28'
+    assert not fields.get('expiry_date')
     assert len(fields['_certificate_expiry_candidates']) == 2
-    assert fields['_field_meta']['expiry_date']['review'] is True
 
 
 def test_bpjph_number_format_nonblocking_and_link_unchanged(case):
@@ -200,7 +199,7 @@ def test_manufacturing_title_requires_top_lines_and_is_not_a_reference(case):
     assert report_parse(('일반 본문\n' * 30) + '\f' + REPORT)
     text = '품목제조보고서\n제품명 사과식초\n원재료명 또는 성분명\n뒤쪽에 기재'
     r = intake.classify('upload.pdf', text)
-    assert not r['fields']['material_names']
+    assert not r['fields'].get('material_names')
     d = save(case, 'front-only.pdf', r, text)
     assert 'MANUFACTURING_COMPOSITION_UNREAD' in {g['code'] for g in pe._build_draft(*case, [d])['grounds']}
 

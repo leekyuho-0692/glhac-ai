@@ -5,6 +5,7 @@
 승격 여부는 호출자가 정한다.
 """
 
+import os
 import re
 from datetime import date, datetime
 
@@ -89,7 +90,8 @@ def certificate_evidence_issues(doc, today=None, *, check_expiry=True):
     if check_expiry and (_is_halal_cert(doc) or fields.get("expiry_date")):
         expiry = _expiry_of(doc)
         if expiry is None:
-            if not (_is_halal_cert(doc) and bpjph_no_expiry_format(text, fields)):
+            if not (os.environ.get("GLHAC_EDITION") == "preassess" and
+                    _is_halal_cert(doc) and bpjph_no_expiry_format(text, fields)):
                 issues.append("expiry_unknown")
         elif expiry < (today or date.today()):
             issues.append("expired")
@@ -154,6 +156,10 @@ def _expiry_of(doc):
             return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
+    if _is_halal_cert(doc):
+        from .intake import _certificate_date
+        if normalized := _certificate_date(text):
+            return date.fromisoformat(normalized)
     return None
 
 

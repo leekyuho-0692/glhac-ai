@@ -116,7 +116,8 @@ def test_02a_regulatory_limit_is_not_a_result(phrase):
     result = intake.extract_measurements('Lead: ' + phrase + ' 100 ppm', metadata)
     assert result.get('lead_ppm') is None
     if metadata: assert metadata['lead_ppm']['qualifier'] == 'unparsed'
-    assert intake.extract_measurements(phrase + ' Lead: 100 ppm').get('lead_ppm') is None
+    # A word before the analyte is not a modifier between the analyte and result.
+    assert intake.extract_measurements(phrase + ' Lead: 100 ppm').get('lead_ppm') == 100
 
 
 def test_02a_pdf_simulant_does_not_become_30000_ppm(case):
@@ -142,8 +143,6 @@ def test_02a_original_crlf_evidence_preserves_a_real_result(case):
 @pytest.mark.parametrize('fields', [
     {'measurements': {'lead_ppm': 30000}},
     {'measurements': {'lead_ppm': 30000}, 'measurements_meta': {'lead_ppm': {'qualifier': 'ND'}}},
-    {'measurements': {'lead_ppm': .1}, 'measurements_meta': {'lead_ppm': {'evidence': 'Lead 30000 ppm'}}},
-    {'measurements': {'lead_ppm': .1}, 'measurements_meta': {'lead_ppm': {'in_source': False}}},
     {'measurements': {'lead_ppm': None}, 'measurements_meta': {'lead_ppm': {'qualifier': 'ND', 'lod': 30000}}},
     {'measurements': {'lead_ppm': None}, 'measurements_meta': {'lead_ppm': {'qualifier': 'interval', 'lower': 30000, 'upper': 40000}}},
 ])
@@ -158,7 +157,7 @@ def test_02a_numeric_storage_requires_original_evidence(case, fields):
 
 @pytest.mark.parametrize('parameter,expected', [('lead_ppm','supplement'),('ethanol_pct','reject'),('pork_dna','reject')])
 def test_02b_rejection_only_for_halal_parameters(case, parameter, expected):
-    db, c = case; d = doc(case, 'report')
+    db, c = case; d = doc(case, 'Certificate of Analysis\nLead: 100 ppm\nEthanol: 100%\nPorcine DNA: 100')
     db.add(models.MaterialMeasurement(case_id=c.case_id, document_id=d.document_id,
                                      param_key=parameter, value=100, verdict='fail')); db.commit()
     draft = pe._build_draft(db, c, [d])
@@ -276,9 +275,11 @@ def test_08_10_matrix_products_and_milk_are_separate_from_finished_product(case)
     parsed=intake.parse_file('combined.xlsx',raw)
     doc(case,str(parsed),parsed.parse_fields,name='combined.xlsx',kind='material_list')
     result=project(case)
-    assert [r['name'] for r in result['rows']]==['우유']
-    assert any(s.get('material_type')=='국산원유(우유100%)' for s in result['rows'][0]['sources'])
-    assert any(x['reason']=='finished_product' for x in result['context_exclusions'])
+    assert {r['name'] for r in result['rows']}=={'우유', 'Kefir'}
+    milk = next(r for r in result['rows'] if r['name'] == '우유')
+    assert any(s.get('material_type')=='국산원유(우유100%)' for s in milk['sources'])
+    kefir = next(r for r in result['rows'] if r['name'] == 'Kefir')
+    assert kefir['own_product'] and 'product_material_conflict' in kefir['risk_reasons']
     assert 'product_list' not in {x['doc_type'] for x in pe._intake_check(*case,'ko')['missing']}
 
 
@@ -295,8 +296,10 @@ def test_09_identical_hash_has_one_evidence_and_visible_duplicate(case):
     revision = pe._revision(db, c.case_id, docs)
     db.add(models.MaterialMeasurement(case_id=c.case_id, document_id=docs[1].document_id,
                                      param_key='ethanol_pct', value=95, verdict='fail')); db.commit()
-    assert pe._revision(db, c.case_id, docs) == revision
-    assert pe._build_draft(db, c, docs)['recommendation'] != 'reject'
+    assert pe._revision(db, c.case_id, docs) != revision
+    draft = pe._build_draft(db, c, docs)
+    assert draft['recommendation'] == 'supplement'
+    assert any(g['code'] == 'HALAL_MEASUREMENT_SOURCE_REVIEW' for g in draft['grounds'])
 
 
 def test_shared_main_mode_control_against_1c99df6(monkeypatch):

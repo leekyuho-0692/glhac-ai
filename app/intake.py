@@ -1377,6 +1377,10 @@ def _parsed_result(result, text):
     """분류·유형별 추출의 모든 반환 경로에 동일한 파싱 상태를 붙인다."""
     fields = dict(result.get("fields") or {})
     doc_type = result.get("doc_type")
+    if doc_type == "coa_msds":
+        from .manufacturing_report import parse as parse_report
+        if report := parse_report(text):
+            fields["_manufacturing_report"] = report
     if marker := (certificate_invalid_marker(result.get("filename", ""), text)
                   or ("invalid" if result.get("reason") == "CERT_NOT_VALID" else None)):
         fields["_cert_not_valid"] = marker
@@ -1396,7 +1400,8 @@ def _parsed_result(result, text):
         elif "_field_meta" not in fields:
             fields.update(evidence)
         required = ("cert_no", "expiry_date", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
-        if doc_type == "halal_certificate" and bpjph_no_expiry_format(text, fields):
+        if (os.environ.get("GLHAC_EDITION") == "preassess" and
+                doc_type == "halal_certificate" and bpjph_no_expiry_format(text, fields)):
             required = ("cert_no", "issuer")
         missing = [key for key in required if not isinstance(fields.get(key), str) or not fields[key].strip()]
         if doc_type == "halal_certificate":
@@ -1777,7 +1782,8 @@ def _xlsx_form_sheet(title, rows):
             record = {"row": row_no, "names": names}
             if os.environ.get("GLHAC_EDITION") == "preassess" and not product_rows:
                 for key, label in (("material_type", r"jenis\s*bahan|material\s*type|재료유형"),
-                                   ("manufacturer", r"produsen|manufacturer|제조사")):
+                                   ("manufacturer", r"produsen|manufacturer|제조사"),
+                                   ("supplier", r"supplier|pemasok|공급사")):
                     col = next((j for j, h in enumerate(rows[index]) if h and re.search(label, str(h), re.I)), None)
                     if col is not None and col < len(row) and row[col]:
                         record[key] = str(row[col]).strip()
@@ -2502,6 +2508,76 @@ def _quant_review(key, raw, reason="unparsed_result"):
                   "raw": raw, "reason": reason}
 
 
+def _quant_reference_limit(key, text, unit_hint=None, *, cell=False):
+    reference = (text if cell else re.split(
+        r"(?<!detection )\b(?:limit|standard|specification|spec|batas|syarat)\b|기준|규격", text,
+        maxsplit=1, flags=re.I)[-1])
+    if not cell and reference == text:
+        return None
+    token = re.search(r"(?<![\w.])(" + _QUANT_NUMBER + r")\s*(" + _QUANT_UNIT + r")?", reference, re.I)
+    if token:
+        unit = re.sub(r"\s", "", token[2] or unit_hint or ("%" if key == "ethanol_pct" else "ppm")).lower()
+        if not re.fullmatch(_QUANT_UNIT, unit, re.I):
+            return None
+        value = float(token[1].replace(",", ".")) * _quant_factor(key, unit)
+        if math.isfinite(value):
+            return value
+    return None
+
+
+def _measurement_test_medium(key, before, tail):
+    """Only the concentration belonging to a named test medium is excluded."""
+    medium = r"acetic\s+acid|초산|아세트산|simulant|시험\s*용액|용출"
+    if key != "ethanol_pct":
+        medium += r"|ethanol|에탄올"
+    return bool(re.match(r"\s*(?:" + medium + r")", tail, re.I) or
+                re.search(r"(?:simulant|시험\s*용액|용출)\s*[:：=]?\s*\d[^\n]*$", before, re.I))
+
+
+def measurement_in_source(key, observation, text):
+    """Ground values in the entire source near the analyte, without re-extraction."""
+    pattern = _QUANT_PATTERNS.get(key, _PORK_MARKER.pattern if key == "pork_dna" else None)
+    if not pattern:
+        return False
+    values = [observation[k] for k in ("value", "lod", "lower", "upper") if observation.get(k) is not None]
+    if observation.get("qualifier") in ("ND", "<", "≤", "<=") and observation.get("lod") is not None:
+        values = [observation["lod"]]
+    if not values:
+        return True  # A review without a number cannot become a passing result.
+    for name in re.finditer(pattern, text, re.I):
+        # Include the complete table row even when it is wider than 300 chars.
+        start = max(0, min(text.rfind("\n", 0, name.start()) + 1, name.start() - 300))
+        end = text.find("\n", name.end())
+        end = min(len(text), max(end if end >= 0 else len(text), name.end() + 300))
+        context = text[start:end]
+        if key == "pork_dna" and len(set(values)) == 1:
+            own_row_start = text.rfind("\n", 0, name.start()) + 1
+            rows = [row for row in text[own_row_start:end].splitlines() if row.strip()]
+            relevant = []
+            for index, row in enumerate(rows):
+                if index and re.search(r"[:|]", row) and not (
+                        _SAMPLE_LINE.search(row) or _RESULT_LINE.match(row) or _RESULT_LABEL.match(row)
+                        or _CONTROL.search(row) or re.match(r"시험방법|method", row, re.I)):
+                    break
+                relevant.extend(cell for cell in re.split(r"[|;\t]", row) if not _CONTROL.search(cell))
+            words = _pork_result_words("\n".join(relevant))
+            if (values[0] == 1 and 1.0 in words) or (values[0] == 0 and words == {0.0}):
+                return True
+        found = []
+        for token in re.finditer(r"(?<![\w.])(" + _QUANT_NUMBER + r")\s*(" + _QUANT_UNIT + r")?(?![\w.])", context, re.I):
+            number = float(token[1].replace(",", "."))
+            unit = re.sub(r"\s", "", token[2] or "").lower()
+            if unit == "%" and _measurement_test_medium(key, context[:token.end()], context[token.end():]):
+                continue
+            if unit and key != "pork_dna":
+                number *= _quant_factor(key, unit)
+            found.append(number)
+        if all(any(math.isclose(float(value), number, rel_tol=1e-9, abs_tol=1e-12)
+                   for number in found) for value in values):
+            return True
+    return False
+
+
 def _quant_result(key, line, match, unit_hint=None, strict=False):
     import math
     # 자유문장을 건너뛰지 않는다. 항목의 별칭·CAS·결과 라벨만 수치 앞에 올 수 있다.
@@ -2510,7 +2586,8 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     if re.search(r"제품명|product\s*name|simulant|시험\s*용액", line[:match.start()], re.I):
         return _quant_review(key, line, "product_or_test_medium")
     after = _quant_suffix(key, line[match.end():])
-    if _QUANT_LIMIT.search(line[:match.start()]) or _QUANT_LIMIT.search(after):
+    first_value = re.search(_QUANT_ND + "|" + _QUANT_NUMBER, after, re.I)
+    if _QUANT_LIMIT.search(after[:first_value.start()] if first_value else after):
         return _quant_review(key, after, "regulatory_limit")
     if re.search(_QUANT_UNCLEAR, after, re.I):
         return _quant_review(key, after, "unconfirmed_result")
@@ -2543,7 +2620,7 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     tail = after[result.end():]
     # A flattened PDF table may put the simulant (3% acetic acid) after the
     # analyte. Its concentration is not the analyte's measurement.
-    if value and unit and re.search(r"\b(?:acetic\s+acid|ethanol|simulant|solution)\b|초산|시험용액", tail, re.I):
+    if value and unit == "%" and _measurement_test_medium(key, after[:result.end()], tail):
         return _quant_review(key, after, "test_medium_not_result")
     if (re.match(r"\s*(?:[−～±~]|\+/-|to\b|[-–—]\s*\d)", tail, re.I)
             or tail.lstrip().startswith("*")):
@@ -2552,9 +2629,12 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
         return None
     if strict and after[result.end():].strip(" \t)]"):
         lod_label = r"(?:LO[DQ]\s*[:=(]?\s*)?" if qualifier and "LOD" in qualifier.upper() else r"LO[DQ]\s*[:=(]?\s*"
-        if not qualifier or not re.fullmatch(r"\s*[(\[]?\s*" + lod_label + _QUANT_NUMBER +
+        reference_tail = re.fullmatch(r"\s*[(\[]?\s*(?:detection\s+limit|limit|specification|standard|기준|규격)"
+            r"\s*[:：=]?\s*(?:(?:max(?:imum)?|not\s+more\s+than)\s*)?(?:<=|[<≤])?\s*" +
+            _QUANT_NUMBER + r"\s*(?:" + _QUANT_UNIT + r")?\s*(?:이하)?\s*[)\]]*\s*", tail, re.I)
+        if not reference_tail and (not qualifier or not re.fullmatch(r"\s*[(\[]?\s*" + lod_label + _QUANT_NUMBER +
                                             r"\s*(?:" + _QUANT_UNIT + r")?\s*[)\]]*\s*",
-                                            after[result.end():], re.I):
+                                            after[result.end():], re.I)):
             return None
     unit = re.sub(r"\s", "", unit or unit_hint or ("%" if key == "ethanol_pct" else "ppm")).lower()
     factor = _quant_factor(key, unit)
@@ -2562,12 +2642,15 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     if number is not None and not math.isfinite(number):
         return _quant_review(key, after, "invalid_number")
     meta = {"unit": "%" if key == "ethanol_pct" else "ppm", "source_unit": unit}
+    if (limit := _quant_reference_limit(key, tail, unit)) is not None:
+        meta["limit"] = limit
     if qualifier:
         meta["qualifier"] = ({"<=": "≤", ">=": "≥"}.get(qualifier, qualifier)
                              if qualifier in ("<", ">", "≤", "≥", "<=", ">=")
                              else "<" if qualifier.startswith("<") else "ND")
         tail = after[result.end():].lstrip(" \t\r\n([")
-        lod_prefix = r"(?:LO[DQ]\s*[:=(]?\s*)?" if "LOD" in qualifier.upper() else r"LO[DQ]\s*[:=(]?\s*"
+        lod_prefix = (r"(?:LO[DQ]\s*[:=(]?\s*)?" if "LOD" in qualifier.upper() else
+                      r"(?:LO[DQ]|detection\s+limit)\s*[:=(]?\s*")
         lod = re.match(lod_prefix + "(" + _QUANT_NUMBER + r")\s*(" + _QUANT_UNIT + r")?", tail, re.I)
         if lod:
             lod_unit = re.sub(r"\s", "", lod.group(2) or unit).lower()
@@ -2588,6 +2671,18 @@ def _quant_row_results(key, line, match):
     after = _quant_suffix(key, line[match.end():])
     line = line[:match.end()] + after
     whole = _quant_result(key, line, match)
+    # The result precedes an explicitly labelled reference in this row. A later
+    # limit (including an ND detection limit) cannot invalidate that result.
+    reference = re.search(r"\b(?:detection\s+limit|limit|standard|specification)\b\s*[:=]?|기준\s*[:：]?", after, re.I)
+    if whole and reference and whole[1].get("reason") != "regulatory_limit":
+        head = _QUANT_RESULT.match(after)
+        if head and head.end() <= reference.start() and (head["value"] or head["qual"]):
+            limit = _QUANT_TOKEN.search(after, reference.end())
+            if limit and "detection" not in reference[0].lower():
+                parsed = _QUANT_RESULT.match(limit[0])
+                whole[1]["limit"] = float(parsed["value"].replace(",", ".")) * _quant_factor(
+                    key, re.sub(r"\s", "", parsed["unit"]).lower())
+            return [whole]
     if whole and (whole[1].get("qualifier") == "interval" or
                   whole[1].get("reason") in ("qualified_interval", "unparsed_result_tail", "invalid_interval")):
         return [whole]
@@ -2758,6 +2853,28 @@ def _invalid_assay_context(text, controls=False):
     return False
 
 
+def _pork_id_evidence(text):
+    """Nearby Pork-ID result cells; any positive/unclear signal prevents negative."""
+    records = []
+    for match in re.finditer(r"pork[\s-]*id\b", text, re.I):
+        end = text.find("\n", match.end())
+        end = max(end if end >= 0 else len(text), match.end() + 200)
+        nearby = text[match.start():end]
+        # Do not borrow a different analyte's result on the next table row.
+        nearby = re.split(r"\n(?!(?:result|hasil|결과|판정|시험방법|method|PCR)\b)(?=[^\n:|]{1,50}[:|])",
+                          nearby, maxsplit=1, flags=re.I)[0]
+        negative = _PORK_NEGATIVE + r"|\bND\b"
+        values = set()
+        if re.search(negative, nearby, re.I):
+            values.add(0.0)
+        if re.search(_PORK_POSITIVE, re.sub(negative, "", nearby, flags=re.I), re.I):
+            values.add(1.0)
+        if re.search(_PORK_UNCLEAR, nearby, re.I) or _CONTROL.search(nearby):
+            values.add(None)
+        records.append({"evidence": nearby.strip(), "values": values})
+    return records
+
+
 def _pork_measurement(text):
     marker = (_PORK_TEST_MARKER if os.environ.get("GLHAC_EDITION") != "preassess" else
               re.compile(_PORK_TEST_MARKER.pattern + r"|pork[\s-]*id\b", re.I))
@@ -2776,6 +2893,11 @@ def _pork_measurement(text):
                 (i > 0 and marker.search(lines[i - 1])))):
             continue
         found = True
+        if os.environ.get("GLHAC_EDITION") == "preassess" and re.search(r"pork[\s-]*id\b", line, re.I):
+            evidence = _pork_id_evidence("\n".join(lines[i:]))[0]
+            values.update(evidence["values"])
+            ambiguous |= not bool(evidence["values"])
+            continue
         # 문서 제목과 시료명은 시험 결과 블록이 아니다. 뒤의 실제 항목이 결과를 제공한다.
         if (re.search(r"\b(?:test\s+)?report\s*$|시험\s*성적서\s*$", line, re.I)
                 and not _pork_result_words(line)
@@ -2849,7 +2971,7 @@ def _pork_measurement(text):
     return {"pork_dna": values.pop()}
 
 
-def extract_measurements(text, metadata=None):
+def _extract_measurements(text, metadata=None):
     """정량 측정값 추출. 돼지 DNA 결과가 모호하면 수치 대신 pork_dna_unclear=True."""
     if not text:
         return {}
@@ -2878,7 +3000,7 @@ def extract_measurements(text, metadata=None):
                      if (unit := re.search(_QUANT_UNIT, cells[i], re.I))}
             unit_columns = [i for i, cell in enumerate(cells)
                             if re.fullmatch(r"units?|satuan|단위", cell, re.I)]
-            columns = (result_columns, len(cells), units, unit_columns)
+            columns = (result_columns, len(cells), units, unit_columns, spec_columns)
             continue
         matches = sorted(((key, match) for key, pattern in _QUANT_PATTERNS.items()
                           for match in re.finditer(pattern, line, re.I)), key=lambda item: item[1].start())
@@ -2909,12 +3031,21 @@ def extract_measurements(text, metadata=None):
                         candidate = line[:match.end()] + ": " + cells[column]
                         result = _quant_result(key, candidate, match, next(iter(hints), None), strict=True)
                     value, meta = result or _quant_review(key, cells[column])
+                    if len(columns[4]) == 1:
+                        limit = _quant_reference_limit(key, cells[columns[4][0]], next(iter(hints), None), cell=True)
+                        if limit is not None:
+                            meta["limit"] = limit
                     results.append((value, {**meta, "column": column + 1, "raw": cells[column]}))
             elif columns and (len(cells) > 1 or not _quant_suffix(key, line[match.end():]).strip(" :：=")):
                 # read_only XLSX는 맨 뒤 빈 셀을 생략할 수 있다. 항목명만 남은 행도 결과 누락이다.
                 results = [_quant_review(key, line, "misaligned_columns")] if columns[0] else []
             else:
-                results = _quant_row_results(key, scoped, match)
+                unscoped = _quant_suffix(key, line[match.end():])
+                first = _QUANT_RESULT.match(unscoped)
+                medium_first = (first["value"] and first["unit"] == "%" and
+                                _measurement_test_medium(key, unscoped[:first.end()], unscoped[first.end():]))
+                results = ([_quant_review(key, unscoped, "test_medium_not_result")] if medium_first else
+                           _quant_row_results(key, scoped, match))
                 if (not results and end == len(line) and not _QUANT_TOKEN.search(line[match.end():])
                         and index + 1 < len(lines)):
                     result = _quant_result(key, line + "\n" + lines[index + 1], match)
@@ -2922,6 +3053,8 @@ def extract_measurements(text, metadata=None):
                     if result:
                         wrapped_line = index + 1
             for value, meta in results:
+                if (limit := _quant_reference_limit(key, scoped[match.end():], meta.get("source_unit"))) is not None:
+                    meta.setdefault("limit", limit)
                 evidence = ''.join(source_lines[index:index + (2 if wrapped_line == index + 1 else 1)]).strip()
                 # Store the original evidence, including units before conversion.
                 # Synthetic table candidates must never become source quotations.
@@ -2940,15 +3073,51 @@ def extract_measurements(text, metadata=None):
     return out
 
 
-def _measurement_fields(fields, text):
+def extract_measurements(text, metadata=None, *, doc_type="coa_msds", filename="", fields=None, excluded=None):
+    from . import measurement_context as context
+    contexts = context.lines(text or "", doc_type, filename, fields)
+    if not any(item["reason"] for item in contexts):
+        return _extract_measurements(text, metadata)
+    raw_meta = {}
+    _extract_measurements(text, raw_meta)
+    if excluded is not None:
+        for key, meta in raw_meta.items():
+            for observation in meta.get("observations", []):
+                line = observation.get("line")
+                if line and contexts[line - 1]["reason"]:
+                    source = {**contexts[line - 1], "evidence": observation["evidence"]}
+                    context.append_exclusion(excluded, context.exclusion(key, observation, source, filename))
+        for index, item in enumerate(contexts):
+            if not item["reason"] or not _PORK_MARKER.search(item["evidence"]):
+                continue
+            block = item["evidence"]
+            for following in contexts[index + 1:index + 4]:
+                if following["reason"] != item["reason"] or _PORK_MARKER.search(following["evidence"]):
+                    break
+                block += following["evidence"]
+            if pork := _pork_measurement(block):
+                source = {**item, "evidence": block.strip()}
+                context.append_exclusion(excluded, context.exclusion("pork_dna", {"value": pork.get("pork_dna")}, source, filename))
+    # Keep line numbers stable and prevent excluded assay/reference sentences
+    # from invalidating a separate real result in the same document.
+    masked = ''.join(re.sub(r"[^\r\n]", " ", item["evidence"]) if item["reason"] else item["evidence"]
+                     for item in contexts)
+    return _extract_measurements(masked, metadata)
+
+
+def _measurement_fields(fields, text, *, doc_type="coa_msds", filename=""):
+    from . import measurement_context as context
     fields.pop("measurements", None)
     fields.pop("measurements_meta", None)
     meta = {}
-    measurements = extract_measurements(text, meta)
+    excluded = list(fields.get(context.EXCLUSIONS, []))
+    measurements = extract_measurements(text, meta, doc_type=doc_type, filename=filename, fields=fields, excluded=excluded)
     if measurements:
         fields["measurements"] = measurements
     if meta:
         fields["measurements_meta"] = meta
+    if excluded:
+        fields[context.EXCLUSIONS] = excluded
 
 
 # 파일명으로 유형이 확정돼도 필드는 추출해야 한다. 구조 파서가 없는 유형만 LLM으로 보낸다.
@@ -2958,12 +3127,12 @@ _NAME_DECIDES = {"sjph_manual", "supplier_declaration", "process_flow",
 
 _CERT_EXPIRY_LABEL = re.compile(
     r"(?<!\w)(?:expiry(?:\s*date)?|expiration(?:\s*date)?|date\s+of\s+expiry|"
-    r"valid\s*(?:until|to|through)|validity(?:\s*period)?|berlaku(?:\s*(?:sampai|hingga|s\s*/\s*d))?|"
+    r"valid\s*(?:until|to|thru|through)|validity(?:\s*period)?|berlaku(?:\s*(?:sampai(?:\s+dengan)?|hingga|s\s*/\s*d))?|"
     r"만\s*료\s*일|유\s*효\s*기\s*간)(?!\w)", re.I)
 _CERT_DATE_TOKEN = re.compile(
     r"(?<!\d)(?:\d{4}\s*년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|"
-    r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}|"
-    r"\d{1,2}[\s-]+[A-Za-z]+[\s-]+\d{4})(?!\d)")
+    r"\d{4}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}|\d{1,2}\s*[-/.]\s*\d{1,2}\s*[-/.]\s*\d{4}|"
+    r"\d{1,2}[\s-]+[A-Za-z]+[\s-]+\d{4}|[A-Za-z]+\s+\d{1,2},?\s+\d{4})(?!\d)")
 _CERT_MONTHS = {name: month for month, names in enumerate((
     "jan january januari", "feb february februari", "mar march maret", "apr april",
     "may mei", "jun june juni", "jul july juli", "aug august agustus agu ags",
@@ -2979,14 +3148,20 @@ _BPJPH_NUMBER = re.compile(
 def _certificate_date(value):
     from datetime import date
     value = value.strip()
+    if not _CERT_DATE_TOKEN.fullmatch(value):
+        return None
     parts = re.fullmatch(r"(\d{1,2})[\s-]+([A-Za-z]+)[\s-]+(\d{4})", value)
     if parts:
         day, month, year = int(parts[1]), _CERT_MONTHS.get(parts[2].lower()), int(parts[3])
+    elif parts := re.fullmatch(r"([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})", value):
+        day, month, year = int(parts[2]), _CERT_MONTHS.get(parts[1].lower()), int(parts[3])
     else:
         parts = re.findall(r"\d+", value)
         if len(parts) != 3:
             return None
         year, month, day = map(int, parts if len(parts[0]) == 4 else parts[::-1])
+        if len(parts[0]) != 4 and month > 12 >= day:
+            month, day = day, month  # Unambiguous MM/DD/YYYY, e.g. 08/31/2021.
     try:
         return date(year, month, day).isoformat()
     except (ValueError, TypeError):
@@ -2994,11 +3169,33 @@ def _certificate_date(value):
 
 
 def _certificate_expiry_evidence(text):
-    """Only adjacent labelled dates; never borrow an issue/cycle date later in a line."""
+    """Labelled dates or the same table column, never the neighbouring issue date."""
+    text = str(text or "")
     candidates = []
-    for label in _CERT_EXPIRY_LABEL.finditer(text or ""):
+    table_spans = []
+    offset = 0
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        cells = _table_cells(line.strip())
+        if len(cells) > 1 and any(_CERT_EXPIRY_LABEL.search(cell) for cell in cells) and not _CERT_DATE_TOKEN.search(line):
+            table_spans.append((offset, offset + len(line)))
+            if index + 1 < len(lines):
+                following = _table_cells(lines[index + 1].strip())
+                if len(following) == len(cells):
+                    for column, cell in enumerate(cells):
+                        if _CERT_EXPIRY_LABEL.search(cell) and not re.search(r"issu|발급|발행", cell, re.I):
+                            token = _CERT_DATE_TOKEN.fullmatch(following[column].strip())
+                            value = _certificate_date(token[0]) if token else None
+                            if value:
+                                candidates.append({"value": value, "evidence": (line + lines[index + 1]).strip()})
+        offset += len(line)
+    for label in _CERT_EXPIRY_LABEL.finditer(text):
+        if any(start <= label.start() < end for start, end in table_spans):
+            continue
         tail = text[label.end():label.end() + 120]
-        prefix = re.match(r"[\s:：=#|.-]*", tail)[0]
+        # Parenthetical bilingual labels are allowed; arbitrary words (Issue
+        # Date, cycle start, unreadable) must not be skipped to reach a date.
+        prefix = re.match(r"(?:[\s:：=#|.()（）-]|(?:" + _CERT_EXPIRY_LABEL.pattern + r"))*", tail, re.I)[0]
         first = _CERT_DATE_TOKEN.match(tail, len(prefix))
         if not first:
             continue
@@ -3033,10 +3230,9 @@ def _supplement_halal_fields(fields, text):
     fields.pop("_certificate_expiry_candidates", None)
     quotes = {}
     if dates:
-        # Conflicting expiry labels retain the earliest date and every source candidate.
-        selected = min(dates, key=lambda item: item["value"])
-        quotes["expiry_date"] = selected["evidence"]
-        if len({item["value"] for item in dates}) > 1:
+        if len({item["value"] for item in dates}) == 1:
+            quotes["expiry_date"] = dates[0]["evidence"]
+        else:
             fields["_certificate_expiry_candidates"] = dates
     if number := _BPJPH_NUMBER.search(text):
         quotes["cert_no"] = number[0]
@@ -3047,10 +3243,10 @@ def _supplement_halal_fields(fields, text):
         current_meta = fields.get("_field_meta", {}).get(key) or {}
         grounded = bool(fields.get(key) and _field_value_grounded(key, fields[key], text, doc_type="halal_certificate"))
         if key == "expiry_date" and fields.get(key) and not grounded and not value:
-            fields.setdefault("_field_meta", {})[key] = {"source": "deterministic", "accepted": False,
+            fields.setdefault("_field_meta", {})[key] = {"source": current_meta.get("source", "existing"), "accepted": False,
                 "review": True, "checks": {"in_source": False}, "reasons": ["not_in_source_or_invalid_format"],
-                "previous": {"value": fields.pop(key), "meta": current_meta}}
-        if not value or (grounded and (fields[key] != value or current_meta.get("evidence"))):
+                "previous": {"value": fields[key], "meta": current_meta}}
+        if not value or (grounded and (key == "expiry_date" or fields[key] != value or current_meta.get("evidence"))):
             continue
         quote = quotes.get(key)
         if not quote:
@@ -3068,7 +3264,7 @@ def _supplement_halal_fields(fields, text):
         fields.setdefault("_sources", {})[key] = "deterministic"
         if isinstance(fields.get("_rule_omissions"), dict):
             fields["_rule_omissions"].pop(key, None)
-    if bpjph_no_expiry_format(text, fields):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and bpjph_no_expiry_format(text, fields):
         fields["_certificate_validity"] = {"code": "CERT_NO_EXPIRY_BPJPH", "blocking": False,
             "evidence": [_BPJPH_NUMBER.search(text)[0], _BPJPH_ISSUER.search(text)[0]], "in_source": True}
     else:
@@ -3118,7 +3314,7 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
                     number = re.match(r"[A-Z0-9][A-Z0-9/_.-]*", value, re.I)
                     if number and any(c.isdigit() for c in number[0]):
                         cert_candidates.append((key != "cert_no", index, number[0]))
-                elif key == "expiry_date":
+                elif key == "expiry_date" and doc_type != "halal_certificate":
                     dates = re.findall(r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b|\b\d{1,2}[-/.]\d{1,2}[-/.]\d{4}\b", value)
                     if dates:
                         from datetime import datetime
@@ -3138,9 +3334,9 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
             if issuer:
                 fields["issuer"] = issuer[0].upper()
         if doc_type == "halal_certificate":
-            fields.pop("expiry_date", None)
-            if dates := _certificate_expiry_evidence(text):
-                fields["expiry_date"] = min(item["value"] for item in dates)
+            dates = _certificate_expiry_evidence(text)
+            if len({item["value"] for item in dates}) == 1:
+                fields["expiry_date"] = dates[0]["value"]
             if number := _BPJPH_NUMBER.search(text):
                 fields["cert_no"] = number[1].upper()
             if _BPJPH_ISSUER.search(text):
@@ -3609,7 +3805,7 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
         "review": bool(failure or chunks.partial or structural_mismatch or fields.get("_rule_omissions") or
                        (rule_type and rule_type != selected)), "rule_type": rule_type}
     if selected in _MEASUREMENT_DOC_TYPES:
-        _measurement_fields(fields, text)
+        _measurement_fields(fields, text, doc_type=selected, filename=filename)
     if MATRIX_MARK in text:
         for key in ("material_names", "product_names"):
             fields.pop(key, None)
@@ -3627,13 +3823,13 @@ def _form_or_photo(name, text):
     from .application_form import is_application_form
     from .manufacturing_report import parse as parse_report
     report = parse_report(text)
-    if report:
+    if report and report["ingredients"]:
         fields = {"_manufacturing_report": report,
                   "material_names": list(dict.fromkeys(item["name"] for item in report["ingredients"])),
                   "_sources": {"material_names": "structural"},
                   "_classification": {"source": "structural", "review": not report["composition_read"],
                                       "rule_type": "coa_msds"}}
-        _measurement_fields(fields, text)
+        _measurement_fields(fields, text, filename=name)
         return {"doc_type": "coa_msds", "confidence": .95, "decided_by": "structural",
                 "fields": fields, "field_sources": fields["_sources"]}
     if "[제품목록]" in (text or "") and "[전성분표]" not in text and MATRIX_MARK not in text:
@@ -3693,7 +3889,7 @@ def _classify_text(name, text):
         if fields is not None or ai_local.provider() == "none":
             fields = fields if fields is not None else {}
             if dt_by_name in _MEASUREMENT_DOC_TYPES:
-                _measurement_fields(fields, text)
+                _measurement_fields(fields, text, doc_type=dt_by_name, filename=name)
             return {"doc_type": dt_by_name, "confidence": 0.9, "fields": fields,
                     "field_sources": {key: "structural" for key in fields},
                     "decided_by": "filename", "reason": why}
@@ -3774,7 +3970,7 @@ def _classify_text(name, text):
     _enrich_address(r["fields"])   # 도시/국가/우편 보정
     # 시험성적서/성분명세/품질인증 → 정량 측정값 추출(자동 반영용)
     if r["doc_type"] in _MEASUREMENT_DOC_TYPES:
-        _measurement_fields(r["fields"], text)
+        _measurement_fields(r["fields"], text, doc_type=r["doc_type"], filename=name)
     return r
 
 
@@ -3898,12 +4094,13 @@ def _field_value_grounded(key, value, text, *, doc_type=None):
         return True
     if key.endswith("_date"):
         from datetime import datetime
+        if doc_type == "halal_certificate" and key == "expiry_date":
+            wanted = _certificate_date(value)
+            return bool(wanted and any(_certificate_date(token[0]) == wanted for token in _CERT_DATE_TOKEN.finditer(text)))
         try:
             wanted = datetime.strptime(value, "%Y-%m-%d").date()
         except (TypeError, ValueError):
             return False
-        if doc_type == "halal_certificate" and key == "expiry_date" and _CERT_EXPIRY_LABEL.search(text):
-            return any(item["value"] == value for item in _certificate_expiry_evidence(text))
         date_labels = {
             "expiry_date": r"expiry|expiration|valid\s+(?:until|to)|berlaku|만료|유효\s*기간",
             "issue_date": r"issu(?:e|ed)(?:\s+date|\s+on)?|tanggal\s+terbit|발행일|발급일",
@@ -4019,8 +4216,10 @@ def normalise_verification(response, *, internal=False):
 def verify_extraction(doc_type, filename, text, fields, case_company=None):
     """전체 원문으로 검산한 불일치만 field_issues로 쓴다. AI 의견은 오디터 참고용."""
     import json
-    if os.environ.get("GLHAC_EDITION") == "preassess" and (case_company or "").strip() in ("", "My Company"):
-        case_company = None
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        from .routers.preassess_edition import company_name_pending
+        if company_name_pending(case_company):
+            case_company = None
     shown = {k: v for k, v in (fields or {}).items() if not str(k).startswith("_")}
     if not (text or "").strip():
         return {"verdict": "unknown", "summary": "전문 없음 — 재처리 필요",
@@ -4193,7 +4392,7 @@ def _parse_typed_text(doc_type, filename, text):
     deterministic = _deterministic_fields(doc_type, text)
     if deterministic is not None:
         if doc_type in _MEASUREMENT_DOC_TYPES:
-            _measurement_fields(deterministic, text)
+            _measurement_fields(deterministic, text, doc_type=doc_type, filename=filename)
         dt_by_name, _ = refine_doctype_reason(filename, None, text)
         return {"doc_type": doc_type, "fields": deterministic,
                 "confidence": 0.9 if any(deterministic.values()) or dt_by_name == doc_type else 0.0,
@@ -4234,7 +4433,7 @@ def _parse_typed_text(doc_type, filename, text):
     if fields.get("ingredients") and not fields.get("material_names"):
         fields["material_names"] = fields["ingredients"]
     if doc_type in _MEASUREMENT_DOC_TYPES:
-        _measurement_fields(fields, text)
+        _measurement_fields(fields, text, doc_type=doc_type, filename=filename)
     _enrich_address(fields)   # 도시/국가/우편 보정
     dt_by_name, _ = refine_doctype_reason(filename, None, text)
     confidence = 0.0 if fail else 0.85

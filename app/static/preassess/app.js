@@ -614,6 +614,7 @@
             for (const filename of files) row.append(el('p', filename));
             const origins = [...new Set((material.sources || []).map(source => source.material_type).filter(Boolean))];
             for (const origin of origins) row.append(el('p', origin));
+            for (const maker of [...new Set([material.manufacturer, material.supplier].filter(Boolean))]) row.append(el('p', maker));
             if ((material.groups || []).length > 1) row.append(el('p', material.groups.map(g => t('material_group_' + g)).join(' / ')));
             materials.append(row);
           }
