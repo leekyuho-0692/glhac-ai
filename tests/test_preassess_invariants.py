@@ -738,3 +738,21 @@ def test_parent_headers_two_or_more_rows_above_are_never_strong(monkeypatch, gri
     result, doc, rows = draft(fields, text)
     assert result["recommendation"] != "reject"
     assert all(not evidence.strong_evidence(row, doc) for row in rows)
+
+
+@pytest.mark.parametrize("grid,header", [
+    # 외부(표 테두리 위) 상위 그룹 머리글 + 격자 안 하위 머리글
+    ([["Target", "Result", "Result"], ["Porcine DNA", "Not detected", "Detected"]], ["", "Sample", "Positive control"]),
+    ([["Parameter", "Result (%)", "Result (%)"], ["Ethanol", "0.0", "2.5"]], ["", "Sample", "Spec"]),
+    # 머리글 전체가 격자 밖(header_row == -1)
+    ([["Ethanol", "0.0", "2.5"], ["Lead", "0.1", "0.2"]], ["Parameter", "Result (%)", "Result (%)"]),
+])
+def test_pdf_external_headers_are_never_strong(monkeypatch, grid, header):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    fields = {}; tables.append_table(fields, grid, source="pdf", header=header, page=1)
+    text = "Certificate of Analysis\n" + "\n".join(" | ".join(row) for row in [header] + grid)
+    fields = evidence.collect(fields, text, filename="CoA.pdf")
+    result, doc, rows = draft(fields, text)
+    assert result["recommendation"] != "reject"
+    assert all(not evidence.strong_evidence(row, doc) for row in rows)

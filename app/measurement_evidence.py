@@ -224,7 +224,9 @@ def _simple_table(table):
     """
     rows = table.get("rows", []) or []
     header_row = table.get("header_row")
-    if header_row is None:
+    # The header must be a row inside the grid; an external (PDF text) header,
+    # used or merely offered, may hide parent levels — never strong.
+    if header_row is None or header_row < 0 or table.get("external_header"):
         return False
     blocks = table.get("header_blocks")
     if blocks is None:

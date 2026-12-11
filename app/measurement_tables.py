@@ -155,7 +155,10 @@ def append_table(fields, rows, *, source, page=None, sheet=None, bbox=None, head
              "header": chosen, "header_row": -1 if external else index,
              "rows": grid, "ambiguous_cells": [list(c) for c in ambiguous_cells],
              "header_blocks": blocks,
-             "ambiguous_header": any(b["ambiguous_header"] for b in blocks), "truncated": truncated}
+             "ambiguous_header": any(b["ambiguous_header"] for b in blocks), "truncated": truncated,
+             # A header supplied from outside the grid (PDF text above the
+             # table border) may be one level of a larger header we cannot see.
+             "external_header": bool(header and any(str(c or "").strip() for c in header))}
     tables.append(table)
     if truncated:
         fields["_tables_truncated"] = True

@@ -205,3 +205,11 @@ GLHAC_LLM_PROVIDER=none /Users/dany/glhac-wt-bizparse/.venv/bin/python \
 ```
 
 최종 HEAD는 `2e9b65a`로 유지했다. 변경은 `app/intake.py`, `app/main.py`, `app/measurement_tables.py`, `app/measurement_evidence.py`, 불변식 테스트 및 이 보고서의 작업 트리 수정뿐이다. 전체 CI·프런트엔드 테스트·배포·커밋은 이번 반영에서 실행하지 않았다.
+
+## 메인(glhac.co.kr) 병합 전 필수 작업 — 2026-12-11 기록
+
+근본안 검수(Q3)에서 이 브랜치의 판독 개선 일부가 전용판 OFF(메인)에서도 동작해 측정값·인증서 경로가 1c99df6 과 달라지는 점이 확인됐다. pre.glhac.co.kr(전용판 ON)에는 영향이 없으므로 **pre 배포는 진행**하고, **main 병합·glhac.co.kr 배포 전에 아래를 전용판 한정 또는 메인 별도 검증으로 정리한다.**
+
+- `_docx_parts` 문단·표 순서 변경(원래: 문단 전체 → 표 전체)
+- `_xlsx_form_sheet`/`_form_or_photo`의 GLHAC 양식(Form.1~5) 처리: `[제품목록]`·제품명 줄 추가, 명시 유형(`coa_msds`/`halal_certificate`) 파싱 단락, Form 6~10 열 처리
+- 원칙: 메인 본문·분류는 1c99df6 형식, 추가로 읽은 내용은 위험 검사에만 사용(엑셀 원문 시트와 같은 방식). 메인 대조 테스트로 확인.
