@@ -313,7 +313,11 @@ def test_shared_main_mode_control_against_1c99df6(monkeypatch):
         assert intake.extract_measurements(text)==old.extract_measurements(text)
     bad='Arsenic\n3 % Acetic acid'
     assert old.extract_measurements(bad)['arsenic_ppm']==30000
-    assert intake.extract_measurements(bad).get('arsenic_ppm') is None
+    # 범위 축소(2026-12-11 사용자 결정): 메인은 1c99df6 판독 그대로, 수정은 전용판에서만.
+    assert intake.extract_measurements(bad)==old.extract_measurements(bad)
+    monkeypatch.setenv('GLHAC_EDITION','preassess')
+    assert intake._extract_measurements(bad).get('arsenic_ppm') is None
+    monkeypatch.delenv('GLHAC_EDITION',raising=False)
     previous=origin('app/screening.py'); previous._CACHE=screening._CACHE
     for text in ('Contains pork fat','Collagen','Magnesium stearate','Vinegar crude alcohol','Yeast culture medium'):
         assert screening.screen_text(text)['ontology_hits']==previous.screen_text(text)['ontology_hits']

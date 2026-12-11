@@ -213,6 +213,42 @@ def _report(document, table=None):
     return report
 
 
+def _simple_table(table):
+    """Strong evidence only from a plain standard report table.
+
+    Exactly one header block, a single header row with one unambiguous role per
+    labelled cell, no role labels in the row directly above it (a parent or
+    merged header), and no header-like row inside the data area. Anything else
+    — multi-level headers, stacked method/control/limit blocks, composite
+    labels such as "Spec / LOD" — stays needs_review.
+    """
+    rows = table.get("rows", []) or []
+    header_row = table.get("header_row")
+    if header_row is None:
+        return False
+    blocks = table.get("header_blocks")
+    if blocks is None:
+        blocks = tables._header_blocks(rows, header_row, table.get("header", []))
+    if len(blocks) != 1:
+        return False
+    block = blocks[0]
+    if block.get("ambiguous_header") or block["header_row"] != block["header_end"]:
+        return False
+    if any(len(tables._roles(cell)) > 1 for cell in block["header"] if cell):
+        return False
+    if 0 < header_row <= len(rows):
+        if any(tables._roles(cell) for cell in rows[header_row - 1] if cell):
+            return False
+    header_like = {"result", "unit", "control", "limit", "lod", "method"}
+    for row in rows[block["header_end"] + 1:]:
+        # Data rows carry values and an analyte/sample label. A role label in the
+        # data area ("Spec / LOD", "Method", "Positive control") means another
+        # header block or a control row: the table is not a plain report table.
+        if any(cell and (len(tables._roles(cell)) > 1 or tables._roles(cell) & header_like) for cell in row):
+            return False
+    return True
+
+
 def strong_evidence(measurement, document):
     """I2/I3: report title AND exact native result cell AND its unit AND role.
 
@@ -231,6 +267,8 @@ def strong_evidence(measurement, document):
         if any(type(proof[k]) is not int or proof[k] < 0 for k in ("table", "row", "column", "analyte_column")):
             return False
         if table.get("source") not in ("pdf", "xlsx", "docx") or not _report(document, table):
+            return False
+        if not _simple_table(table):
             return False
         actual = _cell(key, table, proof["row"], proof["column"], proof["analyte_column"])
     except (KeyError, IndexError, TypeError, ValueError):

@@ -566,8 +566,13 @@ def test_b1_b2_shared_normal_results_and_explicit_improvements_against_1c99df6(m
     for text in ['Lead 0.1 ppm', '에탄올: 2.5% (기준: 0.5% 이하)', 'Alcohol: 1.5% v/v (as ethanol)',
                  'Porcine DNA: Negative', 'Porcine DNA: Detected']:
         assert intake.extract_measurements(text) == old.extract_measurements(text)
+    # 범위 축소: 메인은 1c99df6 판독 그대로, 규제 한도·시험용액 수정은 전용판에서만.
     for text in ['Lead: max 10 ppm', 'Arsenic\n3 % Acetic acid']:
-        assert intake.extract_measurements(text).get('lead_ppm' if text.startswith('Lead') else 'arsenic_ppm') is None
+        assert intake.extract_measurements(text) == old.extract_measurements(text)
+    monkeypatch.setenv('GLHAC_EDITION', 'preassess')
+    for text in ['Lead: max 10 ppm', 'Arsenic\n3 % Acetic acid']:
+        assert intake._extract_measurements(text).get('lead_ppm' if text.startswith('Lead') else 'arsenic_ppm') is None
+    monkeypatch.delenv('GLHAC_EDITION', raising=False)
     assert old.extract_measurements('Arsenic\n3 % Acetic acid')['arsenic_ppm'] == 30000
     detection_limit = 'Lead: ND (Detection limit: 0.01 ppm)'
     assert old.extract_measurements(detection_limit)['lead_ppm'] is None

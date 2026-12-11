@@ -334,16 +334,21 @@ def test_main_extraction_storage_and_verdict_match_reference(case, monkeypatch, 
 
 
 def test_main_only_the_three_named_bug_fixes_differ(monkeypatch, baseline):
+    # 범위 축소(사용자 결정 2026-12-11): 메인 측정값 판독은 1c99df6 과 동일.
+    # 시뮬란트·DNA 대조군 마스킹은 전용판 전용이다. 메인 예외는 만료일 역할(③)뿐.
     monkeypatch.delenv("GLHAC_EDITION", raising=False)
+    controls = "Target | Result | Positive control\nPorcine DNA | Not detected | Detected"
+    for text in ["Arsenic\n3 % Acetic acid", "Lead | 10 % Ethanol simulant",
+                 "Arsenic | 3 % Acetic acid | 5 ppm", "Lead | 10 % Ethanol | 8 ppm", "Ethanol\n2.5 % Ethanol", controls]:
+        expected_meta, actual_meta = {}, {}
+        assert intake.extract_measurements(text, actual_meta) == baseline.extract_measurements(text, expected_meta), text
+        assert actual_meta == expected_meta, text
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     for text in ["Arsenic\n3 % Acetic acid", "Lead | 10 % Ethanol simulant"]:
         key = "arsenic_ppm" if text.startswith("Arsenic") else "lead_ppm"
-        assert baseline.extract_measurements(text)[key] in (30000, 100000)
-        actual_meta = {}
-        assert key not in intake.extract_measurements(text, actual_meta)
-        assert key not in actual_meta
-    controls = "Target | Result | Positive control\nPorcine DNA | Not detected | Detected"
+        assert intake.extract_measurements(text).get(key) not in (30000, 100000)
     assert intake.extract_measurements(controls) == {"pork_dna": 0}
-    assert baseline.extract_measurements(controls) != intake.extract_measurements(controls)
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
     for note in ("Quality control reviewed", "Quality control | Approved"):
         ordinary = note + "\nTarget | Result\nPorcine DNA | 0"
         assert intake.extract_measurements(ordinary) == baseline.extract_measurements(ordinary)
@@ -426,8 +431,8 @@ def test_changed_header_block_and_separate_control_row_label(monkeypatch, baseli
         risky = [row for row in rows if row.value in (99, 1)]
         assert risky and all(not evidence.strong_evidence(row, doc) for row in risky)
     monkeypatch.delenv("GLHAC_EDITION")
-    assert intake.extract_measurements(text) == {"pork_dna": 0}
-    assert baseline.extract_measurements(text) != intake.extract_measurements(text)
+    # 메인은 1c99df6 판독 그대로(범위 축소).
+    assert intake.extract_measurements(text) == baseline.extract_measurements(text)
 
 
 def test_native_fail_persists_and_reprocessing_keeps_every_row_id(case):
@@ -561,27 +566,22 @@ def test_manufacturing_classification_and_explicit_parse_match_main_reference(mo
     ("Arsenic\n3 % Acetic acid", "Arsenic\n", "arsenic_ppm", None),
 ])
 def test_main_simulant_mask_preserves_actual_values_and_storage(case, monkeypatch, baseline, text, clean, key, value):
-    monkeypatch.delenv("GLHAC_EDITION")
+    # 범위 축소: 시뮬란트 마스킹은 전용판 전용. 메인은 1c99df6 판독과 동일.
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
     expected_meta, actual_meta = {}, {}
-    expected = baseline.extract_measurements(clean, expected_meta)
-    assert intake.extract_measurements(text, actual_meta) == expected
+    assert intake.extract_measurements(text, actual_meta) == baseline.extract_measurements(text, expected_meta)
     assert actual_meta == expected_meta
-    assert expected.get(key) == value
-    db, c = case
-    fields = {}; intake._measurement_fields(fields, text)
-    doc = models.DocumentAsset(case_id=c.case_id, filename="CoA.txt", doc_type="coa_msds", fields=fields, text_full=text)
-    db.add(doc); db.commit(); m._apply_document_measurements(db, c, doc); db.commit()
-    rows = db.query(models.MaterialMeasurement).filter_by(document_id=doc.document_id).all()
-    if value is None:
-        assert not rows and "measurements" not in doc.fields
-    else:
-        assert len(rows) == 1 and rows[0].param_key == key and rows[0].value == value
-        assert rows[0].verdict == m._quant_verdict(key, value, expected_meta[key])
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    actual = intake._extract_measurements(text)
+    expected = baseline.extract_measurements(clean)
+    assert actual.get(key) == expected.get(key) == value
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
 
 
 @pytest.mark.parametrize("prefix", ["", "Sample | ", "시료명 | "])
 @pytest.mark.parametrize("suffix", ["", " | 판정"])
 def test_main_dna_control_mask_reuses_reference_for_every_remaining_cell(monkeypatch, baseline, prefix, suffix):
+    # 범위 축소: 대조군 마스킹은 전용판 전용. 메인은 1c99df6 판독과 동일.
     monkeypatch.delenv("GLHAC_EDITION", raising=False)
     text = (prefix + "Target | Result | Positive control" + suffix + "\n" +
             ("Lot-1 | " if prefix else "") + "Porcine DNA | Not detected | Detected" + (" | 적합" if suffix else ""))
@@ -590,13 +590,16 @@ def test_main_dna_control_mask_reuses_reference_for_every_remaining_cell(monkeyp
     assert "Not detected" in masked and "Detected" not in masked
     assert ("Lot-1" in masked) == bool(prefix)
     assert ("적합" in masked) == bool(suffix)
+    assert intake.extract_measurements(text) == baseline.extract_measurements(text)
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     assert intake.extract_measurements(text) == baseline.extract_measurements(masked) == {"pork_dna": 0}
     for positive in ("Target | Result\nPorcine DNA | Detected", "Sample B Porcine DNA PCR: Detected"):
         for combined in (text + "\n" + positive, positive + "\n" + text):
             assert positive in intake._mask_pork_controls(combined)
             assert baseline.extract_measurements(intake._mask_pork_controls(combined)) == {"pork_dna_unclear": True}
             assert intake.extract_measurements(combined) == {"pork_dna": 1}
-    # No controls: do not extend the explicitly requested positive precedence.
+    # No controls: main keeps the reference reading.
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
     ordinary = "Porcine DNA: Not detected\nPorcine DNA: Detected"
     assert intake.extract_measurements(ordinary) == baseline.extract_measurements(ordinary)
 
@@ -672,3 +675,47 @@ def test_sds_heading_persists_to_later_pdf_pages_until_new_report(monkeypatch):
     assert {item["page"] for item in native} == {2, 3, 4}
     for item in native:
         assert evidence.strong_evidence({"param_key": "ethanol_pct", **item}, doc) == (item["page"] >= 3)
+
+
+# ── Gemini 근본안 재검수(2/2) Q2 지적 고정: 단순 표만 strong ───────────────
+@pytest.mark.parametrize("grid", [
+    # 분석항목 라벨이 아래 머리글 줄에 있고 위 줄에 대조군/기준/방법 라벨(병합 상위 머리글)
+    [["", "Positive control", "Spec"], ["Parameter", "Result (%)", "Result (%)"], ["Ethanol", "2.0", "0.5"]],
+    [["", "기준 및 시험방법", ""], ["시험항목", "결과", "단위"], ["에탄올", "2.0", "%"]],
+    # 하단 블록이 복합 역할 라벨 + 일반 열
+    [["Parameter", "Result", "Unit"], ["Ethanol", "0.1", "%"],
+     ["No.", "Spec / LOD", "판정"], ["Ethanol", "2.0", "적합"]],
+    # 머리글 자체가 복합 라벨
+    [["Parameter", "Result / Limit", "Unit"], ["Ethanol", "2.0", "%"]],
+])
+def test_only_simple_tables_can_be_strong(monkeypatch, grid):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    fields = {}; tables.append_table(fields, grid, source="xlsx")
+    text = "Certificate of Analysis\n" + "\n".join(" | ".join(row) for row in grid)
+    fields = evidence.collect(fields, text, filename="CoA.xlsx")
+    result, doc, rows = draft(fields, text)
+    assert result["recommendation"] != "reject"
+    assert all(not evidence.strong_evidence(row, doc) for row in rows)
+
+
+def test_simple_standard_table_is_strong(monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    grid = [["Parameter", "Result", "Unit"], ["Ethanol", "2.5", "%"]]
+    fields = {}; tables.append_table(fields, grid, source="xlsx")
+    text = "Certificate of Analysis\n" + "\n".join(" | ".join(row) for row in grid)
+    fields = evidence.collect(fields, text, filename="CoA.xlsx")
+    result, doc, rows = draft(fields, text)
+    assert any(evidence.strong_evidence(row, doc) for row in rows if row.param_key == "ethanol_pct")
+    assert result["recommendation"] == "reject"
+
+
+@pytest.mark.parametrize("text", ["Lead | 10 % Ethanol | 8 ppm", "Ethanol\n2.5 % Ethanol",
+                                  "Arsenic | 3 % Acetic acid | 5 ppm"])
+def test_main_xlsx_raw_sheet_and_simulant_are_reference(monkeypatch, baseline, text):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+    assert intake.extract_measurements(text) == baseline.extract_measurements(text)
+    fields = {}
+    intake._measurement_fields(fields, "[원재료목록]\n정제수\n[원문 시트]\n에탄올 | 30 %")
+    assert "measurements" not in fields

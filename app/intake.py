@@ -2812,9 +2812,10 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     tail = after[result.end():]
     # A flattened PDF table may put the simulant (3% acetic acid) after the
     # analyte. Its concentration is not the analyte's measurement.
-    if value and unit == "%" and _measurement_test_medium(key, after[:result.end()], tail):
-        return (_quant_review(key, after, "test_medium_not_result")
-                if os.environ.get("GLHAC_EDITION") == "preassess" else None)
+    # 전용판 전용(범위 축소): 메인은 1c99df6 판독 그대로.
+    if (os.environ.get("GLHAC_EDITION") == "preassess" and value and unit == "%"
+            and _measurement_test_medium(key, after[:result.end()], tail)):
+        return _quant_review(key, after, "test_medium_not_result")
     if (re.match(r"\s*(?:[−～±~]|\+/-|to\b|[-–—]\s*\d)", tail, re.I)
             or tail.lstrip().startswith("*")):
         return _quant_review(key, after, "unparsed_result_tail")
@@ -3069,7 +3070,9 @@ def _pork_id_evidence(text):
 
 
 def _pork_measurement(text):
-    masked = _mask_pork_controls(text)
+    # 대조군 마스킹은 전용판에서만. 메인은 1c99df6 판독을 그대로 유지한다.
+    edition = os.environ.get("GLHAC_EDITION") == "preassess"
+    masked = _mask_pork_controls(text) if edition else text
     controlled = masked != text
     text = masked
     marker = (_PORK_TEST_MARKER if os.environ.get("GLHAC_EDITION") != "preassess" else
@@ -3222,7 +3225,9 @@ def _extract_measurements(text, metadata=None):
     if not text:
         return {}
     out = {}
-    lines = [_mask_test_media(line) for line in text.splitlines()]
+    # 시험용액 농도 마스킹은 전용판에서만(메인은 1c99df6 판독 그대로).
+    edition = os.environ.get("GLHAC_EDITION") == "preassess"
+    lines = [_mask_test_media(line) if edition else line for line in text.splitlines()]
     source_lines = text.splitlines(keepends=True)
     observations = {}
     columns = None
@@ -3334,6 +3339,9 @@ def _measurement_fields(fields, text, *, doc_type="coa_msds", filename=""):
     fields.pop("measurements", None)
     fields.pop("measurements_meta", None)
     meta = {}
+    # 메인: 위험 스크리닝용으로 덧붙인 엑셀 원문 시트는 측정값 추출 대상이 아니다
+    # (1c99df6 에는 없던 본문 — 배합비 % 를 측정값으로 읽지 않게).
+    text = (text or "").split("\n[원문 시트]", 1)[0]
     measurements = extract_measurements(text, meta)
     if measurements:
         fields["measurements"] = measurements
