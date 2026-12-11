@@ -2595,9 +2595,10 @@ def _table_units(text, row_start, row_end):
             return {}  # another table or prose: no header for this row
         # A header names columns ("시료 1 (ppb)", "기준 (1.0 ppm 이하)" may hold
         # digits); a data row has a bare value or result word in some cell.
-        data_like = any(re.fullmatch(r"(?:[<>≤≥]=?\s*)?" + _QUANT_NUMBER + r"\s*(?:" + _QUANT_UNIT + r")?|" +
-                                     _QUANT_ND + r"|불검출|검출|음성|양성|적합|부적합|negative|positive|"
-                                     r"detected|pass|fail", cell, re.I) for cell in header if cell)
+        data_like = any(re.fullmatch(r"[-–—/]+", cell) or
+                        re.match(r"(?:[<>≤≥]=?\s*)?" + _QUANT_NUMBER + r"\s*(?:" + _QUANT_UNIT + r")?\s*(?:$|[(\[])|" +
+                                 _QUANT_ND + r"|불검출|검출|음성|양성|적합|부적합|negative|positive|"
+                                 r"not\s+detected|detected|pass|fail", cell, re.I) for cell in header if cell)
         if not _TABLE_HEADER.search(line) or data_like:
             continue  # a sibling data row; keep looking upward
         by_column = {}
@@ -2651,7 +2652,13 @@ def measurement_in_source(key, observation, text):
                 if len(cells) != own_cells:
                     break
                 label = _label_cell(cells)
-                if (label is not None and _TABLE_HEADER.search(cells[label]) and not _CONTROL.search(cells[label])
+                # A header row: column labels only (no result words), at least
+                # one ordinary column label and one control column ("축종 | 시험항목 |
+                # 시료 | 양성대조군", "Target | Sample | PC").
+                if (label is not None and not _CONTROL.search(cells[label])
+                        and any(_TABLE_HEADER.search(cell) or re.search(r"축종|species|종\s*판별", cell, re.I)
+                                for cell in cells if not _CONTROL.search(cell))
+                        and not _pork_result_words("\n".join(c for c in cells if not _CONTROL.search(c)))
                         and any(_CONTROL.search(cell) for cell in cells[label + 1:])):
                     header = cells
                     break
@@ -2681,8 +2688,15 @@ def measurement_in_source(key, observation, text):
             # number elsewhere in the window is never the result.
             own_row = text[row_start:row_end]
             name_cell = _cell_index(own_row, name.start() - row_start)
+            if words:
+                continue  # a written result decides; digits cannot override it
+            own_split = re.split(r"[|;\t]", own_row)
+            own_controls = ({column for column, cell in enumerate(header) if _CONTROL.search(cell)}
+                            if len(header) == len(own_split) else set())
             if re.search(r"[|;\t]", own_row):
-                after = [cell for column, cell in enumerate(re.split(r"[|;\t]", own_row)) if column > name_cell]
+                after = [cell for column, cell in enumerate(own_split)
+                         if column > name_cell and column not in own_controls and not _CONTROL.search(cell)
+                         and not re.search(r"LO[DQ]|limit|기준|규격|spec|control|대조", cell, re.I)]
             else:
                 after = [text[name.end():row_end]]  # "Porcine DNA: 1.0"
             own = [float(m[0].replace(",", ".")) for cell in after

@@ -92,7 +92,7 @@ def source_group(doc):
     # Names/filenames need the chemical noun ("CIP세척제", "시설소독제", "소독약품");
     # "세척사과" or "세척 후 가열" are foods and directions. An SDS section-1
     # use statement may state the purpose generically ("Recommended use: cleaning").
-    weak_noun = (r"세정제|세척제|소독제|소독약|살균제|세제|detergent|disinfectant|saniti[sz]er|"
+    weak_noun = (r"세정제|세척제|소독제|소독약|살균제|(?<!상)세제(?![품조])|detergent|disinfectant|saniti[sz]er|"
                  r"cleaner|cleaning\s+agent|cleaning\s+chemical")
     weak_use = weak_noun + r"|세정|세척|소독|살균|cleaning|disinfection|sanitation"
     # A test report's title may name the residues it tested ("잔류 살충제 시험성적서").
@@ -101,7 +101,7 @@ def source_group(doc):
     context, named, use = strip(context), strip(named), strip(use)
     # Personal-care and cosmetic products (피부/구강 세정제, 손소독제, 샴푸 …) are
     # halal-assessed products even when submitted with an SDS.
-    personal_care = re.search(r"피부|구강|외음부|여성|청결제|인체|바디|얼굴|페이셜|헤어|두피|샴푸|클렌징|클렌저|폼\s*클렌|가글|치약|"
+    personal_care = re.search(r"피부|구강|외음부|여성|청결제|(?<!비)인체(?:용)?(?!\s*에\s*무해)|바디|얼굴|페이셜|헤어|두피|샴푸|클렌징|클렌저|폼\s*클렌|가글|치약|"
                               r"feminine|intimate|personal\s*care|"
                               r"손\s*(?:소독|세정)|hand\s*(?:saniti[sz]er|wash|soap)|\bskin\b|\boral\b|mouth\s*wash|"
                               r"facial|body\s*wash|\bhair\b|shampoo|cosmetic|화장품",

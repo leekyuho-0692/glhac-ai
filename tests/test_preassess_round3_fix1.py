@@ -966,3 +966,32 @@ def test_markdown_and_numbered_pcr_tables(text, value, grounded):
 ])
 def test_food_and_intimate_care_names(case, name, text, expected):
     assert pm.source_group(doc(case, text, {}, name=name))[0] == expected
+
+
+# ── Gemini 6차 검수 지적 고정 ─────────────────────────────────────────────
+@pytest.mark.parametrize('text,value,grounded', [
+    ('축종 | 시험항목 | 시료 | 양성대조군\n돼지 | Porcine DNA | 불검출 | 검출', 1, False),
+    ('축종 | 시험항목 | 시료 | 양성대조군\n돼지 | Porcine DNA | 불검출 | 검출', 0, True),
+    ('시험항목 | 결과 | 음성대조군 | 기준\nPorcine DNA | 검출 | 0 | 0', 0, False),
+    ('시험항목 | 결과 | 음성대조군 | 기준\nPorcine DNA | 검출 | 0 | 0', 1, True),
+    ('시험항목 | 결과 | LOD\nPorcine DNA | 불검출 | 1.0', 1, False),
+])
+def test_dna_numbers_never_override_written_results(text, value, grounded):
+    assert intake.measurement_in_source('pork_dna', {'value': value}, text) is grounded
+
+
+@pytest.mark.parametrize('name,expected', [
+    ('원료_상세제품규격서.pdf', 'product'), ('상세제조공정도.pdf', 'product'),
+    ('비인체용_소독제_규격서.pdf', 'processing_aid'), ('중성세제_MSDS.pdf', 'processing_aid'),
+])
+def test_boundary_words(case, name, expected):
+    assert pm.source_group(doc(case, '', {}, name=name))[0] == expected
+
+
+@pytest.mark.parametrize('key,observation,text,grounded', [
+    ('lead_ppm', {'value': 0.05}, '시험항목 | 시험방법 | 결과 (ppb)\n비소 | ICP | 불검출 (LOQ 5)\n납 | ICP | 50', True),
+    ('lead_ppm', {'value': 50.0}, '시험항목 | 시험방법 | 결과 (ppb)\n비소 | ICP | 불검출 (LOQ 5)\n납 | ICP | 50', False),
+    ('lead_ppm', {'value': 0.05}, '시험항목 | 규격 | 결과 (ppb)\n비소 | - | ND (<0.01)\n납 | - | 50', True),
+])
+def test_sibling_rows_with_annotated_results(key, observation, text, grounded):
+    assert intake.measurement_in_source(key, observation, text) is grounded
