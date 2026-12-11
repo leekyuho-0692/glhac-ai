@@ -615,11 +615,23 @@ def _build_draft(db, c, docs, *, sources=None):
                 measurement_context.append_exclusion(exclusions, {**item, "document_id": row.document_id})
     halal_reviews.extend(item for item in exclusions if item["param_key"] in halal_parameters)
     quant = max((_edition_measurement_verdict(db, r) for r in measurements.values()), key=_m._QUANT_RANK.get, default="unknown")
-    halal_fail = any(key in halal_parameters and _edition_measurement_verdict(db, row) == "fail"
-                     for key, row in measurements.items())
-    material_verdict = "reject" if blocked or halal_fail else "ready"
+    # 측정값으로는 부적합을 자동 확정하지 않는다(사용자 결정 2026-12-11). 수치상 할랄
+    # 기준 초과 의심은 맨 앞 근거로 드러내고, 확정은 담당자가 한다.
+    suspected = [(key, row) for key, row in measurements.items()
+                 if key in halal_parameters and measurement_evidence.numeric_verdict(row) == "fail"]
+    for key, row in suspected:
+        doc = next((d for d in docs if d.document_id == row.document_id), None)
+        source = _measurement_source(db, row)
+        reasons.append({**_ground("materials", "HALAL_MEASUREMENT_SUSPECTED_FAIL", "halal_measurement_suspected_fail",
+                                  filename=doc.filename if doc else "-", parameter=key,
+                                  value=row.value if row.value is not None else "—",
+                                  evidence=source.get("evidence") or "-"),
+                        "document_id": row.document_id, "measurement_id": row.measurement_id,
+                        "param_key": key, "value": row.value, "priority": "high",
+                        "filename": doc.filename if doc else None})
+    material_verdict = "reject" if blocked else "ready"
     if material_verdict == "ready" and (not material_rows or presentation["suspects"] or
-            halal_reviews or any(r["needs_confirmation"] or r.get("certificate_review_required")
+            halal_reviews or suspected or any(r["needs_confirmation"] or r.get("certificate_review_required")
                 for r in material_rows + presentation["risk_keywords"]) or quant in ("review", "fail")):
         material_verdict = "supplement"
     if material_verdict != "ready":

@@ -192,7 +192,10 @@ def test_standard_coa_halal_fail_is_strong_and_rejects(monkeypatch, key, label, 
         fields = evidence.collect(fields, text, filename="CoA.xlsx")
         result, doc, rows = draft(fields, text)
         assert any(row.param_key == key and evidence.strong_evidence(row, doc) for row in rows)
-        assert result["recommendation"] == "reject"
+        # 측정값은 자동 확정하지 않는다(사용자 결정 2026-12-11): 보완 요청 + 부적합 의심 근거.
+        assert result["recommendation"] == "supplement"
+        assert any(g["code"] == "HALAL_MEASUREMENT_SUSPECTED_FAIL" and g["param_key"] == key and g["priority"] == "high"
+                   for g in result["grounds"])
 
 
 @pytest.mark.parametrize("fmt", ["pdf", "xlsx", "docx"])
@@ -444,12 +447,12 @@ def test_native_fail_persists_and_reprocessing_keeps_every_row_id(case):
     m._apply_document_measurements(db, c, d); db.commit()
     rows = db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
     ids = {row.measurement_id for row in rows}
-    assert any(row.verdict == "fail" and evidence.strong_evidence(row, d) for row in rows)
-    rejected = pe._build_draft(db, c, [d])
-    assert rejected["recommendation"] == "reject"
-    grounds = [g for g in rejected["grounds"] if g["code"] == "MEASUREMENT_FAILED"]
-    assert grounds and grounds[0]["param_key"] == "ethanol_pct"
-    assert grounds[0]["filename"] == "CoA.xlsx" and "Ethanol | 2 | %" in grounds[0]["evidence"]
+    assert any(row.verdict == "review" and evidence.strong_evidence(row, d) for row in rows)
+    drafted = pe._build_draft(db, c, [d])
+    assert drafted["recommendation"] == "supplement"
+    grounds = [g for g in drafted["grounds"] if g["code"] == "HALAL_MEASUREMENT_SUSPECTED_FAIL"]
+    assert grounds and grounds[0]["param_key"] == "ethanol_pct" and grounds[0]["filename"] == "CoA.xlsx"
+    assert "Ethanol | 2 | %" in grounds[0]["text"]
     m._apply_document_measurements(db, c, d); db.commit()
     assert ids == {row.measurement_id for row in db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id)}
     d.filename, d.text_full = "MSDS.xlsx", "SDS\n3. Composition\nEthanol 2%"
@@ -708,7 +711,8 @@ def test_simple_standard_table_is_strong(monkeypatch):
     fields = evidence.collect(fields, text, filename="CoA.xlsx")
     result, doc, rows = draft(fields, text)
     assert any(evidence.strong_evidence(row, doc) for row in rows if row.param_key == "ethanol_pct")
-    assert result["recommendation"] == "reject"
+    assert result["recommendation"] == "supplement"
+    assert any(g["code"] == "HALAL_MEASUREMENT_SUSPECTED_FAIL" for g in result["grounds"])
 
 
 @pytest.mark.parametrize("text", ["Lead | 10 % Ethanol | 8 ppm", "Ethanol\n2.5 % Ethanol",

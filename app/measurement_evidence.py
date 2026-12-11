@@ -426,12 +426,21 @@ def annotate(fields, text, doc_type, filename):
     return fields
 
 
-def verdict(measurement, document):
+def numeric_verdict(measurement):
+    """What the number alone suggests (pass/fail/review) — never a decision."""
     from . import main
-    if not strong_evidence(measurement, document):
-        return "review"
     numeric = main._quant_verdict(_get(measurement, "param_key"), _get(measurement, "value"), metadata(measurement))
     return numeric if numeric in ("pass", "fail") else "review"
+
+
+def verdict(measurement, document):
+    """Pre-assessment never confirms a measurement (사용자 결정 2026-12-11).
+
+    Every measurement verdict is "review": a suspected fail is surfaced to the
+    reviewer as a prominent ground, and the reviewer decides. strong_evidence
+    stays available as supporting information only.
+    """
+    return "review"
 
 
 def apply(db, case, document):
