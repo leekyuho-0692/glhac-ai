@@ -25,6 +25,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(m, "_AUTOPARSE", False)
     monkeypatch.setattr(m, "verify_enqueue", lambda *a, **kw: False)
     monkeypatch.setattr(intake, "_ZIP_LOOKUP", False)
+    monkeypatch.setattr(intake.ai_local, "provider", lambda: "none")
     monkeypatch.setattr(intake.ai_local, "llm_json", lambda *a, **kw: {"error": "LLM_UNAVAILABLE"})
 
 
@@ -142,9 +143,9 @@ def test_legacy_zero_pass_uses_document_metadata(case, qualifier, lod, expected)
     db.commit()
     db.refresh(row)
     assert row.value == lod
-    # Reapplying an old numeric claim without any source requires review; keep
-    # the halal value, but do not promote an ungrounded ND claim to pass.
-    assert row.verdict == 'review'
+    # Main preserves the 1c99df6 contract; the edition's stricter gate is
+    # covered separately by test_preassess_invariants.
+    assert row.verdict == expected
 
 
 @pytest.mark.parametrize('extension', ['xlsx', 'pdf'])
@@ -240,6 +241,7 @@ OCR_TEXT = 'SURAT KETERANGAN HALAL No: ID00110012345678 PT SUPPLIER GELATIN Berl
 
 @pytest.mark.parametrize('text', [OCR_TEXT, OCR_TEXT + '\n',
     'SERTIFIKAT HALAL No. Sertifikat: ID00110012345678 Berlaku s/d 2027-01-01 BPJPH'])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_actual_one_line_ocr_fields(text):
     for result in (intake.classify('Sertifikat Halal.png', text),
                    intake.parse_typed_text('halal_certificate', 'Sertifikat Halal.png', text)):
@@ -250,6 +252,7 @@ def test_actual_one_line_ocr_fields(text):
 
 @pytest.mark.parametrize('body,count', [('HALAL CERTIFICATE', 0), ('Certificate No: ID123', 1),
     ('Certificate No: ID123\nIssuer: BPJPH', 2), ('Issuer: BPJPH\nValid until: 2027-01-01', 2)])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_certificate_confidence_requires_two_evidence_fields(body, count):
     result = intake.classify('Halal Certificate.txt', body)
     assert (result['confidence'] == .9) == (count >= 2)

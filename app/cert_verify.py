@@ -156,7 +156,7 @@ def _expiry_of(doc):
             return datetime.strptime(text, fmt).date()
         except ValueError:
             continue
-    if _is_halal_cert(doc):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and _is_halal_cert(doc):
         from .intake import _certificate_date
         if normalized := _certificate_date(text):
             return date.fromisoformat(normalized)

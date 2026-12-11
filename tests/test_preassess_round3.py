@@ -26,6 +26,13 @@ REPORT = ('발급번호: SAMPLE-100\n식품ㆍ식품첨가물 품 목 제 조 �
           '2. 영양성분\n1 |콜레스테롤  10 mg\n')
 
 
+@pytest.fixture(autouse=True)
+def edition_contract(monkeypatch):
+    # These regression scenarios exercise the dedicated edition; OFF cases
+    # explicitly remove/override this switch and compare the reference commit.
+    monkeypatch.setenv('GLHAC_EDITION', 'preassess')
+
+
 @pytest.fixture
 def case(monkeypatch):
     monkeypatch.setenv('GLHAC_EDITION', 'preassess')
@@ -243,9 +250,9 @@ def test_main_off_origin_unchanged_and_explicit_deltas(monkeypatch):
     assert intake._deterministic_fields('halal_certificate', standard) == origin._deterministic_fields('halal_certificate', standard)
     changed = standard.replace('2099-01-01', '28-Sep-2026')
     assert not origin._deterministic_fields('halal_certificate', changed).get('expiry_date')
-    assert intake._deterministic_fields('halal_certificate', changed)['expiry_date'] == '2026-09-28'
+    assert intake._deterministic_fields('halal_certificate', changed) == origin._deterministic_fields('halal_certificate', changed)
     assert origin.refine_doctype_reason('upload.pdf', 'other', REPORT)[0] == 'other'
-    assert intake.refine_doctype_reason('upload.pdf', 'other', REPORT)[0] == 'coa_msds'
+    assert intake.refine_doctype_reason('upload.pdf', 'other', REPORT) == origin.refine_doctype_reason('upload.pdf', 'other', REPORT)
 
 
 def test_i18n_new_keys_match_all_languages():

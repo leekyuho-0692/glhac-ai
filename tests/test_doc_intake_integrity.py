@@ -48,6 +48,8 @@ def _drain():
 def fake_llm(monkeypatch):
     # 각 테스트의 쓰기 예산을 격리한다 — 많은 업로드 회귀 사례가 서로 429를 유발하지 않게 한다.
     monkeypatch.setattr(m, "_RL_WRITE_HITS", {})
+    # These fixtures exercise the legacy parser's mocked llm_json calls.
+    monkeypatch.setattr(intake.ai_local, "provider", lambda: "none")
     fields = {"company_name": "BIO-FD&C Co., Ltd.", "address": "Hwasun"}
 
     def fake(system, user, **kw):

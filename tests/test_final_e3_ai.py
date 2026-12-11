@@ -260,6 +260,7 @@ def test_audit170_classification(name, filename, text, expected):
 
 
 @pytest.mark.parametrize("name,text,expected", CERT, ids=[r[0] for r in CERT])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_audit170_certificate_fields(name, text, expected):
     assert intake.parse_typed_text("halal_certificate", "Halal certificate.txt", text)["fields"].get("cert_no") == expected
 
@@ -449,6 +450,7 @@ def test_r507_certificate_number_roles(fields):
 
 @pytest.mark.parametrize("number", ["0123456789012", "010-1234-5678", "+62 21 555 1234",
                                     "(021) 5551234", "02 555 1234"])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_r504_explicit_number_preserves_raw_candidate(number):
     text = CERT_BODY.replace("HC987", number)
     parsed = intake.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)

@@ -709,6 +709,7 @@ def test_report_certificate_status(name, filename, text, wanted):
 
 
 @pytest.mark.parametrize('name,text,wanted', GROUPS['certificate_fields'])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_report_certificate_labels(name, text, wanted):
     assert intake.parse_typed_text('halal_certificate', 'Halal certificate.txt', text)['fields'].get('cert_no') == wanted
 

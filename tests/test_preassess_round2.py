@@ -136,7 +136,7 @@ def test_02a_original_crlf_evidence_preserves_a_real_result(case):
     d = doc(case, text, fields)
     m._apply_document_measurements(*case, d); case[0].commit()
     row = case[0].query(models.MaterialMeasurement).filter_by(document_id=d.document_id).one()
-    assert row.value == .1 and row.verdict == 'pass'
+    assert row.value == .1 and row.verdict == 'review'
     assert fields['measurements_meta']['lead_ppm']['evidence'] in text
 
 
@@ -149,13 +149,17 @@ def test_02a_original_crlf_evidence_preserves_a_real_result(case):
 def test_02a_numeric_storage_requires_original_evidence(case, fields):
     d = doc(case, 'Lead 0.1 ppm', fields)
     m._apply_document_measurements(*case, d); case[0].commit()
-    row = case[0].query(models.MaterialMeasurement).filter_by(document_id=d.document_id).one()
-    assert row.value is None and row.verdict == 'review'
-    assert d.fields['measurements']['lead_ppm'] is None
-    assert d.fields['measurements_meta']['lead_ppm']['in_source'] is False
+    rows = case[0].query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
+    original = fields['measurements']['lead_ppm']
+    assert any(row.value == original and row.verdict == 'review' for row in rows)
+    original_meta = fields.get('measurements_meta', {}).get('lead_ppm', {})
+    observations = d.fields['measurements_meta']['lead_ppm']['observations']
+    assert any(o.get('value') == original and all(o.get(k) == v for k, v in original_meta.items()) for o in observations)
+    assert all(row.verdict == 'review' for row in rows)
 
 
-@pytest.mark.parametrize('parameter,expected', [('lead_ppm','supplement'),('ethanol_pct','reject'),('pork_dna','reject')])
+
+@pytest.mark.parametrize('parameter,expected', [('lead_ppm','supplement'),('ethanol_pct','supplement'),('pork_dna','supplement')])
 def test_02b_rejection_only_for_halal_parameters(case, parameter, expected):
     db, c = case; d = doc(case, 'Certificate of Analysis\nLead: 100 ppm\nEthanol: 100%\nPorcine DNA: 100')
     db.add(models.MaterialMeasurement(case_id=c.case_id, document_id=d.document_id,

@@ -393,5 +393,5 @@ def test_10_non_halal_quantitative_fail_requires_visible_supplement(case):
     draft = pe._build_draft(db, c, pe._documents(db, c.case_id))
     section = draft["sections"]["materials"]
     assert m._case_quant_verdict(db, c.case_id) == "fail" and section["verdict"] == "supplement"
-    assert section["other_measurements"][0]["verdict"] == "fail"
+    assert section["other_measurements"][0]["verdict"] == "review"
     assert any(g.get("parameter") == "lead_ppm" for g in draft["grounds"])

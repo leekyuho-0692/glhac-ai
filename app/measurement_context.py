@@ -1,5 +1,6 @@
 """Source context for measurements; excluded numbers remain inspectable evidence."""
 import re
+import os
 from types import SimpleNamespace
 
 
@@ -135,7 +136,8 @@ def locate(key, observation, text, contexts):
             if (_SECTION.match(following["evidence"]) or following["reason"] != context["reason"]
                     or following["test_result"] != context["test_result"]):
                 break
-            if intake.measurement_in_source(key, observation, block):
+            if (intake.measurement_in_source(key, observation, block) and
+                    (key != "pork_dna" or observation.get("value") is not None or intake._pork_result_words(block))):
                 break
             block += following["evidence"]
             if len(block) > 300:
@@ -164,7 +166,7 @@ def exclusion(key, observation, context, filename):
             "name": f"{key}: {value if value is not None else '—'} {unit}".strip(), "filename": filename,
             "evidence": context["evidence"].strip(), "line": context.get("line"),
             "reason": context["reason"], "reason_text": REASONS[context["reason"]],
-            "disposition": "context_excluded"}
+            "disposition": "context_noted", "state": "context_noted"}
 
 
 def append_exclusion(items, item):
@@ -178,35 +180,37 @@ def append_exclusion(items, item):
 
 
 def filter_fields(fields, text, doc_type, filename):
-    """Apply the same policy to AI/legacy observations before database storage."""
-    fields = dict(fields)
+    """Annotate context without removing a value, observation or prior evidence."""
+    from copy import deepcopy
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        return dict(fields), []
+    fields = deepcopy(fields)
     values, metadata = dict(fields.get("measurements") or {}), dict(fields.get("measurements_meta") or {})
     contexts = lines(text, doc_type, filename, fields)
     excluded = [dict(item, filename=filename) for item in fields.get(EXCLUSIONS, [])]
-    for key, value in list(values.items()):
+    for key, value in values.items():
         if key == "pork_dna_unclear":
             continue
         meta = metadata.get(key) or {}
-        observations = meta.get("observations") or [{"value": value, **meta}]
-        kept = []
+        observations = meta.get("observations") or [{**meta, "value": value}]
+        retained = []
         for observation in observations:
+            observation = dict(observation)
             context = locate(key, observation, text, contexts)
+            # Native cell text may not occur contiguously in PDF reading order.
+            # Its source section still supplies context, never a strong verdict.
+            if not context.get("evidence") and observation.get("evidence"):
+                context = next((item for item in contexts if item["reason"] and
+                    str(observation.get("raw") or "") in item["evidence"]), context)
             if context["reason"]:
                 append_exclusion(excluded, exclusion(key, observation, context, filename))
-            else:
-                kept.append(observation)
-        if len(kept) == len(observations):
-            continue
-        if kept:
-            representative = max(kept, key=lambda item: item.get("value") if item.get("value") is not None else float('-inf'))
-            values[key] = representative.get("value")
-            metadata[key] = {**{k: v for k, v in representative.items() if k != "value"}, "observations": kept}
-        else:
-            values.pop(key, None)
-            metadata.pop(key, None)
-    if "measurements" in fields:
-        fields["measurements"] = values
-    if "measurements_meta" in fields:
+                observation.update(state="context_noted", context_reason=context["reason"],
+                    reason=context["reason"], reason_text=REASONS[context["reason"]], filename=filename,
+                    context_evidence=context["evidence"].strip(), line=context.get("line"))
+                observation.setdefault("evidence", context["evidence"].strip())
+            retained.append(observation)
+        metadata[key] = {**meta, "observations": retained}
+    if "measurements_meta" in fields or metadata:
         fields["measurements_meta"] = metadata
     if excluded:
         fields[EXCLUSIONS] = excluded

@@ -28,7 +28,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import get_route_path
 
-from .. import main as _m, mail_delivery, preassess_materials, measurement_context
+from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
 
 
 def enabled():
@@ -380,22 +380,26 @@ def _unique_documents(docs):
 
 def _measurement_source(db, row):
     doc = db.get(_m.models.DocumentAsset, row.document_id) if row.document_id else None
-    if not doc:
-        return {"test_result": False, "evidence": row.note or "", "filename": "-", "reason": None}
-    try:
-        meta = json.loads(row.note or "{}").get("measurement_meta", {})
-    except (ValueError, AttributeError):
-        meta = {}
-    text = doc.text_full or doc.text_excerpt or ""
-    context = measurement_context.locate(row.param_key, {**meta, "value": row.value}, text,
-        measurement_context.lines(text, doc.doc_type, doc.filename, doc.fields))
-    return {**context, "filename": doc.filename or "-"}
+    meta = measurement_evidence.metadata(row)
+    strong = measurement_evidence.strong_evidence(row, doc)
+    context = {}
+    if doc and (not meta.get("evidence") or not meta.get("state")):
+        text = doc.text_full or doc.text_excerpt or ""
+        context = measurement_context.locate(row.param_key, {**meta, "value": row.value}, text,
+            measurement_context.lines(text, doc.doc_type, doc.filename, doc.fields))
+    return {"test_result": strong, "strong_evidence": strong,
+            "evidence": meta.get("context_evidence") or meta.get("evidence") or meta.get("raw") or context.get("evidence") or "",
+            "line": meta.get("line") or context.get("line"),
+            "filename": doc.filename if doc else "-",
+            "reason": meta.get("context_reason") or context.get("reason"),
+            "reason_code": meta.get("reason") or (None if strong else "plain_text_only"),
+            "reason_text": meta.get("reason_text") or ("" if strong else "구조화 결과 셀 확인 필요"),
+            "state": meta.get("state") or ("confirmed" if strong else "needs_review")}
 
 
 def _edition_measurement_verdict(db, row):
-    if row.param_key in {"ethanol_pct", "pork_dna"} and not _measurement_source(db, row)["test_result"]:
-        return "review"
-    return _m._measurement_verdict(row)
+    doc = db.get(_m.models.DocumentAsset, row.document_id) if row.document_id else None
+    return measurement_evidence.verdict(row, doc)
 
 
 def _edition_measurements(db, case_id, docs):
@@ -628,8 +632,8 @@ def _build_draft(db, c, docs, *, sources=None):
         seen_reviews.add(signature)
         reasons.append({**_ground("materials", "HALAL_MEASUREMENT_SOURCE_REVIEW", "halal_measurement_source_review",
             filename=item["filename"], parameter=item["param_key"], value=item["value"] if item["value"] is not None else "—",
-            evidence=item.get("evidence") or "-"),
-            **{k: item.get(k) for k in ("document_id", "filename", "param_key", "value", "evidence")}})
+            evidence=(item.get("evidence") or "-") + " · " + (item.get("reason_text") or item.get("reason") or "")),
+            **{k: item.get(k) for k in ("document_id", "filename", "param_key", "value", "evidence", "reason_code", "reason_text", "state")}})
     for key, row in measurements.items():
         verdict = _edition_measurement_verdict(db, row)
         if verdict == "pass":
@@ -643,8 +647,10 @@ def _build_draft(db, c, docs, *, sources=None):
                 "code": "NON_HALAL_MEASUREMENT_REVIEW", "filename": doc.filename if doc else None,
                 "parameter": key})
             continue
+        source = _measurement_source(db, row)
         ground = {**_ground("materials", issue["code"], "measurement_review", parameter=issue["param_key"]),
-                  "document_id": issue["document_id"], "measurement_id": issue["measurement_id"]}
+                  "document_id": issue["document_id"], "measurement_id": issue["measurement_id"],
+                  **source, "param_key": key, "value": row.value}
         try:
             meta = json.loads(row.note or "{}").get("measurement_meta", {})
         except (ValueError, AttributeError):
@@ -682,9 +688,11 @@ def _build_draft(db, c, docs, *, sources=None):
         material_groups=presentation["groups"], suspect_candidates=presentation["suspects"],
         risk_keywords=presentation["risk_keywords"], negative_declarations=presentation["negative_declarations"],
         context_exclusions=presentation.get("context_exclusions", []) + exclusions,
-        other_measurements=[{"param_key": key, "value": row.value, "unit": row.unit,
-            "verdict": _m._measurement_verdict(row), "document_id": row.document_id,
-            "measurement_id": row.measurement_id} for key, row in measurements.items() if key not in halal_parameters])
+        other_measurements=[{"param_key": row.param_key, "value": row.value, "unit": row.unit,
+            "verdict": _edition_measurement_verdict(db, row), "document_id": row.document_id,
+            "measurement_id": row.measurement_id, **_measurement_source(db, row)}
+            for row in db.query(_m.models.MaterialMeasurement).filter_by(case_id=c.case_id)
+            if row.param_key not in halal_parameters and (not row.document_id or row.document_id in source_ids)])
     sections["process"].update(process_steps=process_steps, document_ids=process_docs)
     overall = "reject" if "reject" in verdicts.values() else (
         "supplement" if "supplement" in verdicts.values() else "ready")

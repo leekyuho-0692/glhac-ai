@@ -2472,7 +2472,8 @@ def test_legacy_notification_worker_and_problem_queue_are_disabled_only_in_editi
                                               param_key="ethanol_pct", value=1.0, verdict="fail"))
         db.commit()
         measurements = db.query(models.MaterialMeasurement).filter_by(case_id=cid).all()
-        assert reason in {r["code"] for r in m._problem_document_reasons(doc, measurements)}
+        expected_reason = "QUANT_REVIEW" if reason == "QUANT_FAIL" else reason
+        assert expected_reason in {r["code"] for r in m._problem_document_reasons(doc, measurements)}
     starts = []
     class Thread:
         def __init__(self, *, target, daemon): self.target = target

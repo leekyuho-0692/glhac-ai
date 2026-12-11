@@ -1377,7 +1377,7 @@ def _parsed_result(result, text):
     """분류·유형별 추출의 모든 반환 경로에 동일한 파싱 상태를 붙인다."""
     fields = dict(result.get("fields") or {})
     doc_type = result.get("doc_type")
-    if doc_type == "coa_msds":
+    if doc_type == "coa_msds" and os.environ.get("GLHAC_EDITION") == "preassess":
         from .manufacturing_report import parse as parse_report
         if report := parse_report(text):
             fields["_manufacturing_report"] = report
@@ -1395,16 +1395,18 @@ def _parsed_result(result, text):
     if (doc_type in ("halal_certificate", "quality_cert") and (text or "").strip()
             and not getattr(text, "parse_fields", {}).get("_ocr_error")):
         evidence = _deterministic_fields(doc_type, text or "")
-        if doc_type == "halal_certificate":
+        if doc_type == "halal_certificate" and os.environ.get("GLHAC_EDITION") == "preassess":
             _supplement_halal_fields(fields, text)
         elif "_field_meta" not in fields:
             fields.update(evidence)
+        if doc_type == "halal_certificate":
+            _reject_wrong_expiry(fields, text)
         required = ("cert_no", "expiry_date", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
         if (os.environ.get("GLHAC_EDITION") == "preassess" and
                 doc_type == "halal_certificate" and bpjph_no_expiry_format(text, fields)):
             required = ("cert_no", "issuer")
         missing = [key for key in required if not isinstance(fields.get(key), str) or not fields[key].strip()]
-        if doc_type == "halal_certificate":
+        if doc_type == "halal_certificate" and os.environ.get("GLHAC_EDITION") == "preassess":
             fields.pop("_missing_fields", None)
         if missing:
             fields["_missing_fields"] = missing
@@ -1942,6 +1944,7 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
     채운다. 스캔 PDF는 페이지마다 좌표계가 새로 시작해 여러 페이지를 한 목록에 담으면 서로
     다른 페이지의 행이 같은 y 값으로 겹친다 — 표 행 복원이 조용히 틀어지느니 캐시하지 않는다."""
     ext = name.lower().rsplit(".", 1)[-1] if "." in name else ""
+    edition = os.environ.get("GLHAC_EDITION") == "preassess"
     _dpi = int(dpi) if dpi else _OCR_DPI
     _dpi = max(72, min(600, _dpi))   # 안전 범위
     try:
@@ -1955,7 +1958,7 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
             return _ocr_bytes(data, ext, ocr_sink)
         if ext == "pdf":
             from .manufacturing_report import TITLE as report_title
-            is_report_file = bool(report_title.search(_nfc(name)))
+            is_report_file = edition and bool(report_title.search(_nfc(name)))
             fields, parts, used, total_chars, line_offset = {}, [], 0, 0, 0
             context = {}
             with pdf_document(stream=data, filetype="pdf") as doc:
@@ -1976,6 +1979,9 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                     with pdf_access():
                         pg = doc[index]
                         t = pg.get_text()
+                        if edition and within_limit:
+                            from .measurement_tables import pdf_page
+                            pdf_page(fields, pg)
                         # Printed email wrappers contain text while the actual report is an image.
                         report_wrapper = is_report_file and len(t.strip()) < 200 and bool(pg.get_images())
                         needs_ocr = within_limit and (len(t.strip()) < 20 or report_wrapper)
@@ -1990,7 +1996,7 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                             fields.update(getattr(ocr, "parse_fields", {}))
                             t = str(ocr) or t
                     del png
-                    t += "\f\n" if is_report_file else "\n"
+                    t += "\f\n" if edition else "\n"
                     total_chars += len(t)
                     if within_limit:
                         parts.append(t[:remaining])
@@ -2014,7 +2020,11 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
         if ext == "docx":
             import docx
             d = docx.Document(io.BytesIO(data))
-            return _bounded_office_text(_docx_parts(d), OFFICE_MAX_TEXT_CHARS)
+            parsed = _bounded_office_text(_docx_parts(d), OFFICE_MAX_TEXT_CHARS)
+            if edition:
+                from .measurement_tables import docx as read_tables
+                read_tables(parsed.parse_fields, d)
+            return parsed
         if ext == "xlsx":
             import openpyxl
             wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
@@ -2048,6 +2058,9 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                     parsed.parse_fields["_material_cert_mentions"] = certificate_mentions
                 if sheet_forms:
                     parsed.parse_fields["_sheet_forms"] = sheet_forms
+                if edition:
+                    from .measurement_tables import xlsx as read_tables
+                    read_tables(parsed.parse_fields, wb)
                 return parsed
             finally:
                 wb.close()
@@ -2253,7 +2266,7 @@ def refine_doctype_reason(name, llm_type, text=None):
     if _request_document(name, text):
         return "other", _NAME_RULES[0][2]
     from .manufacturing_report import title_evidence
-    if title_evidence(text):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and title_evidence(text):
         return "coa_msds", "품목제조보고서 제목 — 개별 원료·제품의 성분 근거"
     for pat, dt, why in _NAME_RULES:
         if re.search(pat, n):
@@ -2735,11 +2748,11 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     # 자유문장을 건너뛰지 않는다. 항목의 별칭·CAS·결과 라벨만 수치 앞에 올 수 있다.
     if _quant_absence_claim(line, match):
         return None
-    if re.search(r"제품명|product\s*name|simulant|시험\s*용액", line[:match.start()], re.I):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and re.search(r"제품명|product\s*name|simulant|시험\s*용액", line[:match.start()], re.I):
         return _quant_review(key, line, "product_or_test_medium")
     after = _quant_suffix(key, line[match.end():])
     first_value = re.search(_QUANT_ND + "|" + _QUANT_NUMBER, after, re.I)
-    if _QUANT_LIMIT.search(after[:first_value.start()] if first_value else after):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and _QUANT_LIMIT.search(after[:first_value.start()] if first_value else after):
         return _quant_review(key, after, "regulatory_limit")
     if re.search(_QUANT_UNCLEAR, after, re.I):
         return _quant_review(key, after, "unconfirmed_result")
@@ -2784,7 +2797,7 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
         reference_tail = re.fullmatch(r"\s*[(\[]?\s*(?:detection\s+limit|limit|specification|standard|기준|규격)"
             r"\s*[:：=]?\s*(?:(?:max(?:imum)?|not\s+more\s+than)\s*)?(?:<=|[<≤])?\s*" +
             _QUANT_NUMBER + r"\s*(?:" + _QUANT_UNIT + r")?\s*(?:이하)?\s*[)\]]*\s*", tail, re.I)
-        if not reference_tail and (not qualifier or not re.fullmatch(r"\s*[(\[]?\s*" + lod_label + _QUANT_NUMBER +
+        if not (os.environ.get("GLHAC_EDITION") == "preassess" and reference_tail) and (not qualifier or not re.fullmatch(r"\s*[(\[]?\s*" + lod_label + _QUANT_NUMBER +
                                             r"\s*(?:" + _QUANT_UNIT + r")?\s*[)\]]*\s*",
                                             after[result.end():], re.I)):
             return None
@@ -2794,7 +2807,7 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     if number is not None and not math.isfinite(number):
         return _quant_review(key, after, "invalid_number")
     meta = {"unit": "%" if key == "ethanol_pct" else "ppm", "source_unit": unit}
-    if (limit := _quant_reference_limit(key, tail, unit)) is not None:
+    if os.environ.get("GLHAC_EDITION") == "preassess" and (limit := _quant_reference_limit(key, tail, unit)) is not None:
         meta["limit"] = limit
     if qualifier:
         meta["qualifier"] = ({"<=": "≤", ">=": "≥"}.get(qualifier, qualifier)
@@ -2802,7 +2815,7 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
                              else "<" if qualifier.startswith("<") else "ND")
         tail = after[result.end():].lstrip(" \t\r\n([")
         lod_prefix = (r"(?:LO[DQ]\s*[:=(]?\s*)?" if "LOD" in qualifier.upper() else
-                      r"(?:LO[DQ]|detection\s+limit)\s*[:=(]?\s*")
+                      r"(?:LO[DQ]|detection\s+limit)\s*[:=(]?\s*" if os.environ.get("GLHAC_EDITION") == "preassess" else r"LO[DQ]\s*[:=(]?\s*")
         lod = re.match(lod_prefix + "(" + _QUANT_NUMBER + r")\s*(" + _QUANT_UNIT + r")?", tail, re.I)
         if lod:
             lod_unit = re.sub(r"\s", "", lod.group(2) or unit).lower()
@@ -2826,7 +2839,7 @@ def _quant_row_results(key, line, match):
     # The result precedes an explicitly labelled reference in this row. A later
     # limit (including an ND detection limit) cannot invalidate that result.
     reference = re.search(r"\b(?:detection\s+limit|limit|standard|specification)\b\s*[:=]?|기준\s*[:：]?", after, re.I)
-    if whole and reference and whole[1].get("reason") != "regulatory_limit":
+    if os.environ.get("GLHAC_EDITION") == "preassess" and whole and reference and whole[1].get("reason") != "regulatory_limit":
         head = _QUANT_RESULT.match(after)
         if head and head.end() <= reference.start() and (head["value"] or head["qual"]):
             limit = _QUANT_TOKEN.search(after, reference.end())
@@ -3028,6 +3041,9 @@ def _pork_id_evidence(text):
 
 
 def _pork_measurement(text):
+    controlled = _pork_control_measurement(text)
+    if controlled is not None:
+        return controlled
     marker = (_PORK_TEST_MARKER if os.environ.get("GLHAC_EDITION") != "preassess" else
               re.compile(_PORK_TEST_MARKER.pattern + r"|pork[\s-]*id\b", re.I))
     # 같은 줄의 별도 DNA 시험도 독립 블록이다(대조군/시료 셀 구분은 유지).
@@ -3123,6 +3139,59 @@ def _pork_measurement(text):
     return {"pork_dna": values.pop()}
 
 
+def _pork_control_measurement(text):
+    """Shared exception C②: a control column/row is never the sample result.
+
+    This only handles explicitly headed control tables. It does not manufacture
+    native table provenance and leaves all non-control inputs on the old path.
+    """
+    if not _CONTROL.search(text):
+        return None
+    header, block, blocks = None, None, []
+    for line in text.splitlines():
+        if re.fullmatch(r"[\s|:+=_-]+", line):
+            continue
+        cells = _table_cells(line)
+        result_columns = [i for i, cell in enumerate(cells) if not _CONTROL.search(cell)
+                          and re.fullmatch(r"(?:sample|sampel|시료|검체|결과|판정|result|hasil)(?:\s*\([^)]*\))?", cell.strip(), re.I)]
+        if len(cells) > 1 and result_columns and not _pork_result_words("\n".join(
+                c for c in cells if not _CONTROL.search(c))):
+            header = (len(cells), result_columns,
+                      [i for i, cell in enumerate(cells) if _CONTROL.search(cell)], cells)
+            block = {"control": bool(header[2]), "seen": False, "values": set(), "invalid": False}
+            blocks.append(block)
+            continue
+        if not header or len(cells) != header[0]:
+            continue
+        label = next((cell for i, cell in enumerate(cells)
+                      if i not in header[1] + header[2] and _PORK_MARKER.search(cell)), None)
+        control_row = any(_CONTROL.search(cell) for i, cell in enumerate(cells) if i not in header[1] + header[2])
+        block["control"] |= control_row
+        if label is None or control_row or not _PORK_TEST_MARKER.search(text):
+            continue
+        block["seen"] = True
+        for i in header[1]:
+            raw = cells[i].strip()
+            parsed = _pork_result_words(raw)
+            if re.fullmatch(r"ND|0(?:\.0+)?|-", raw, re.I):
+                parsed = {0.0}
+            elif re.fullmatch(r"1(?:\.0+)?|\+", raw):
+                parsed = {1.0}
+            block["values"].update(parsed)
+            block["invalid"] |= not parsed
+        for i in header[2]:
+            raw = cells[i].strip()
+            if raw in ("0", "1"):
+                raw = "Negative" if raw == "0" else "Positive"
+            block["invalid"] |= not _control_valid(header[3][i], raw)
+    controlled = [block for block in blocks if block["control"] and block["seen"]]
+    if not controlled:
+        return None
+    values = set().union(*(block["values"] for block in controlled))
+    invalid = any(block["invalid"] for block in controlled)
+    return {"pork_dna_unclear": True} if invalid or None in values or len(values) != 1 else {"pork_dna": next(iter(values))}
+
+
 def _extract_measurements(text, metadata=None):
     """정량 측정값 추출. 돼지 DNA 결과가 모호하면 수치 대신 pork_dna_unclear=True."""
     if not text:
@@ -3183,7 +3252,7 @@ def _extract_measurements(text, metadata=None):
                         candidate = line[:match.end()] + ": " + cells[column]
                         result = _quant_result(key, candidate, match, next(iter(hints), None), strict=True)
                     value, meta = result or _quant_review(key, cells[column])
-                    if len(columns[4]) == 1:
+                    if os.environ.get("GLHAC_EDITION") == "preassess" and len(columns[4]) == 1:
                         limit = _quant_reference_limit(key, cells[columns[4][0]], next(iter(hints), None), cell=True)
                         if limit is not None:
                             meta["limit"] = limit
@@ -3205,13 +3274,13 @@ def _extract_measurements(text, metadata=None):
                     if result:
                         wrapped_line = index + 1
             for value, meta in results:
-                if (limit := _quant_reference_limit(key, scoped[match.end():], meta.get("source_unit"))) is not None:
-                    meta.setdefault("limit", limit)
-                evidence = ''.join(source_lines[index:index + (2 if wrapped_line == index + 1 else 1)]).strip()
-                # Store the original evidence, including units before conversion.
-                # Synthetic table candidates must never become source quotations.
-                observations.setdefault(key, []).append({"value": value, **meta, "line": index + 1,
-                    "evidence": evidence, "in_source": evidence in text})
+                item = {"value": value, **meta, "line": index + 1}
+                if os.environ.get("GLHAC_EDITION") == "preassess":
+                    if (limit := _quant_reference_limit(key, scoped[match.end():], meta.get("source_unit"))) is not None:
+                        item.setdefault("limit", limit)
+                    evidence = ''.join(source_lines[index:index + (2 if wrapped_line == index + 1 else 1)]).strip()
+                    item.update(evidence=evidence, in_source=evidence in text)
+                observations.setdefault(key, []).append(item)
     for key, items in observations.items():
         if _invalid_assay_context(text):
             value, meta = _quant_review(key, text, "invalid_assay")
@@ -3226,50 +3295,30 @@ def _extract_measurements(text, metadata=None):
 
 
 def extract_measurements(text, metadata=None, *, doc_type="coa_msds", filename="", fields=None, excluded=None):
-    from . import measurement_context as context
-    contexts = context.lines(text or "", doc_type, filename, fields)
-    if not any(item["reason"] for item in contexts):
+    if os.environ.get("GLHAC_EDITION") != "preassess":
         return _extract_measurements(text, metadata)
-    raw_meta = {}
-    _extract_measurements(text, raw_meta)
+    from .measurement_evidence import collect
+    result = collect(fields or {}, text or "", doc_type, filename)
+    if metadata is not None:
+        metadata.update(result.get("measurements_meta", {}))
     if excluded is not None:
-        for key, meta in raw_meta.items():
-            for observation in meta.get("observations", []):
-                line = observation.get("line")
-                if line and contexts[line - 1]["reason"]:
-                    source = {**contexts[line - 1], "evidence": observation["evidence"]}
-                    context.append_exclusion(excluded, context.exclusion(key, observation, source, filename))
-        for index, item in enumerate(contexts):
-            if not item["reason"] or not _PORK_MARKER.search(item["evidence"]):
-                continue
-            block = item["evidence"]
-            for following in contexts[index + 1:index + 4]:
-                if following["reason"] != item["reason"] or _PORK_MARKER.search(following["evidence"]):
-                    break
-                block += following["evidence"]
-            if pork := _pork_measurement(block):
-                source = {**item, "evidence": block.strip()}
-                context.append_exclusion(excluded, context.exclusion("pork_dna", {"value": pork.get("pork_dna")}, source, filename))
-    # Keep line numbers stable and prevent excluded assay/reference sentences
-    # from invalidating a separate real result in the same document.
-    masked = ''.join(re.sub(r"[^\r\n]", " ", item["evidence"]) if item["reason"] else item["evidence"]
-                     for item in contexts)
-    return _extract_measurements(masked, metadata)
+        excluded.extend(item for item in result.get("_measurement_context_exclusions", []) if item not in excluded)
+    return result.get("measurements", {})
 
 
 def _measurement_fields(fields, text, *, doc_type="coa_msds", filename=""):
-    from . import measurement_context as context
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        from .measurement_evidence import collect
+        fields.update(collect(fields, text or "", doc_type, filename))
+        return
     fields.pop("measurements", None)
     fields.pop("measurements_meta", None)
     meta = {}
-    excluded = list(fields.get(context.EXCLUSIONS, []))
-    measurements = extract_measurements(text, meta, doc_type=doc_type, filename=filename, fields=fields, excluded=excluded)
+    measurements = extract_measurements(text, meta)
     if measurements:
         fields["measurements"] = measurements
     if meta:
         fields["measurements_meta"] = meta
-    if excluded:
-        fields[context.EXCLUSIONS] = excluded
 
 
 # 파일명으로 유형이 확정돼도 필드는 추출해야 한다. 구조 파서가 없는 유형만 LLM으로 보낸다.
@@ -3377,6 +3426,7 @@ def bpjph_no_expiry_format(text, fields=None):
 
 def _supplement_halal_fields(fields, text):
     """Repair missing/ungrounded certificate values without discarding AI diagnostics."""
+    _reject_wrong_expiry(fields, text)
     rules = _deterministic_fields("halal_certificate", text)
     dates = _certificate_expiry_evidence(text)
     fields.pop("_certificate_expiry_candidates", None)
@@ -3426,6 +3476,7 @@ def _supplement_halal_fields(fields, text):
 def _deterministic_fields(doc_type, text, *, explicit_only=False):
     """지원하는 유형의 명시적 필드만 읽는다. None은 파서 없음, {}는 근거 없음."""
     fields = {}
+    edition = os.environ.get("GLHAC_EDITION") == "preassess"
     if doc_type == "application_form":
         from .application_form import parse_fields
         return parse_fields(text)
@@ -3456,7 +3507,7 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
                 if key in ("cert_no", "cert_fallback"):
                     if explicit_only and key == "cert_fallback":
                         continue
-                    if doc_type == "halal_certificate" and re.fullmatch(r"[A-Z]{1,5}\d+(?:[ \t]+\d+)+", value, re.I):
+                    if edition and doc_type == "halal_certificate" and re.fullmatch(r"[A-Z]{1,5}\d+(?:[ \t]+\d+)+", value, re.I):
                         cert_candidates.append((key != "cert_no", index, re.sub(r"\s+", "", value)))
                         continue
                     # 명시 인증번호 라벨의 값은 원문 후보로 보존한다. 형식 판정은 별도다.
@@ -3466,7 +3517,7 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
                     number = re.match(r"[A-Z0-9][A-Z0-9/_.-]*", value, re.I)
                     if number and any(c.isdigit() for c in number[0]):
                         cert_candidates.append((key != "cert_no", index, number[0]))
-                elif key == "expiry_date" and doc_type != "halal_certificate":
+                elif key == "expiry_date" and (doc_type != "halal_certificate" or not edition):
                     dates = re.findall(r"\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}\b|\b\d{1,2}[-/.]\d{1,2}[-/.]\d{4}\b", value)
                     if dates:
                         from datetime import datetime
@@ -3482,10 +3533,10 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
         if cert_candidates:
             fields["cert_no"] = min(cert_candidates)[2]
         if "issuer" not in fields and doc_type == "halal_certificate":
-            issuer = re.search(r"\b(?:BPJPH|MUI|JAKIM|KMF|KHA|HFA)\b", text, re.I)
+            issuer = re.search(r"\b(?:BPJPH|MUI|JAKIM|KMF|KHA|HFA)\b" if edition else r"\b(?:BPJPH|MUI|JAKIM|KMF|KHA)\b", text, re.I)
             if issuer:
                 fields["issuer"] = issuer[0].upper()
-        if doc_type == "halal_certificate":
+        if edition and doc_type == "halal_certificate":
             dates = _certificate_expiry_evidence(text)
             if len({item["value"] for item in dates}) == 1:
                 fields["expiry_date"] = dates[0]["value"]
@@ -3493,6 +3544,9 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
                 fields["cert_no"] = number[1].upper()
             if _BPJPH_ISSUER.search(text):
                 fields["issuer"] = "BPJPH"
+        if (doc_type == "halal_certificate" and fields.get("expiry_date") and
+                not _field_value_grounded("expiry_date", fields["expiry_date"], text, doc_type=doc_type)):
+            fields.pop("expiry_date")
         if doc_type == "quality_cert":
             cert_type = re.search(r"\b(?:HACCP|ISO\s*\d+|GMP|FSSC\s*\d*)\b", text, re.I)
             if cert_type:
@@ -4232,6 +4286,37 @@ def _text_value_key(value):
     return normalized_text(value)
 
 
+def _reject_wrong_expiry(fields, text):
+    value = fields.get("expiry_date")
+    if value and (bpjph_no_expiry_format(text) or _expiry_role_conflict(value, text)):
+        previous = (fields.get("_field_meta") or {}).get("expiry_date")
+        fields.setdefault("_field_meta", {})["expiry_date"] = {
+            "source": "existing", "accepted": False, "review": True,
+            "checks": {"in_source": False}, "reasons": ["wrong_date_role"],
+            "previous": {"value": value, "meta": previous}}
+        fields.pop("expiry_date")
+
+
+def _expiry_role_conflict(value, text):
+    wanted = _certificate_date(value)
+    if not wanted:
+        return False
+    if wanted in {v["value"] for v in _certificate_expiry_evidence(text)}:
+        return False
+    role = r"issue\s*date|date\s+of\s+issue|issued\s+on|발급\s*일(?:자)?|발행\s*일(?:자)?|등록\s*일|signed\s+on|서명\s*일|tanggal\s+terbit|diterbitkan|Tarikh\s+Dikeluarkan"
+    for token in _CERT_DATE_TOKEN.finditer(text):
+        if _certificate_date(token[0]) == wanted and re.search(
+                r"(?:" + role + r")\s*(?:\([^)]*\))?\s*[:：|]?\s*$", text[max(0, token.start()-100):token.start()], re.I):
+            return True
+    lines = text.splitlines()
+    for index, line in enumerate(lines[:-1]):
+        headers, cells = _table_cells(line), _table_cells(lines[index+1])
+        if len(headers) > 1 and len(headers) == len(cells):
+            if any(re.search(role, h, re.I) and _certificate_date(c.strip()) == wanted for h, c in zip(headers, cells)):
+                return True
+    return False
+
+
 def _field_value_grounded(key, value, text, *, doc_type=None):
     """의미 타입·역할·일반 표기 정규화. 파생값도 원문 근거를 생략하지 않는다."""
     if not _field_type_ok(key, value):
@@ -4242,11 +4327,14 @@ def _field_value_grounded(key, value, text, *, doc_type=None):
         return autofill_value_in_text(key, value, text)
     if key in _BOOLEAN_FIELDS:
         return _boolean_supported(key, True, text) if value else not _boolean_supported(key, True, text)
-    if doc_type == "halal_certificate" and key == "issuer" and value == "BPJPH" and _BPJPH_ISSUER.search(text):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and doc_type == "halal_certificate" and key == "issuer" and value == "BPJPH" and _BPJPH_ISSUER.search(text):
         return True
     if key.endswith("_date"):
         from datetime import datetime
-        if doc_type == "halal_certificate" and key == "expiry_date":
+        if doc_type == "halal_certificate" and key == "expiry_date" and os.environ.get("GLHAC_EDITION") != "preassess":
+            if bpjph_no_expiry_format(text) or _expiry_role_conflict(value, text):
+                return False
+        if doc_type == "halal_certificate" and key == "expiry_date" and os.environ.get("GLHAC_EDITION") == "preassess":
             wanted = _certificate_date(value)
             if not wanted:
                 return False
@@ -4266,7 +4354,7 @@ def _field_value_grounded(key, value, text, *, doc_type=None):
                                     r"diterbitkan(?:\s+di\s+[^\n\d]{0,20})?(?:\s+pada)?|tanggal\s+terbit|"
                                     r"발급\s*일(?:자)?|발행\s*일(?:자)?|cycle\s+start\s+date|start\s+date|"
                                     r"original\s+cycle\s+start\s+date|keputusan[^\n\d]{0,20}tanggal|"
-                                    r"signed\s+on|서명\s*일)\s*[:：]?\s*$", re.I)
+                                    r"signed\s+on|서명\s*일|등록\s*일|Tarikh\s+Dikeluarkan)\s*(?:\([^)]*\))?\s*[:：|]?\s*$", re.I)
             expiry_label = re.compile("(?:" + _CERT_EXPIRY_LABEL.pattern + r")[^\n\d]{0,25}$", re.I)
             for token in _CERT_DATE_TOKEN.finditer(text):
                 if _certificate_date(token[0]) != wanted:
@@ -4527,6 +4615,9 @@ def parse_typed(doc_type, filename, data):
 def parse_typed_text(doc_type, filename, text, *, fields=None):
     """확보한 본문에서 해당 유형의 필드만 추출 — 칸 교정 때 파일·OCR을 다시 읽지 않는다."""
     filename = _nfc(filename)
+    if os.environ.get("GLHAC_EDITION") == "preassess" and (fields or {}).get("_tables"):
+        text = _ParsedText(text or "", {**getattr(text, "parse_fields", {}),
+                                      "_tables": fields["_tables"]})
     if (fields or {}).get("_ocr_error"):
         text = _ParsedText(text or "", {**getattr(text, "parse_fields", {}), "_ocr_error": fields["_ocr_error"]})
     special = _form_or_photo(filename, text)

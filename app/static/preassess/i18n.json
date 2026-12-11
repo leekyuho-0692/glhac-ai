@@ -271,7 +271,8 @@
     "intake_action_certificate_invalid_status": "다음 할랄인증서에 무효 또는 미발급 표시가 있습니다. 갱신된 인증서를 올려 주세요: {names}",
     "certificate_no_expiry_bpjph": "유효기간 없음 형식(BPJPH). 원문 인증번호·발급처 확인, 만료 라벨 없음. 인증 범위·제품 연결과 변경 여부는 별도 확인합니다.",
     "manufacturing_report_evidence": "품목제조보고서: 개별 원료·제품의 성분 근거입니다.",
-    "manufacturing_composition_unread": "품목제조보고서의 원재료명 표를 읽지 못했습니다. 성분이 기재된 뒷면·별지와 원문을 담당자가 확인해야 합니다."
+    "manufacturing_composition_unread": "품목제조보고서의 원재료명 표를 읽지 못했습니다. 성분이 기재된 뒷면·별지와 원문을 담당자가 확인해야 합니다.",
+    "keyword_context_noted": "문맥 참고"
   },
   "en": {
     "title": "Pre-assessment",
@@ -545,7 +546,8 @@
     "intake_action_certificate_invalid_status": "The following halal certificates are marked invalid or not issued. Please upload renewed certificates: {names}",
     "certificate_no_expiry_bpjph": "No expiry date format (BPJPH). Certificate number and issuer confirmed in the source; no expiry label. Scope, product links and changes require separate review.",
     "manufacturing_report_evidence": "Item manufacturing report: composition evidence for the named material or product.",
-    "manufacturing_composition_unread": "The ingredient table in the manufacturing report could not be read. The reviewer must check the reverse page or attachment containing the composition."
+    "manufacturing_composition_unread": "The ingredient table in the manufacturing report could not be read. The reviewer must check the reverse page or attachment containing the composition.",
+    "keyword_context_noted": "Context noted"
   },
   "id": {
     "title": "Pra-penilaian",
@@ -819,6 +821,7 @@
     "intake_action_certificate_invalid_status": "Sertifikat halal berikut bertanda tidak berlaku atau belum diterbitkan. Silakan unggah sertifikat yang diperbarui: {names}",
     "certificate_no_expiry_bpjph": "Format tanpa tanggal kedaluwarsa (BPJPH). Nomor dan penerbit terkonfirmasi dalam sumber; tanpa label kedaluwarsa. Cakupan, keterkaitan produk dan perubahan ditinjau terpisah.",
     "manufacturing_report_evidence": "Laporan pembuatan produk: bukti komposisi bahan atau produk yang disebutkan.",
-    "manufacturing_composition_unread": "Tabel bahan dalam laporan pembuatan belum terbaca. Petugas perlu memeriksa halaman belakang atau lampiran komposisi."
+    "manufacturing_composition_unread": "Tabel bahan dalam laporan pembuatan belum terbaca. Petugas perlu memeriksa halaman belakang atau lampiran komposisi.",
+    "keyword_context_noted": "Catatan konteks"
   }
 }

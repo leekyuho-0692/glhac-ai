@@ -1,0 +1,457 @@
+"""Closed contract tests; synthetic grids only, no new dependencies or corpus copies."""
+import ast
+from copy import deepcopy
+import io
+import itertools
+import json
+from pathlib import Path
+import random
+import subprocess
+import time
+from types import ModuleType, SimpleNamespace
+import uuid
+
+import pytest
+
+from app import intake, main as m, models, measurement_context
+from app import measurement_evidence as evidence, measurement_tables as tables
+from app.routers import preassess_edition as pe
+
+
+@pytest.fixture(scope="module")
+def baseline():
+    """Execute only trusted repository code from the requested reference commit."""
+    module = ModuleType("app.baseline_intake")
+    module.__file__ = str(Path(intake.__file__))
+    source = subprocess.check_output(["git", "show", "1c99df6:app/intake.py"], text=True)
+    exec(compile(source, "1c99df6:app/intake.py", "exec"), module.__dict__)
+    return module
+
+
+def variants():
+    rng = random.Random(20261211)
+    labels = [
+        ("시험항목", "결과", "단위", "양성대조군", "규격", "검출한계", "시험방법"),
+        ("Parameter", "Sample", "Unit", "Positive control", "Spec", "LOD", "Method"),
+        ("Target", "Hasil", "Satuan", "Kontrol positif", "Batas", "LOQ", "Metode"),
+    ]
+    for number, (language, unit_mode, decoration, control_rows, note, parallel) in enumerate(
+            itertools.product(range(3), range(5), range(4), range(3), range(3), range(4))):
+        a, result, unit, control, limit, lod, method = labels[language]
+        names = ("에탄올", "Ethanol", "Etanol")
+        cells = [(a, names[language]), (result, "2.0"), (control, "0"), (limit, "0.5"),
+                 (lod, "0.01"), (method, "GC 2026"), ("No.", "1"), ("축종", "제품")]
+        if unit_mode == 0:
+            cells[1] = (result, "2.0 %")
+        elif unit_mode in (1, 2):
+            cells.insert(1 if unit_mode == 1 else 3, (unit, "%"))
+        elif unit_mode == 3:
+            cells[1] = (result + " (%)", "2.0")
+        # unit_mode=4 intentionally has no unit.
+        rng.shuffle(cells)
+        header, row = [c[0] for c in cells], [c[1] for c in cells]
+        if parallel:
+            header += [a, result, unit]
+            row += [("납", "Mercury", "Cadmium")[parallel - 1], ("0.05", "0.02", "0.1")[parallel - 1], "ppm"]
+        r = [row]
+        control_row = ["" for _ in row]
+        control_row[header.index(a)] = "Ethanol " + control
+        control_row[next(i for i, h in enumerate(header) if h.startswith(result))] = "95"
+        if control_rows:
+            r.insert(0 if control_rows == 1 else len(r), control_row)
+        sibling = ["" for _ in row]
+        sibling[header.index(a)] = "Arsenic"
+        sibling[next(i for i, h in enumerate(header) if h.startswith(result))] = ("불검출 (LOQ 5)", "ND (<0.01)", "-")[note]
+        r.append(sibling)
+        grid = [header, *r]
+        if decoration == 0:
+            text = "\n".join(" | ".join(row) for row in grid)
+        elif decoration == 1:
+            text = "\n".join(("| " if note != 1 else "") + " | ".join(row) + (" |" if note != 0 else "") for row in grid)
+        elif decoration == 2:
+            text = "\n".join(["| " + " | ".join(header) + " |", "|" + "---|" * len(header),
+                               *["| " + " | ".join(row) + " |" for row in r]])
+        else:
+            text = "\n".join("\t".join(row) for row in grid)
+        yield number, grid, "Certificate of Analysis\n" + text
+
+
+class MemoryDB:
+    """Only persistence is replaced; the production draft and gate run unchanged."""
+    def __init__(self, doc, rows):
+        self.doc, self.rows = doc, rows
+
+    def query(self, model):
+        assert model is models.MaterialMeasurement
+        return self
+
+    def filter_by(self, **kw):
+        return self
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def get(self, model, key):
+        return self.doc if key == self.doc.document_id else None
+
+
+def draft_runner(monkeypatch):
+    monkeypatch.setattr(pe, "_document_data", lambda *a: {"status": "analyzed"})
+    monkeypatch.setattr(m, "_problem_document_reasons", lambda *a: [])
+    monkeypatch.setattr(pe, "_revision", lambda *a: "synthetic")
+    monkeypatch.setattr(pe.preassess_materials, "project", lambda s: {
+        "rows": [{"registered": True, "needs_confirmation": False}], "suspects": [], "risk_keywords": [],
+        "negative_declarations": [], "context_exclusions": [], "groups": []})
+
+
+def draft(fields, text):
+    doc = SimpleNamespace(document_id="doc", fields=fields, text_full=text, text_excerpt="", filename="CoA.xlsx", doc_type="coa_msds")
+    rows = [SimpleNamespace(param_key=key, value=item.get("value"), unit=m.QUANT_CRITERIA[key]["unit"],
+        document_id="doc", measurement_id=str(i), recorded_by="ai", verdict="fail",
+        note=json.dumps({"measurement_meta": item})) for i, (key, item) in enumerate(evidence.field_observations(fields))]
+    sources = {"docs": [doc], "all_docs": [doc], "aggregate": {"materials": []}, "pending": []}
+    return pe._build_draft(MemoryDB(doc, rows), SimpleNamespace(case_id="case"), [doc], sources=sources), doc, rows
+
+
+def test_2160_table_variants_i1_i2_i3_and_main_parity(monkeypatch, baseline):
+    draft_runner(monkeypatch)
+    start, count = time.monotonic(), 0
+    for number, grid, text in variants():
+        monkeypatch.setenv("GLHAC_EDITION", "preassess")
+        fields = {}
+        tables.append_table(fields, grid, source="xlsx")
+        fields = evidence.collect(fields, text, filename="CoA.xlsx")
+        result, doc, rows = draft(fields, text)
+        observed = list(evidence.field_observations(fields))
+        assert any(k == "ethanol_pct" and v.get("raw") in ("2.0", "2.0 %") for k, v in observed), number
+        assert any(k == "arsenic_ppm" and v.get("raw") in ("불검출 (LOQ 5)", "ND (<0.01)", "-")
+                   for k, v in observed), number
+        # I1: every analyte-linked native candidate survives, including nonresults.
+        for key, original in evidence.observations({"_tables": fields["_tables"]}):
+            assert any(k == key and v.get("raw") == original["raw"] and v.get("cell") == original["cell"]
+                       for k, v in observed), (number, original)
+        strong_fail = False
+        for row in rows:
+            meta = evidence.metadata(row)
+            strong = evidence.strong_evidence(row, doc)
+            if meta.get("column_role") in ("control", "limit", "lod", "method", "unknown"):
+                assert not strong, (number, meta)
+            if not strong:
+                assert pe._edition_measurement_verdict(MemoryDB(doc, rows), row) == "review"
+            strong_fail |= row.param_key in evidence.HALAL_PARAMETERS and strong and evidence.verdict(row, doc) == "fail"
+        assert (result["recommendation"] == "reject") == strong_fail, number
+        # Plain text may not become strong by looking like markdown/a table.
+        plain = evidence.collect({}, text, filename="CoA.txt")
+        plain_result, plain_doc, plain_rows = draft(plain, text)
+        assert plain_result["recommendation"] != "reject", number
+        assert all(not evidence.strong_evidence(row, plain_doc) for row in plain_rows)
+        monkeypatch.delenv("GLHAC_EDITION")
+        actual_meta, expected_meta = {}, {}
+        assert intake.extract_measurements(text, actual_meta) == baseline.extract_measurements(text, expected_meta), number
+        assert actual_meta == expected_meta, number
+        count += 1
+    assert count == 2160
+    assert time.monotonic() - start < 60
+
+
+@pytest.mark.parametrize("key,label,raw,unit", [
+    ("ethanol_pct", "Ethanol", "2.0", "%"), ("pork_dna", "Porcine DNA", "Detected", "detect")])
+def test_standard_coa_halal_fail_is_strong_and_rejects(monkeypatch, key, label, raw, unit):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    for order in itertools.permutations(range(3)):
+        grid = [[("Parameter", "Result", "Unit")[i] for i in order], [(label, raw, unit)[i] for i in order]]
+        fields = {}; tables.append_table(fields, grid, source="xlsx")
+        text = "Certificate of Analysis\n" + "\n".join(" | ".join(row) for row in grid)
+        fields = evidence.collect(fields, text, filename="CoA.xlsx")
+        result, doc, rows = draft(fields, text)
+        assert any(row.param_key == key and evidence.strong_evidence(row, doc) for row in rows)
+        assert result["recommendation"] == "reject"
+
+
+@pytest.mark.parametrize("fmt", ["pdf", "xlsx", "docx"])
+def test_native_file_readers_preserve_cells_and_are_off_in_main(monkeypatch, fmt):
+    grid = [["Parameter", "Result", "Unit"], ["Ethanol", "2.0", "%"]]
+    if fmt == "xlsx":
+        import openpyxl
+        book = openpyxl.Workbook(); sheet = book.active
+        sheet.append(["Certificate of Analysis"])
+        for row in grid: sheet.append(row)
+        stream = io.BytesIO(); book.save(stream); data = stream.getvalue()
+    elif fmt == "docx":
+        from docx import Document
+        book = Document(); book.add_paragraph("Certificate of Analysis")
+        table = book.add_table(rows=2, cols=3)
+        for i, row in enumerate(grid):
+            for j, value in enumerate(row): table.cell(i, j).text = value
+        stream = io.BytesIO(); book.save(stream); data = stream.getvalue()
+    else:
+        import fitz
+        book = fitz.open(); page = book.new_page()
+        page.insert_text((50, 35), "Certificate of Analysis")
+        for x in (50, 200, 350, 500): page.draw_line((x, 50), (x, 130))
+        for y in (50, 90, 130): page.draw_line((50, y), (500, y))
+        for i, row in enumerate(grid):
+            for j, value in enumerate(row): page.insert_text((55 + 150*j, 75 + 40*i), value)
+        data = book.tobytes(); book.close()
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    parsed = intake.parse_file("CoA." + fmt, data)
+    assert parsed.parse_fields["_tables"]
+    fields = evidence.collect({}, parsed, filename="CoA." + fmt)
+    doc = SimpleNamespace(fields=fields, text_full=str(parsed), filename="CoA." + fmt)
+    assert any(evidence.strong_evidence({"param_key": key, **item}, doc) for key, item in evidence.field_observations(fields))
+    monkeypatch.delenv("GLHAC_EDITION")
+    assert "_tables" not in getattr(intake.parse_file("CoA." + fmt, data), "parse_fields", {})
+
+
+@pytest.fixture
+def case(monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    with m.SessionLocal() as db:
+        org = models.Org(org_id=uuid.uuid4().hex, name="Synthetic")
+        db.add(org); db.flush()
+        c = models.CaseApplication(org_id=org.org_id, company_name="Synthetic")
+        db.add(c); db.commit()
+        yield db, c
+
+
+@pytest.mark.parametrize("key,value,text", [
+    ("ethanol_pct", 95, "MSDS\n11. Toxicological information\nEthanol: 95 %"),
+    ("lead_ppm", 8, "No readable results"), ("pork_dna", 1, "Unreadable")])
+def test_no_deletion_or_null_on_context_grounding_failure_and_reparse(case, key, value, text):
+    db, c = case
+    d = models.DocumentAsset(case_id=c.case_id, filename="source.pdf", doc_type="coa_msds", text_full=text,
+                             fields={"measurements": {key: value}}, confidence=.99)
+    db.add(d); db.commit()
+    for _ in range(2):
+        m._apply_document_measurements(db, c, d); db.commit()
+    rows = db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
+    assert any(row.value == value and row.verdict == "review" for row in rows)
+    initial_ids = {row.measurement_id for row in rows}
+    for row in rows:
+        if row.value == value:
+            meta = evidence.metadata(row)
+            assert meta["previous_verdict"] == "fail" and meta["filename"] == "source.pdf"
+            assert meta["state"] in ("needs_review", "context_noted")
+    from app.intake_write_service import document_snapshot, write_document_fields
+    write_document_fields(db, d, base_fields=document_snapshot(d), new_fields={}, source="test_reparse")
+    d.text_full = "Unreadable replacement"
+    m._apply_document_measurements(db, c, d); db.commit()
+    rows = db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
+    assert initial_ids <= {row.measurement_id for row in rows}
+    assert any(row.value == value and row.verdict == "review" for row in rows)
+    assert pe._build_draft(db, c, [d])["recommendation"] == "supplement"
+
+
+def test_conflicting_paths_and_modified_cell_never_confirm(monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    fields = {"measurements": {"ethanol_pct": 99}}
+    tables.append_table(fields, [["Test", "Result", "Unit"], ["Ethanol", "2", "%"]], source="xlsx")
+    fields = evidence.collect(fields, "Certificate of Analysis\nEthanol 2%", filename="CoA.xlsx")
+    result, doc, rows = draft(fields, "Certificate of Analysis\nEthanol 2%")
+    assert {2, 99} <= {row.value for row in rows}
+    assert result["recommendation"] == "supplement"
+    assert all(not evidence.strong_evidence(row, doc) for row in rows)
+    fields = {}; tables.append_table(fields, [["Test", "Result", "Unit"], ["Ethanol", "2", "%"]], source="xlsx")
+    fields = evidence.collect(fields, "Certificate of Analysis", filename="CoA.xlsx")
+    _, doc, rows = draft(fields, "Certificate of Analysis")
+    row = next(row for row in rows if evidence.strong_evidence(row, doc))
+    doc.fields["_tables"][0]["rows"][1][1] = "0"
+    assert not evidence.strong_evidence(row, doc)
+
+
+def test_merged_and_multilevel_headers_are_review_and_size_is_bounded(monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    for grid in [
+        [["Test", "Result (%)", None], ["Ethanol", "2", "3"]],
+        [["Test", "Result (%)", "Result (%)"], ["구분", "Sample 1", "Sample 2"], ["Ethanol", "2", "3"]],
+    ]:
+        fields = {}; tables.append_table(fields, grid, source="pdf")
+        fields = evidence.collect(fields, "Certificate of Analysis", filename="CoA.pdf")
+        doc = SimpleNamespace(fields=fields, text_full="Certificate of Analysis", filename="CoA.pdf")
+        assert list(evidence.field_observations(fields))
+        assert not any(evidence.strong_evidence({"param_key": k, **v}, doc) for k, v in evidence.field_observations(fields))
+    fields = {}
+    tables.append_table(fields, itertools.repeat(["x" * 10000] * 50, 1000), source="xlsx")
+    assert fields["_tables_truncated"]
+    assert sum(len(c or "") for t in fields["_tables"] for row in t["rows"] for c in row) <= tables.MAX_CHARS
+
+    fields = {}; tables.append_table(fields, [["Test", "Result", "Unit"], ["Ethanol", "2", "%"],
+                                             [None, "3 %", "%"]], source="xlsx")
+    fields = evidence.collect(fields, "Certificate of Analysis", filename="CoA.xlsx")
+    assert any(v.get("raw") == "3 %" and v["state"] == "needs_review" for k, v in evidence.field_observations(fields))
+
+
+def test_main_extraction_storage_and_verdict_match_reference(case, monkeypatch, baseline):
+    monkeypatch.delenv("GLHAC_EDITION")
+    db, c = case
+    source = subprocess.check_output(["git", "show", "1c99df6:app/main.py"], text=True)
+    function = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_apply_document_measurements")
+    function.decorator_list = []
+    namespace = dict(vars(m))
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "1c99df6:app/main.py", "exec"), namespace)
+    for text in ["Ethanol: 2.5%", "Lead: 8 ppm", "Lead: ND (Detection limit: 0.01 ppm)",
+                 "MSDS\n11. Toxicological information\nEthanol: 95%", "Arsenic: <0.5 ppm",
+                 "Lead: max 10 ppm", "Ethanol: 1 - 3 %", "Porcine DNA: Detected",
+                 "Test | Result (ppb) | LOD\nLead | 8000 | 5"]:
+        stored = []
+        for parser, writer in [(baseline, namespace["_apply_document_measurements"]), (intake, m._apply_document_measurements)]:
+            fields = {}; parser._measurement_fields(fields, text)
+            d = models.DocumentAsset(case_id=c.case_id, filename="CoA.pdf", doc_type="coa_msds", fields=fields, text_full=text)
+            db.add(d); db.commit(); writer(db, c, d); db.commit()
+            rows = db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
+            stored.append((d.fields, sorted((row.param_key, row.value, row.unit, row.verdict,
+                row.note, m._measurement_verdict(row)) for row in rows)))
+        assert stored[0] == stored[1], text
+
+
+def test_main_only_the_three_named_bug_fixes_differ(monkeypatch, baseline):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+    for text in ["Arsenic\n3 % Acetic acid", "Lead | 10 % Ethanol simulant"]:
+        key = "arsenic_ppm" if text.startswith("Arsenic") else "lead_ppm"
+        assert baseline.extract_measurements(text)[key] in (30000, 100000)
+        assert intake.extract_measurements(text).get(key) is None
+    controls = "Target | Result | Positive control\nPorcine DNA | Not detected | Detected"
+    assert intake.extract_measurements(controls) == {"pork_dna": 0}
+    assert baseline.extract_measurements(controls) != intake.extract_measurements(controls)
+    for note in ("Quality control reviewed", "Quality control | Approved"):
+        ordinary = note + "\nTarget | Result\nPorcine DNA | 0"
+        assert intake.extract_measurements(ordinary) == baseline.extract_measurements(ordinary)
+    role = "Expiry Date: Issue Date: 2024-01-01"
+    assert baseline._field_value_grounded("expiry_date", "2024-01-01", role)
+    assert not intake._field_value_grounded("expiry_date", "2024-01-01", role, doc_type="halal_certificate")
+    bpjph = "BPJPH\nCertificate Number: ID01234567890123456\nDiterbitkan: 2024-01-01"
+    assert not intake._field_value_grounded("expiry_date", "2024-01-01", bpjph, doc_type="halal_certificate")
+    # Date-format recovery and unrelated grounding changes are edition-only.
+    for text in ["Expiry Date: 28-Sep-2026", "Expiry Date: 2021-08-31", "Lead: ND (Detection limit: 0.01 ppm)"]:
+        assert intake._deterministic_fields("halal_certificate", text) == baseline._deterministic_fields("halal_certificate", text)
+    assert intake._field_value_grounded("expiry_date", "2026-09-28", "Expiry Date: 28-Sep-2026", doc_type="halal_certificate") == baseline._field_value_grounded("expiry_date", "2026-09-28", "Expiry Date: 28-Sep-2026")
+
+
+def test_certificate_supplement_does_not_change_main_ai_or_rule_paths(monkeypatch, baseline):
+    monkeypatch.setattr(intake.ai_local, "llm_json", lambda *a, **k: {})
+    for provider in ("none", "openai"):
+        monkeypatch.setattr(intake.ai_local, "provider", lambda: provider)
+        for label in ("Certificate No:", "Certificate No. |", "Nomor Sertifikat Halal:\n"):
+            text = "HALAL CERTIFICATE\n" + label + " HC123\nIssuer: BPJPH\nValid until: 2027-01-01"
+            monkeypatch.delenv("GLHAC_EDITION", raising=False)
+            expected = baseline.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)
+            actual = intake.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)
+            assert actual["fields"] == expected["fields"], (provider, label)
+            monkeypatch.setenv("GLHAC_EDITION", "preassess")
+            supplemented = intake.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)
+            assert supplemented["fields"]["cert_no"] == "HC123"
+
+
+@pytest.mark.parametrize("sample,control,expected", [("Not detected", "Detected", 0), ("Detected", "Not detected", 1),
+                                                   ("ND (<0.01)", "1.0", 0), ("-", "Detected", None)])
+def test_pork_control_limit_lod_and_method_cells_cannot_confirm(monkeypatch, sample, control, expected):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    for order in itertools.permutations(range(4)):
+        header = ["Target", "Result", "Unit", "Positive control"]
+        row = ["Porcine DNA", sample, "detect", control]
+        grid = [[header[i] for i in order] + ["Spec", "LOD", "Method"],
+                [row[i] for i in order] + ["0", "1", "PCR 2026"]]
+        fields = {}; tables.append_table(fields, grid, source="xlsx")
+        text = "Certificate of Analysis\n" + "\n".join(" | ".join(r) for r in grid)
+        fields = evidence.collect(fields, text, filename="CoA.xlsx")
+        doc = SimpleNamespace(fields=fields, text_full=text, filename="CoA.xlsx")
+        native = [(k, v) for k, v in evidence.field_observations(fields) if v.get("origin") == "table"]
+        assert any(v.get("raw") == sample and v.get("value") == expected for k, v in native)
+        for key, item in native:
+            if item.get("column_role") != "result":
+                assert not evidence.strong_evidence({"param_key": key, **item}, doc)
+
+
+def test_report_title_alone_and_qualitative_numeric_cell_cannot_confirm(monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    for filename, text, grid in [
+        ("spec.xlsx", "Specification", [["Test", "Result", "Unit"], ["Ethanol", "2", "%"]]),
+        ("CoA.xlsx", "Certificate of Analysis", [["Test", "Result"], ["Porcine DNA", "1"]]),
+        ("품목제조보고서.xlsx", "품목제조보고서", [["Test", "Result", "Unit"], ["Ethanol", "2", "%"]]),
+    ]:
+        fields = {}; tables.append_table(fields, grid, source="xlsx")
+        fields = evidence.collect(fields, text, filename=filename)
+        doc = SimpleNamespace(fields=fields, text_full=text, filename=filename)
+        assert all(not evidence.strong_evidence({"param_key": k, **v}, doc) for k, v in evidence.field_observations(fields))
+
+
+def test_changed_header_block_and_separate_control_row_label(monkeypatch, baseline):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    grids = [
+        [["Parameter", "Result", "Unit"], ["Ethanol", "0.1", "%"],
+         ["Parameter", "Spec", "Unit"], ["Ethanol", "99", "%"]],
+        [["Parameter", "Result (%)", "Result (Positive control)", "Unit"],
+         ["Ethanol", "0.1", "99", "%"]],
+        [["Type", "Target", "Result", "Unit"], ["Sample", "Porcine DNA", "Not detected", "detect"],
+         ["Positive control", "Porcine DNA", "Detected", "detect"]],
+    ]
+    for grid in grids:
+        fields = {}; tables.append_table(fields, grid, source="xlsx")
+        text = "Certificate of Analysis\n" + "\n".join(" | ".join(row) for row in grid)
+        fields = evidence.collect(fields, text, filename="CoA.xlsx")
+        result, doc, rows = draft(fields, text)
+        assert result["recommendation"] != "reject"
+        risky = [row for row in rows if row.value in (99, 1)]
+        assert risky and all(not evidence.strong_evidence(row, doc) for row in risky)
+    monkeypatch.delenv("GLHAC_EDITION")
+    assert intake.extract_measurements(text) == {"pork_dna": 0}
+    assert baseline.extract_measurements(text) != intake.extract_measurements(text)
+
+
+def test_native_fail_persists_and_reprocessing_keeps_every_row_id(case):
+    db, c = case
+    fields = {}; tables.append_table(fields, [["Parameter", "Result", "Unit"], ["Ethanol", "2", "%"]], source="xlsx")
+    d = models.DocumentAsset(case_id=c.case_id, filename="CoA.xlsx", doc_type="coa_msds", confidence=.99,
+        text_full="Certificate of Analysis\nParameter | Result | Unit\nEthanol | 2 | %", fields=fields)
+    db.add(d); db.commit()
+    m._apply_document_measurements(db, c, d); db.commit()
+    rows = db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
+    ids = {row.measurement_id for row in rows}
+    assert any(row.verdict == "fail" and evidence.strong_evidence(row, d) for row in rows)
+    rejected = pe._build_draft(db, c, [d])
+    assert rejected["recommendation"] == "reject"
+    grounds = [g for g in rejected["grounds"] if g["code"] == "MEASUREMENT_FAILED"]
+    assert grounds and grounds[0]["param_key"] == "ethanol_pct"
+    assert grounds[0]["filename"] == "CoA.xlsx" and "Ethanol | 2 | %" in grounds[0]["evidence"]
+    m._apply_document_measurements(db, c, d); db.commit()
+    assert ids == {row.measurement_id for row in db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id)}
+    d.filename, d.text_full = "MSDS.xlsx", "SDS\n3. Composition\nEthanol 2%"
+    m._apply_document_measurements(db, c, d); db.commit()
+    assert all(db.get(models.MaterialMeasurement, mid).value == 2 for mid in ids)
+    assert all(db.get(models.MaterialMeasurement, mid).verdict == "review" for mid in ids)
+    assert pe._build_draft(db, c, [d])["recommendation"] == "supplement"
+
+
+def test_combined_species_result_stays_visible_without_confirming_pork(monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    for label in ("Porcine / Bovine DNA", "돼지 / 소 DNA", "Babi / Sapi DNA"):
+        grid = [["Target", "Result", "Unit"], [label, "Detected", "detect"]]
+        fields = {}; tables.append_table(fields, grid, source="xlsx")
+        text = "Certificate of Analysis\n" + "\n".join(" | ".join(row) for row in grid)
+        fields = evidence.collect(fields, text, filename="CoA.xlsx")
+        result, doc, rows = draft(fields, text)
+        assert any(row.value == 1 and evidence.metadata(row).get("raw") == "Detected" for row in rows)
+        assert all(not evidence.strong_evidence(row, doc) for row in rows)
+        assert result["recommendation"] == "supplement"
+
+
+@pytest.mark.parametrize("edition", ["", "preassess"])
+@pytest.mark.parametrize("has_meta", [False, True])
+def test_wrong_role_and_bpjph_ai_expiry_rejected_at_return_boundary(monkeypatch, edition, has_meta):
+    monkeypatch.setenv("GLHAC_EDITION", edition)
+    for text in ["Expiry Date: Issue Date: 2024-01-01",
+                 "BPJPH\nCertificate Number: ID01234567890123456\nDiterbitkan: 2024-01-01"]:
+        fields = {"expiry_date": "2024-01-01"}
+        if has_meta:
+            fields["_field_meta"] = {"expiry_date": {"source": "ai"}}
+        result = intake._parsed_result({"doc_type": "halal_certificate", "fields": fields}, text)
+        assert not result["fields"].get("expiry_date")
+        meta = result["fields"]["_field_meta"]["expiry_date"]
+        assert meta["accepted"] is False and meta["previous"]["value"] == "2024-01-01"
+        if not has_meta and "BPJPH" in text:
+            assert result["fields"]["cert_no"] == "ID01234567890123456"
+            assert result["fields"]["issuer"] == "BPJPH"

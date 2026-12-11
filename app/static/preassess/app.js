@@ -591,7 +591,14 @@
     for (const key of PE.sections) {
       const section = draft.sections[key], part = el('section', null, 'card');
       part.append(el('h3', t(key)), badge(section.verdict));
-      const list = el('ul'); for (const ground of section.grounds) list.append(el('li', (ground.text_by_lang || {})[state.lang] || ground.text || ground.code));
+      const list = el('ul');
+      for (const ground of section.grounds) {
+        const item = el('li', (ground.text_by_lang || {})[state.lang] || ground.text || ground.code);
+        if (ground.param_key && ground.filename) item.append(el('p', ground.filename));
+        if (ground.param_key && ground.reason_text) item.append(el('p', ground.reason_text));
+        if (ground.param_key && typeof ground.evidence === 'string') item.append(el('p', ground.evidence));
+        list.append(item);
+      }
       for (const step of section.process_steps || []) list.append(el('li', step));
       part.append(list);
       if (key === 'materials') {
@@ -651,7 +658,8 @@
           const details = el('details', null, 'other-measurements');
           details.append(el('summary', t('other_measurements') + ' · ' + section.other_measurements.length));
           for (const measurement of section.other_measurements) details.append(el('p',
-            measurement.param_key + ' · ' + (measurement.value == null ? t('empty_value') : measurement.value) + ' ' + (measurement.unit || '')));
+            measurement.param_key + ' · ' + (measurement.value == null ? t('empty_value') : measurement.value) + ' ' + (measurement.unit || '') +
+            ' · ' + (measurement.filename || '') + ' · ' + (measurement.reason_text || measurement.verdict || '') + ' · ' + (measurement.evidence || '')));
           part.append(details);
         }
       }
