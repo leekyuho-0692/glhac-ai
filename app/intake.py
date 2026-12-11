@@ -2547,6 +2547,33 @@ def _measurement_test_medium(key, before, tail):
                 re.search(r"(?:simulant|시험\s*용액|용출)\s*[:：=]?\s*\d[^\n]*$", before, re.I))
 
 
+def _mask_test_media(line):
+    """Hide only named medium concentrations; keep adjacent result cells intact."""
+    if "%" not in line:
+        return line
+    medium = (r"(?:acetic[ \t]+acid|초산|아세트산|ethanol\b|에탄올|simulant\b|"
+              r"시험[ \t]*용액|용출)(?:[ \t]+simulant\b)?")
+    pattern = (r"(?<![\w.])" + _QUANT_NUMBER + r"[ \t]*%[ \t]*" + medium +
+               r"|(?:simulant\b|시험[ \t]*용액|용출)[ \t]*[:：=]?[ \t]*" + _QUANT_NUMBER + r"[ \t]*%")
+    # Tabs and repeated spaces are cell boundaries in the reference parser too.
+    # A shuffled result cell followed by the analyte name is not a simulant.
+    parts = re.split(r"([|\t]| {2,})", line)
+    offset = 0
+    for index, part in enumerate(parts):
+        if index % 2 == 0:
+            def mask(match):
+                if (re.search(r"%\s*(?:ethanol\b|에탄올)", match[0], re.I)
+                        and not re.search(r"simulant|시험\s*용액|용출", part, re.I)):
+                    previous = [(m.end(), key) for key, label in _QUANT_PATTERNS.items()
+                                for m in re.finditer(label, line[:offset + match.start()], re.I)]
+                    if previous and max(previous)[1] == "ethanol_pct":
+                        return match[0]  # "Ethanol: 2.5 % Ethanol" is the result itself.
+                return " " * len(match[0])
+            parts[index] = re.sub(pattern, mask, part, flags=re.I)
+        offset += len(part)
+    return "".join(parts)
+
+
 _UNIT_KEYS = {"%", "ppm", "mg/kg", "ppb", "µg/kg", "ug/kg"}
 _TABLE_HEADER = re.compile(r"항목|시험\s*항목|검사\s*항목|parameter|\btest\b|\bitems?\b|analyte|target|구분|결과|"
                            r"result|단위|\bunits?\b|규격|spec|sample|시료|method|시험\s*방법", re.I)
@@ -2786,7 +2813,8 @@ def _quant_result(key, line, match, unit_hint=None, strict=False):
     # A flattened PDF table may put the simulant (3% acetic acid) after the
     # analyte. Its concentration is not the analyte's measurement.
     if value and unit == "%" and _measurement_test_medium(key, after[:result.end()], tail):
-        return _quant_review(key, after, "test_medium_not_result")
+        return (_quant_review(key, after, "test_medium_not_result")
+                if os.environ.get("GLHAC_EDITION") == "preassess" else None)
     if (re.match(r"\s*(?:[−～±~]|\+/-|to\b|[-–—]\s*\d)", tail, re.I)
             or tail.lstrip().startswith("*")):
         return _quant_review(key, after, "unparsed_result_tail")
@@ -3041,9 +3069,9 @@ def _pork_id_evidence(text):
 
 
 def _pork_measurement(text):
-    controlled = _pork_control_measurement(text)
-    if controlled is not None:
-        return controlled
+    masked = _mask_pork_controls(text)
+    controlled = masked != text
+    text = masked
     marker = (_PORK_TEST_MARKER if os.environ.get("GLHAC_EDITION") != "preassess" else
               re.compile(_PORK_TEST_MARKER.pattern + r"|pork[\s-]*id\b", re.I))
     # 같은 줄의 별도 DNA 시험도 독립 블록이다(대조군/시료 셀 구분은 유지).
@@ -3134,62 +3162,59 @@ def _pork_measurement(text):
                       any(re.search(_PORK_UNCLEAR, row, re.I) for row in block))
     if not found:
         return {}
+    # The requested C② exception gives a remaining sample-positive result
+    # precedence across control-table boundaries. Uncontrolled inputs keep
+    # the reference commit's ambiguity/assay behavior unchanged.
+    if controlled and 1.0 in values and None not in values and not _invalid_assay_context(text, controls=True):
+        return {"pork_dna": 1.0}
     if ambiguous or _invalid_assay_context(text, controls=True) or None in values or len(values) != 1:
         return {"pork_dna_unclear": True}
     return {"pork_dna": values.pop()}
 
 
-def _pork_control_measurement(text):
-    """Shared exception C②: a control column/row is never the sample result.
+def _mask_pork_controls(text):
+    """Mask explicit table control cells, then use the existing whole-text parser.
 
-    This only handles explicitly headed control tables. It does not manufacture
-    native table provenance and leaves all non-control inputs on the old path.
+    Keep every non-control cell and separator byte, including sample identifiers
+    and decisions. A new header or a non-table line ends the previous column map.
+    This affects extraction only; original source text/observations stay intact.
     """
-    if not _CONTROL.search(text):
-        return None
-    header, block, blocks = None, None, []
-    for line in text.splitlines():
-        if re.fullmatch(r"[\s|:+=_-]+", line):
+    from . import measurement_tables
+    control = re.compile(measurement_tables._LABELS["control"], re.I)
+    if not control.search(text):
+        return text
+    header, output = None, []
+    for line in text.splitlines(keepends=True):
+        if line.strip() and re.fullmatch(r"[\s|:+=_-]+", line):
+            output.append(line)
             continue
-        cells = _table_cells(line)
-        result_columns = [i for i, cell in enumerate(cells) if not _CONTROL.search(cell)
-                          and re.fullmatch(r"(?:sample|sampel|시료|검체|결과|판정|result|hasil)(?:\s*\([^)]*\))?", cell.strip(), re.I)]
-        if len(cells) > 1 and result_columns and not _pork_result_words("\n".join(
-                c for c in cells if not _CONTROL.search(c))):
-            header = (len(cells), result_columns,
-                      [i for i, cell in enumerate(cells) if _CONTROL.search(cell)], cells)
-            block = {"control": bool(header[2]), "seen": False, "values": set(), "invalid": False}
-            blocks.append(block)
-            continue
-        if not header or len(cells) != header[0]:
-            continue
-        label = next((cell for i, cell in enumerate(cells)
-                      if i not in header[1] + header[2] and _PORK_MARKER.search(cell)), None)
-        control_row = any(_CONTROL.search(cell) for i, cell in enumerate(cells) if i not in header[1] + header[2])
-        block["control"] |= control_row
-        if label is None or control_row or not _PORK_TEST_MARKER.search(text):
-            continue
-        block["seen"] = True
-        for i in header[1]:
-            raw = cells[i].strip()
-            parsed = _pork_result_words(raw)
-            if re.fullmatch(r"ND|0(?:\.0+)?|-", raw, re.I):
-                parsed = {0.0}
-            elif re.fullmatch(r"1(?:\.0+)?|\+", raw):
-                parsed = {1.0}
-            block["values"].update(parsed)
-            block["invalid"] |= not parsed
-        for i in header[2]:
-            raw = cells[i].strip()
-            if raw in ("0", "1"):
-                raw = "Negative" if raw == "0" else "Positive"
-            block["invalid"] |= not _control_valid(header[3][i], raw)
-    controlled = [block for block in blocks if block["control"] and block["seen"]]
-    if not controlled:
-        return None
-    values = set().union(*(block["values"] for block in controlled))
-    invalid = any(block["invalid"] for block in controlled)
-    return {"pork_dna_unclear": True} if invalid or None in values or len(values) != 1 else {"pork_dna": next(iter(values))}
+        content = line.strip(" \r\n")
+        offset = len(line) - len(line.lstrip(" \r\n"))
+        if content.startswith("|") and content.endswith("|"):
+            content, offset = content[1:-1], offset + 1
+        spans, start = [], 0
+        for separator in re.finditer(r" *[|\t] *| {2,}", content):
+            spans.append((offset + start, offset + separator.start()))
+            start = separator.end()
+        spans.append((offset + start, offset + len(content)))
+        cells = [line[start:end] for start, end in spans]
+        roles = [measurement_tables.role(cell) for cell in cells]
+        is_header = (len(cells) > 1 and sum(role != "unknown" for role in roles) >= 2
+                     and any(role in ("result", "sample_id") for role in roles)
+                     and not _pork_result_words("\n".join(cell for cell in cells if not control.search(cell))))
+        if is_header:
+            header = (len(cells), [i for i, cell in enumerate(cells) if control.search(cell)])
+            hidden = header[1]
+        elif header and len(cells) == header[0]:
+            hidden = (range(len(cells)) if any(control.search(cell) for cell in cells) else header[1])
+        else:
+            header, hidden = None, []
+        chars = list(line)
+        for i in hidden:
+            start, end = spans[i]
+            chars[start:end] = " " * (end - start)
+        output.append("".join(chars))
+    return "".join(output)
 
 
 def _extract_measurements(text, metadata=None):
@@ -3197,7 +3222,7 @@ def _extract_measurements(text, metadata=None):
     if not text:
         return {}
     out = {}
-    lines = text.splitlines()
+    lines = [_mask_test_media(line) for line in text.splitlines()]
     source_lines = text.splitlines(keepends=True)
     observations = {}
     columns = None
@@ -3261,12 +3286,7 @@ def _extract_measurements(text, metadata=None):
                 # read_only XLSX는 맨 뒤 빈 셀을 생략할 수 있다. 항목명만 남은 행도 결과 누락이다.
                 results = [_quant_review(key, line, "misaligned_columns")] if columns[0] else []
             else:
-                unscoped = _quant_suffix(key, line[match.end():])
-                first = _QUANT_RESULT.match(unscoped)
-                medium_first = (first["value"] and first["unit"] == "%" and
-                                _measurement_test_medium(key, unscoped[:first.end()], unscoped[first.end():]))
-                results = ([_quant_review(key, unscoped, "test_medium_not_result")] if medium_first else
-                           _quant_row_results(key, scoped, match))
+                results = _quant_row_results(key, scoped, match)
                 if (not results and end == len(line) and not _QUANT_TOKEN.search(line[match.end():])
                         and index + 1 < len(lines)):
                     result = _quant_result(key, line + "\n" + lines[index + 1], match)
@@ -4028,7 +4048,7 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
 def _form_or_photo(name, text):
     from .application_form import is_application_form
     from .manufacturing_report import parse as parse_report
-    report = parse_report(text)
+    report = parse_report(text) if os.environ.get("GLHAC_EDITION") == "preassess" else None
     if report and report["ingredients"]:
         fields = {"_manufacturing_report": report,
                   "material_names": list(dict.fromkeys(item["name"] for item in report["ingredients"])),
@@ -4615,9 +4635,10 @@ def parse_typed(doc_type, filename, data):
 def parse_typed_text(doc_type, filename, text, *, fields=None):
     """확보한 본문에서 해당 유형의 필드만 추출 — 칸 교정 때 파일·OCR을 다시 읽지 않는다."""
     filename = _nfc(filename)
-    if os.environ.get("GLHAC_EDITION") == "preassess" and (fields or {}).get("_tables"):
+    native = {key: fields[key] for key in ("_tables", "_tables_truncated", "_tables_error") if key in (fields or {})}
+    if os.environ.get("GLHAC_EDITION") == "preassess" and native:
         text = _ParsedText(text or "", {**getattr(text, "parse_fields", {}),
-                                      "_tables": fields["_tables"]})
+                                      **native})
     if (fields or {}).get("_ocr_error"):
         text = _ParsedText(text or "", {**getattr(text, "parse_fields", {}), "_ocr_error": fields["_ocr_error"]})
     special = _form_or_photo(filename, text)

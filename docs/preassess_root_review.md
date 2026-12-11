@@ -3,6 +3,8 @@
 작성: 2026-12-11. 대상: `feat/preassess-edition`, 시작 HEAD `be3c996`.
 작업 트리만 수정했으며 커밋·배포·전체 `run_ci_local.sh` 실행은 하지 않았다.
 
+1~8절의 실행 수치는 근본안 최초 구현(`2e9b65a`) 기록이다. 해당 HEAD의 검수 지적을 반영한 변경과 최신 검증·골든 수치는 **9절 검수 1차 반영**에 기록한다.
+
 ## 1. 적용 범위와 검수 기준
 
 설계 문서 `GLHAC_사전심사기_측정값판정_근본안_2026-12-11.md`와 rev8/rev9 검수 기록을 읽고 구현했다. 평문에서 표 구조를 추정하는 규칙이 삭제와 확정 판정까지 맡았던 문제를, 관측 보존과 확정 증거 검사로 분리했다. 기존 접수·분류·DB 모델·초안·저장 서비스 구조를 유지했다.
@@ -28,7 +30,7 @@
 1. 기존 `measurement_context._heading`/`_REPORT` 기준으로 제목 또는 파일명이 시험성적서를 나타낸다. 제조보고서와 SDS 문맥은 확정 근거로 인정하지 않는다. PDF 페이지 경계가 있으면 해당 표 페이지를 사용한다.
 2. `_tables`에 저장된 PDF/xlsx/docx 셀 좌표를 다시 읽어 `raw`가 정확히 같고, 수치·부등호·LOD·범위가 같은 셀에서 재해석된다. 메타데이터의 `confirmed` 선언만 신뢰하지 않는다.
 3. 해당 결과 셀, 결과 머리글의 괄호 단위 또는 같은 표 블록의 단위 열에서 단위가 하나로 확정된다. 돼지 DNA의 명시적 검출/불검출 단어는 셀 자체의 정성 단위 `detect`로 처리한다. 단위 없는 숫자 0/1은 확정하지 않는다.
-4. 머리글 역할이 result/sample이다. control, limit/spec, lod/loq, method와 별도 구분 셀에 표시된 대조군 행은 확정하지 않는다. 병합·다단 머리글, 변경된 머리글 블록, 열 폭 불일치, 다중 타깃 연결 불명확, 잘린 격자는 보수적으로 review다. 돼지와 다른 축종을 함께 적은 셀의 검출 결과도 돼지 단독 결과로 확정하지 않는다.
+4. 머리글 역할이 명시적인 result다. Sample/시료명/Lot/검체명은 sample_id이며 결과 열이 아니다. control, limit/spec, lod/loq, method 및 어느 셀이든 대조군으로 표시된 행은 확정하지 않는다. 병합·다단 머리글의 충돌, 열 폭 불일치, 다중 타깃 연결 불명확, 잘린 격자는 보수적으로 review다. 여러 머리글 블록은 각각의 행 범위를 사용한다. 돼지와 다른 축종을 함께 적은 셀의 검출 결과도 돼지 단독 결과로 확정하지 않는다.
 
 구조가 없는 평문은 항상 strong=false다. 구조화 경로와 평문/기존 숫자가 다르면 양쪽을 유지하고 `conflicting_paths`로 review 처리한다. strong이어도 결과 자체가 불명확하면 `confirmed`로 승격하지 않는다.
 
@@ -136,3 +138,70 @@
 GLHAC_LLM_PROVIDER=none /Users/dany/glhac-wt-bizparse/.venv/bin/python -m pytest -q tests/test_preassess_invariants.py
 node --test tests/preassess_edition.test.cjs
 ```
+
+## 9. 검수 1차 반영
+
+대상은 `feat/preassess-edition`, 시작 HEAD `2e9b65a`다. 필독 원문 `/private/tmp/claude-501/-Users-dany-IdeaProjects-llmdev/b432c42e-490c-4cb7-9136-a44dcba242b9/scratchpad/pe/rev10/gemini_rev10.txt`의 Q2~Q4와 경미 의견을 반영했다. 기존 저장 서비스·DB 모델·분류 구조를 유지하고, 커밋·새 의존성·전체 CI 실행은 하지 않았다.
+
+이번에도 cli-v2를 먼저 호출했지만 Port 1이 API 키 누락 HTTP 401로 REJECT했다(trace `26e7761a`). 사용자 AGENTS의 실패 시 fallback 조항에 따라 직접 수정했다.
+
+### 항목별 원인·수정·테스트
+
+| 항목 | 원인 | 수정 | 관련 검증 |
+|---|---|---|---|
+| Q1 무삭제 유지 | 다단 머리글의 역할을 보수적으로 바꾸면 분석항목 식별까지 잃거나, 메인 시뮬란트 마스킹이 전용판의 원문 검토 행도 없앨 수 있었다. | 모호한 블록에서도 항목·원문 셀 관측을 수집하고, 줄바꿈된 시뮬란트 원문은 전용판에서 review 관측으로 유지한다. 저장·재처리의 기존 행 병합 및 무삭제 구현은 유지했다. | 모든 생성 변형의 관측 보존, 기존 숫자·행 ID·수동 입력 보존, 재처리 테스트 및 `test_02a_pdf_simulant_does_not_become_30000_ppm`. |
+| Q2-a 다단 머리글 | 바로 아래 행의 result만 검사해 control/limit/lod/method/sample/unit 하위 라벨을 놓쳤다. | 모든 역할 라벨로 하위 머리글을 탐지하고 하위 라벨을 우선한다. 상·하 역할 충돌, 미해석·누락·폭 불일치는 `ambiguous_header=True`로 확정 판정을 차단한다. | 비병합 상위 `Result (%)` 두 열과 16종 하위 라벨의 96개 순열. 하위 역할·모호성 직접 단언. |
+| Q2-b 머리글 블록 | `header_index`에 method가 없고 첫 결과 머리글을 아래 블록에 재사용했다. | method를 포함하고 `_tables.header_blocks`에 블록별 시작·끝·머리글 범위를 기록한다. 분석항목 없는 후속 역할 행은 불확실한 블록으로 남긴다. 이전 저장 격자에 블록 정보가 없어도 다시 구분한다. | 3개 언어의 하단 방법 블록 18개 순열, 결과→방법→결과 블록 범위, 불완전 머리글 및 이전 저장 형식 검사. |
+| Q2-c 대조군 행·식별자 | Sample/시료명이 result여서 대조군 행 검사를 건너뛰었다. | Sample/시료명/Lot/검체명은 sample_id로 분리한다. 명시적 결과 라벨만 result이며, 행의 어느 셀이든 대조군/control/NTC/PC/NC 등이 있으면 해당 행은 strong 불가다. | 4종 식별자 × 8종 대조군 × 6개 열 순열 = 192개. 숫자·DNA 및 비고 셀의 대조군도 별도 검증. |
+| Q3-a 제조보고서 | `_form_or_photo`만 전용판 가드가 빠져 메인의 분류·명시 유형 파싱을 가로챘다. | `parse_report` 호출을 `GLHAC_EDITION == preassess`로 제한한다. | 규칙/AI 빈 응답 양쪽에서 제조보고서의 classify 및 3개 명시 doc_type 파싱 전체 응답을 `1c99df6`과 비교. |
+| Q3-b 시뮬란트 | 첫 농도 토큰 때문에 같은 행 전체를 review로 치환했다. | 시험용액 농도 표현만 가리고 나머지 셀에 기존 추출 로직을 적용한다. 탭·복수 공백의 셀 경계를 넘지 않으며 `Ethanol: 2.5 % Ethanol` 같은 실제 결과는 보존한다. 메인은 시뮬란트만 있으면 새 review 행을 만들지 않는다. | Arsenic/Acetic acid/5 ppm→5.0, Lead/Ethanol/8 ppm→8.0, 줄바꿈 시뮬란트만 있으면 DB 행 없음. 마스킹한 입력의 기준 커밋 값·메타데이터 대조 및 저장·verdict 검사. |
+| Q3-c DNA | 별도 대조군 파서가 즉시 반환해 다른 표의 양성을 누락하고 시료명·판정 열을 결과로 해석했다. | 별도 결과 반환 파서를 제거하고 명시적인 대조군 열·행만 가린 전체 텍스트를 기존 판독 루프로 처리한다. 새 표·문장에서는 이전 열 지도를 종료한다. 대조군을 가린 문서의 남은 양성에는 요청한 양성 우선을 적용한다. | 식별자/판정 열 유무 6종, 다른 표/문장의 양성을 앞·뒤에 배치한 경우 24종. 시료 0 및 별도 양성 1을 단언하고, 대조군 없는 문서는 기준 커밋과 동일한지 비교. |
+| Q4 업체 노출 | 내부 판정·문맥 필드가 measurements_meta와 observations 안에 보존됐지만 최상위 키만 필터링했다. | 기준 커밋이 생성하던 메타데이터 키만 허용한다. observations의 value는 보존하고 새 내부 키는 제거한다. `_tables*`는 중첩 위치에서도 숨기며, 측정 목록 JSON note에도 같은 정책을 적용한다. 저장 내용·직원 응답은 유지한다. | `1c99df6`의 실제 측정 메타데이터에 내부 키를 주입한 뒤 업체 응답이 기준 응답과 정확히 같은지 검사. fields/extracted/history 중첩, 직원 응답, 원본 무변경, 측정 목록 API와 note 검사. |
+| 경미 3건 | 미해석 결과 셀이 숫자보다 대표값 우선, 재파싱 시 표 상태 누락, PDF 페이지별 검사로 SDS 문맥 소실. | 대표값은 숫자 유무를 먼저 비교한다. `_tables_truncated`/`_tables_error`를 빈 표·표 없는 경우에도 전달한다. 이전 페이지 표제 문맥을 이후 페이지에 이어 적용하고 새 CoA 표제에서 전환한다. | 숫자 2.5와 미해석 `-`의 동시 보존, 표 상태 전달, SDS→9절→CoA→다음 페이지 네 페이지 판정. |
+
+기존 2,160개에 위 Q2의 306개 변형을 더해 **2,466개**다. 모든 변형에서 I1~I3, 초안 reject 조건, 평문 strong 금지, 전용판 OFF의 값·전체 메타데이터 대조를 검사한다. 반복의 60초 제한은 유지했다. 나머지 테스트도 기존 기대값을 낮추거나 skip/xfail하지 않았다.
+
+### 기준 커밋의 실제 결과와 요청 기대값의 차이
+
+`1c99df6`을 별도 모듈로 실행한 결과, 요청 설명과 실제 동작이 다른 경계가 있었다. 이 두 경계에는 요청에 명시된 기대값을 적용했으며, 기준 커밋과 완전히 동일하다고 보고하지 않는다.
+
+- 시뮬란트만 있는 `Arsenic\n3 % Acetic acid`는 기준 커밋에서 30000을 추출한다. 이번 결과는 메인 측정 행 없음이다. `Arsenic | 3 % Acetic acid | 5 ppm`의 기준 대표값도 30000이며 observations에 5가 있다. `Lead | 10 % Ethanol | 8 ppm`의 기준 결과는 lead 100000과 잘못 연결된 ethanol 0.0008이다. 이번에는 실제 결과 셀을 보존해 각각 arsenic 5와 lead 8로 읽고, 시뮬란트를 가린 입력을 기준 파서에 넣은 결과와 대조한다.
+- 대조군을 가린 문서에 음성 및 양성 표가 공존하면 기준 `_pork_measurement`는 `pork_dna_unclear=True`를 반환한다. 요청의 기대값 1을 만족시키기 위해 **대조군 마스킹이 실제 발생한 문서에만** 남은 양성 우선을 적용했다. 대조군 없는 문서의 양성/음성 충돌은 기준 동작을 유지한다. 이 차이를 테스트에 명시했다.
+
+### 최종 실행 기록 및 골든 재실행
+
+동일한 126개 읽기 전용 원본과 저장 OCR·추출 후보를 사용했다. 격리 DB와 결과 JSON은 `/private/tmp/pe-round2`에만 저장했고 운영 DB·원본 파일은 수정하지 않았다. 최종 재실행은 `/private/tmp/pe-root-reproduce.py root-review1-final`이며, DB는 `root-review1-final.db`, 집계는 `root-review1-final-summary.json`, 전체 로그는 `/private/tmp/pe-review1-golden-final.log`다.
+
+| 지표 | 질경이 `2e9b65a` → 검수 1차 | 아미라 `2e9b65a` → 검수 1차 |
+|---|---|---|
+| 회사명 | 주식회사질경이 → 동일 | 아미라 밀크 → 동일 |
+| 문서 / 집계 대상 / 중복 | 44 / 39 / 5 → 동일 | 82 / 52 / 30 → 동일 |
+| 원재료 행 / 고유 수 | 77 / 77 → 동일 | 20 / 20 → 동일 |
+| 원재료 상태 | low_risk 17·needs_confirmation 60 → 동일 | low_risk 3·needs_confirmation 17 → 동일 |
+| 제품 / 포장 / 가공보조 | 41 / 35 / 1 → 동일 | 18 / 0 / 2 → 동일 |
+| 위험 키워드 / 문맥 참고 / 부정 선언 | 21 / 36 / 3 → 동일 | 18 / 26 / 1 → 동일 |
+| 만료 인증서 / actions | 0 / 5 → 동일 | 2 / 2 → 동일 |
+| recommendation | supplement → supplement | supplement → supplement |
+| native 표 | 77 → 77 | 205 → 205 |
+| 측정 DB 행 / 숫자가 있는 행 | 49 / 0 → 49 / 0 | 21 / 8 → 21 / 8 |
+| verdict / confirmed | review 49 / 0 → 동일 | review 21 / 0 → 동일 |
+| 관측 상태 | needs_review 42·context_noted 7 → 동일 | needs_review 10·context_noted 11 → 동일 |
+
+검수 원문의 다단 머리글·하단 방법 블록·시료명 열 대조군은 코퍼스와 별도로 생성해 비결과 값의 strong 금지를 직접 단언했다. 골든에서는 측정 행 수와 모든 숫자가 유지됐으며, 업체·원재료·문서 중복·기존 보완 권고 집계도 유지됐다. 신규 OCR·운영 LLM 정확도는 이번 재실행의 평가 범위에 포함되지 않는다.
+
+최종 관련 테스트 **12개 파일, 1,431 passed, 180.32초**다. 불변식 파일의 66개 테스트와 2,466개 변형의 60초 미만 단언을 포함한다. 로그는 `/private/tmp/pe-review1-related-final.log`다. 기존 공유 venv를 그대로 사용했고 추가 설치는 없으며, 표시된 8개 경고는 FastAPI/Starlette 및 PyMuPDF의 기존 deprecation 경고다. `git diff --check`도 통과했다.
+
+```sh
+GLHAC_LLM_PROVIDER=none /Users/dany/glhac-wt-bizparse/.venv/bin/python -m pytest -q \
+  tests/test_preassess_invariants.py tests/test_preassess_round2.py \
+  tests/test_preassess_round3.py tests/test_preassess_round3_fix1.py \
+  tests/test_preassess_material_accuracy.py tests/test_preassess_edition.py \
+  tests/test_coa_measurements.py tests/test_application_form_intake.py \
+  tests/test_doc_write_service.py tests/test_doc_intake_integrity.py \
+  tests/test_aud_intake_view.py tests/test_review_regressions.py
+
+GLHAC_LLM_PROVIDER=none /Users/dany/glhac-wt-bizparse/.venv/bin/python \
+  /private/tmp/pe-root-reproduce.py root-review1-final
+```
+
+최종 HEAD는 `2e9b65a`로 유지했다. 변경은 `app/intake.py`, `app/main.py`, `app/measurement_tables.py`, `app/measurement_evidence.py`, 불변식 테스트 및 이 보고서의 작업 트리 수정뿐이다. 전체 CI·프런트엔드 테스트·배포·커밋은 이번 반영에서 실행하지 않았다.

@@ -16,25 +16,93 @@ _LABELS = {
     "limit": r"\bspec(?:ification)?s?\b|\blimits?\b|\bmax(?:imum)?\b|기준|규격|batas|syarat",
     "method": r"methods?|시험\s*방법|검사\s*방법|metode",
     "unit": r"\bunits?\b|단위|satuan",
-    "analyte": r"항목|parameter|\btests?\b|\bitems?\b|analyte|target|구분|축종|species|유전자|동물종|종\s*판별|jenis",
-    "result": r"결과|시료|검체|판정|\bresults?\b|\bsamples?\b|\bhasil\b|\bsampel\b",
+    "analyte": r"항목|parameter|\btests?\b(?!\s+results?\b)|\bitems?\b|analyte|target|구분|축종|species|유전자|동물종|종\s*판별|jenis",
+    "sample_id": r"시료(?:명)?|검체(?:명)?|\bsamples?\b|\bsampel\b|\blot\b",
+    "result": r"결과|측정값|\bresults?\b|\bhasil\b",
 }
+
+
+def _roles(label):
+    return {key for key, pattern in _LABELS.items() if re.search(pattern, str(label or ""), re.I)}
 
 
 def role(label):
     # A mixed header, e.g. "Result / Limit", has no unambiguous role.
     # Parentheses may name a control, not just a unit. Keep their role words.
-    label = str(label or "")
-    roles = {key for key, pattern in _LABELS.items() if re.search(pattern, label, re.I)}
+    roles = _roles(label)
     return next(iter(roles)) if len(roles) == 1 else "unknown"
 
 
 def header_index(rows):
     for index, row in enumerate(rows[:12]):
         roles = [role(cell) for cell in row]
-        if "analyte" in roles and any(r in roles for r in ("result", "unit", "control", "limit", "lod")):
+        if "analyte" in roles and any(r in roles for r in ("result", "unit", "control", "limit", "lod", "method", "sample_id")):
             return index
     return None
+
+
+def _header_blocks(grid, index, external_header=None):
+    """Partition vertical blocks; a lower role label always overrides its parent."""
+    if index is None:
+        return []
+    starts = [index]
+    levels = {index: []}
+    uncertain = set()
+    previous_header = index
+    for r in range(index + 1, len(grid)):
+        if r == previous_header + 1 and any(_roles(c) for c in grid[r]):
+            levels[starts[-1]].append(r)
+            previous_header = r
+        elif header_index([grid[r]]) == 0:
+            starts.append(r)
+            levels[r] = []
+            previous_header = r
+        elif any(_roles(c) for c in grid[r]) and all(
+                not c or _roles(c) or re.fullmatch(r"notes?|remarks?|비고|[-—]", c, re.I) for c in grid[r]):
+            # A later role-only row without an analyte heading is a possible
+            # new block, never permission to reuse the earlier result column.
+            starts.append(r)
+            levels[r] = []
+            uncertain.add(r)
+            previous_header = r
+    blocks = []
+    for number, start in enumerate(starts):
+        header = list(external_header if start == -1 else grid[start])
+        ambiguous = start in uncertain or any(c is None or role(c) == "unknown" and _roles(c) for c in header)
+        for r in levels[start]:
+            lower = grid[r]
+            ambiguous |= len(lower) != len(header)
+            resolved = []
+            for c in range(max(len(header), len(lower))):
+                upper = header[c] if c < len(header) else None
+                child = lower[c] if c < len(lower) else None
+                upper_role, lower_role = role(upper), role(child)
+                # An empty analyte label can inherit the named analyte column.
+                # An unnamed sample/result column cannot establish a role.
+                inherit = not child and upper_role == "analyte"
+                ambiguous |= not inherit and (lower_role == "unknown" or
+                    upper_role != "unknown" and upper_role != lower_role)
+                resolved.append(upper if inherit else child)
+            header = resolved
+        blocks.append({"header": header, "header_row": start,
+                       "header_end": levels[start][-1] if levels[start] else start,
+                       "end_row": starts[number + 1] if number + 1 < len(starts) else len(grid),
+                       "ambiguous_header": bool(ambiguous)})
+    return blocks
+
+
+def header_at(table, row):
+    """Select only the header block covering this persisted row."""
+    blocks = table.get("header_blocks")
+    if blocks is None:
+        blocks = _header_blocks(table.get("rows", []), table.get("header_row"), table.get("header", []))
+    for block in blocks:
+        if block["header_row"] <= row < block["end_row"]:
+            return block
+    if blocks:
+        return None
+    return {"header": table.get("header", []), "header_row": table.get("header_row"),
+            "header_end": table.get("header_row"), "ambiguous_header": table.get("ambiguous_header")}
 
 
 def append_table(fields, rows, *, source, page=None, sheet=None, bbox=None, header=None,
@@ -82,19 +150,12 @@ def append_table(fields, rows, *, source, page=None, sheet=None, bbox=None, head
         bounded_header.append(value)
     truncated |= len(chosen) > MAX_COLUMNS
     chosen = bounded_header
-    # No propagation of merged headers. Multiple header levels are deliberately
-    # review-only; a later feature may resolve them without weakening the gate.
-    multi = index is not None and index + 1 < len(grid) and any(
-        role(c) == "result" for c in grid[index + 1])
-    if index is not None:
-        # A worksheet can contain several differently arranged tables. Never
-        # apply the first result header to a later specification/control block.
-        multi |= any(header_index([row]) == 0 and [role(c) for c in row] != [role(c) for c in chosen]
-                     for row in grid[index + 1:])
+    blocks = _header_blocks(grid, -1 if external else index, chosen if external else None)
     table = {"source": source, "page": page, "sheet": sheet, "bbox": bbox,
              "header": chosen, "header_row": -1 if external else index,
              "rows": grid, "ambiguous_cells": [list(c) for c in ambiguous_cells],
-             "ambiguous_header": bool(multi or any(c is None for c in chosen)), "truncated": truncated}
+             "header_blocks": blocks,
+             "ambiguous_header": any(b["ambiguous_header"] for b in blocks), "truncated": truncated}
     tables.append(table)
     if truncated:
         fields["_tables_truncated"] = True

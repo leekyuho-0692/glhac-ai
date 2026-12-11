@@ -91,7 +91,10 @@ def _parse_cell(key, raw, unit):
 
 def _cell(key, table, r, c, a):
     """Re-read roles, units and value from the persisted grid, never cached claims."""
-    header, rows = table.get("header", []), table.get("rows", [])
+    block = tables.header_at(table, r)
+    if block is None:
+        return None
+    header, rows = block["header"], table.get("rows", [])
     try:
         row, label, raw = rows[r], rows[r][a], rows[r][c]
     except (IndexError, TypeError):
@@ -106,11 +109,11 @@ def _cell(key, table, r, c, a):
     start, end = (0, len(row)) if len(analytes) <= 1 else (
         a, next((i for i in analytes if i > a), len(row)))
     merged = {tuple(cell) for cell in table.get("ambiguous_cells", [])}
-    header_row = table.get("header_row")
-    bad = (table.get("truncated") or table.get("ambiguous_header") or header_row is None
-           or r <= header_row or len(header) != len(row) or a not in analytes or not start <= c < end
+    header_row, header_end = block["header_row"], block["header_end"]
+    bad = (table.get("truncated") or table.get("ambiguous_header") or block.get("ambiguous_header") or header_row is None
+           or r <= header_end or len(header) != len(row) or a not in analytes or not start <= c < end
            or (r, c) in merged or (r, a) in merged
-           or any((header_row, i) in merged for i in range(len(header))) or len(_keys(label)) != 1)
+           or any(header_row <= mr <= header_end for mr, mc in merged) or len(_keys(label)) != 1)
     if key == "pork_dna":
         from . import intake
         # A combined species label cannot attribute one result to pork alone.
@@ -120,7 +123,7 @@ def _cell(key, table, r, c, a):
     # Row labels identify controls; a positive control below/above the sample
     # is evidence, but cannot establish the sample's outcome.
     if any(re.search(tables._LABELS["control"], str(cell or ""), re.I)
-           for i, cell in enumerate(row) if i >= len(roles) or roles[i] in ("analyte", "unknown")):
+           for cell in row):
         role = "control"
     units = _unit(raw)
     if c < len(header):
@@ -146,13 +149,16 @@ def observations(fields):
     for t, table in enumerate(fields.get("_tables", [])):
         if table.get("source") not in ("pdf", "xlsx", "docx"):
             continue
-        roles = [tables.role(h) for h in table.get("header", [])]
         previous_labels = {}
         for r, row in enumerate(table.get("rows", [])):
-            if table.get("header_row") is not None and r <= table["header_row"]:
+            block = tables.header_at(table, r)
+            if block is None or (block["header_row"] is not None and r <= block["header_row"]
+                                 and not any(_keys(label) for label in row)):
+                previous_labels = {}
                 continue
+            roles = [tables.role(h) for h in block["header"]]
             analytes = [a for a, label in enumerate(row) if _keys(label) and (
-                a >= len(roles) or roles[a] in ("analyte", "unknown"))]
+                block.get("ambiguous_header") or a >= len(roles) or roles[a] in ("analyte", "unknown"))]
             for a, keys in previous_labels.items():
                 if a >= len(row) or row[a] is not None:
                     continue
@@ -169,7 +175,8 @@ def observations(fields):
             for a in analytes:
                 for key in _keys(row[a]):
                     for c, raw in enumerate(row):
-                        if c == a or not raw or (c < len(roles) and roles[c] in ("analyte", "unit")):
+                        if c == a or not raw or (not block.get("ambiguous_header") and
+                                               c < len(roles) and roles[c] in ("analyte", "unit")):
                             continue
                         if not re.search(r"\d|不|불|검출|음성|양성|ND\b|detect|posit|negat|terdeteksi|^\s*[-+]\s*$", raw, re.I):
                             continue
@@ -187,18 +194,22 @@ def _report(document, table=None):
     if re.search(r"품목\s*제조\s*보고서", filename):
         return False
     report = bool(context._REPORT.search(filename) and not context._SDS.search(filename))
-    if table and table.get("page"):
-        pages = text.split("\f")
-        if len(pages) >= table["page"]:
-            text = pages[table["page"] - 1]
-    headings = [line for line in text.splitlines() if line.strip()][:20]
-    if any(context._heading(context._SDS, line) for line in headings):
-        return False  # mixed/unresolved page boundaries require review
-    for line in headings:
-        if context._heading(context._SDS, line):
-            report = False
-        elif context._heading(context._REPORT, line):
-            report = not bool(re.search(r"품목\s*제조\s*보고서", line))
+    pages = text.split("\f")
+    page = table.get("page") if table else None
+    if page:
+        if type(page) is not int or not 1 <= page <= len(pages):
+            # Missing page boundaries cannot disprove an earlier SDS heading.
+            return False if context._SDS.search(text) else report
+        pages = pages[:page]
+    for number, content in enumerate(pages):
+        headings = [line for line in content.splitlines() if line.strip()][:20]
+        if number == len(pages) - 1 and any(context._heading(context._SDS, line) for line in headings):
+            return False  # mixed/unresolved headings on the table's page
+        for line in headings:
+            if context._heading(context._SDS, line):
+                report = False
+            elif context._heading(context._REPORT, line):
+                report = not bool(re.search(r"품목\s*제조\s*보고서", line))
     return report
 
 
@@ -268,8 +279,9 @@ def field_observations(fields):
 def _pack(fields, group):
     values, metas = {}, {}
     for key, items in group.items():
-        # Native results lead the display; every other observation remains below.
-        representative = max(items, key=lambda v: (v.get("origin") == "table" and v.get("column_role") == "result",
+        # Prefer a numeric observation before an unparsed native result cell.
+        representative = max(items, key=lambda v: (isinstance(v.get("value"), (int, float)),
+            v.get("origin") == "table" and v.get("column_role") == "result",
             v.get("value") if isinstance(v.get("value"), (int, float)) else float('-inf')))
         values[key] = representative.get("value")
         metas[key] = {**{k: v for k, v in representative.items() if k != "value"}, "observations": items}
@@ -303,7 +315,12 @@ def collect(fields, text, doc_type="coa_msds", filename=""):
     # A regex that cannot parse a labelled result still leaves the source line
     # for review, including ND notes, controls and unknown/misaligned tables.
     for number, line in enumerate(lines, 1):
-        for key in _keys(line):
+        keys = _keys(line)
+        # C① masks the concentration in the main parser. The edition must
+        # still retain an analyte followed by a wrapped medium as review.
+        if keys and number < len(lines) and intake._mask_test_media(lines[number]) != lines[number]:
+            line = line + "\n" + lines[number]
+        for key in keys:
             if (not re.search(r"\d|ND\b|검출|음성|양성|detect|posit|negat|terdeteksi|[|:]\s*[-+]", line, re.I)
                     or any(item.get("evidence") == line.strip() or item.get("evidence") == line
                            for item in group.get(key, []))):

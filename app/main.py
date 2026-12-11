@@ -7103,7 +7103,7 @@ def list_measurements(case_id: str, user=Depends(auth.get_current_user), db: Ses
                     "param_ko": crit.get("ko", r.param_key), "value": r.value, "unit": r.unit or crit.get("unit"),
                     "threshold": crit.get("max"), "basis": crit.get("basis"), "verdict": r.verdict,
                     "method": r.method, "lab_name": r.lab_name, "tested_at": r.tested_at,
-                    "document_id": r.document_id, "note": r.note})
+                    "document_id": r.document_id, "note": _measurement_visible_note(r.note, user["role"])})
     return {"items": out, "count": len(out),
             "fail_count": sum(1 for r in rows if _measurement_verdict(r) == "fail"),
             "review_count": sum(1 for r in rows if _measurement_verdict(r) == "review"),
@@ -10274,13 +10274,61 @@ def _document_file_size(d):
     return len(value) * 3 // 4 - (len(value) - len(value.rstrip("=")))
 
 
+# Measurement metadata emitted by 1c99df6. Keep this allowlist independent of
+# new staff-only evidence/state keys added to stored observations.
+_APPLICANT_MEASUREMENT_META = frozenset({
+    "unit", "source_unit", "qualifier", "lod", "lower", "upper", "raw", "reason", "column", "line",
+})
+
+
+def _applicant_measurement_meta(meta, *, observation=False):
+    if not isinstance(meta, dict):
+        return {}
+    allowed = _APPLICANT_MEASUREMENT_META | ({"value"} if observation else set())
+    visible = {k: v for k, v in meta.items() if k in allowed and not isinstance(v, (dict, list, tuple))}
+    if isinstance(meta.get("observations"), (list, tuple)):
+        visible["observations"] = [_applicant_measurement_meta(v, observation=True)
+                                   for v in meta["observations"] if isinstance(v, dict)]
+    return visible
+
+
+def _measurement_visible_note(note, role):
+    import json
+    if role in STAFF_ROLES or not note:
+        return note
+    try:
+        parsed = json.loads(note)
+    except (TypeError, ValueError):
+        return note
+    visible = _document_visible_fields(parsed, role)
+    return note if visible == parsed else json.dumps(visible, ensure_ascii=False)
+
+
 def _document_visible_fields(fields, role):
     """문서 응답 전체에 공통 적용한다. 중첩 verify·이력·추출 결과도 같은 역할 정책."""
     if isinstance(fields, dict):
-        return {k: _document_visible_fields(v, role) for k, v in fields.items()
-                if k != "_upload_id" and (role in STAFF_ROLES or k not in (
-                    "advisory", "_analysis", "_measurement_excluded", "measurement_excluded",
-                    "_measurement_context_exclusions", "_tables", "_tables_truncated", "_tables_error"))}
+        visible = {}
+        for k, v in fields.items():
+            if k == "_upload_id":
+                continue
+            if role not in STAFF_ROLES:
+                if isinstance(k, str) and k.startswith("_tables") or k in (
+                        "advisory", "_analysis", "_measurement_excluded", "measurement_excluded",
+                        "_measurement_context_exclusions"):
+                    continue
+                if k == "measurements_meta":
+                    visible[k] = {key: _applicant_measurement_meta(meta) for key, meta in v.items()
+                                  if not isinstance(key, str) or not key.startswith("_tables")} if isinstance(v, dict) else {}
+                    continue
+                if k == "measurement_meta":
+                    visible[k] = _applicant_measurement_meta(v)
+                    continue
+                if k == "observations" and isinstance(v, (list, tuple)):
+                    visible[k] = [_applicant_measurement_meta(item, observation=True)
+                                  for item in v if isinstance(item, dict)]
+                    continue
+            visible[k] = _document_visible_fields(v, role)
+        return visible
     if isinstance(fields, (list, tuple)):
         return [_document_visible_fields(v, role) for v in fields]
     return fields
