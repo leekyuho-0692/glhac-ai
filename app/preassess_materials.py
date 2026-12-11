@@ -89,14 +89,20 @@ def source_group(doc):
             section_one, re.I))
     strong = (r"제조\s*관련\s*물질|살충|방역|시설관리|유한락스|퐁퐁|latex|구서제|insecticide|rodenticide|"
               r"pest[_ -]|pesticide(?![\s_-]+residue)|윤활|lubricant|machinery|facility chemical")
-    weak = r"세정|세척|소독|살균제|disinfectant|cleaning|cleaner|detergent"
+    # Names/filenames need the chemical noun ("CIP세척제", "시설소독제", "소독약품");
+    # "세척사과" or "세척 후 가열" are foods and directions. An SDS section-1
+    # use statement may state the purpose generically ("Recommended use: cleaning").
+    weak_noun = (r"세정제|세척제|소독제|소독약|살균제|세제|detergent|disinfectant|saniti[sz]er|"
+                 r"cleaner|cleaning\s+agent|cleaning\s+chemical")
+    weak_use = weak_noun + r"|세정|세척|소독|살균|cleaning|disinfection|sanitation"
     # A test report's title may name the residues it tested ("잔류 살충제 시험성적서").
     residue = r"잔류\s*(?:살충제|농약|방역제)|pesticides?[\s_-]+residues?|residues?\s+of\s+pesticides?"
     strip = lambda value: re.sub(residue, " ", value, flags=re.I)
     context, named, use = strip(context), strip(named), strip(use)
     # Personal-care and cosmetic products (피부/구강 세정제, 손소독제, 샴푸 …) are
     # halal-assessed products even when submitted with an SDS.
-    personal_care = re.search(r"피부|구강|외음부|바디|얼굴|페이셜|헤어|두피|샴푸|클렌징|클렌저|폼\s*클렌|가글|치약|"
+    personal_care = re.search(r"피부|구강|외음부|여성|청결제|인체|바디|얼굴|페이셜|헤어|두피|샴푸|클렌징|클렌저|폼\s*클렌|가글|치약|"
+                              r"feminine|intimate|personal\s*care|"
                               r"손\s*(?:소독|세정)|hand\s*(?:saniti[sz]er|wash|soap)|\bskin\b|\boral\b|mouth\s*wash|"
                               r"facial|body\s*wash|\bhair\b|shampoo|cosmetic|화장품",
                               " ".join([context, named, use]), re.I)
@@ -104,7 +110,8 @@ def source_group(doc):
             # Filename/folder/explicit fields ("소독약품.pdf", "세정제/") are the
             # uploader's own label; body text counts only for an SDS.
             or (not report and not personal_care
-                and re.search(weak, " ".join([context] + ([named, use] if sds else [])), re.I))):
+                and (re.search(weak_noun, " ".join([context] + ([named] if sds else [])), re.I)
+                     or (sds and re.search(weak_use, use, re.I))))):
         return "processing_aid", "manufacturing_document"
     context += " " + named
     if re.search(r"포장|packaging|lid\s*paper|al\s*foil|실린지|syringe|pvdc\s*film", context, re.I):

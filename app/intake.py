@@ -2547,6 +2547,16 @@ def _cells(line):
     return [cell.strip() for cell in re.split(r"[|\t]", line)]
 
 
+def _label_cell(cells):
+    """Index of a row's label cell: skips markdown edge cells and a number column."""
+    for index, cell in enumerate(cells):
+        text = cell.strip()
+        if not text or re.fullmatch(r"(?:no\.?|번호|#|순번|\d+[.)]?)", text, re.I):
+            continue
+        return index
+    return None
+
+
 def _cell_index(row, offset):
     """Column index of a character offset inside a table row."""
     return len(re.findall(r"[|\t]", row[:offset]))
@@ -2583,7 +2593,12 @@ def _table_units(text, row_start, row_end):
         header = _cells(line)
         if len(header) != len(cells):
             return {}  # another table or prose: no header for this row
-        if not _TABLE_HEADER.search(line) or re.search(r"\d", re.sub(_QUANT_UNIT, "", line, flags=re.I)):
+        # A header names columns ("시료 1 (ppb)", "기준 (1.0 ppm 이하)" may hold
+        # digits); a data row has a bare value or result word in some cell.
+        data_like = any(re.fullmatch(r"(?:[<>≤≥]=?\s*)?" + _QUANT_NUMBER + r"\s*(?:" + _QUANT_UNIT + r")?|" +
+                                     _QUANT_ND + r"|불검출|검출|음성|양성|적합|부적합|negative|positive|"
+                                     r"detected|pass|fail", cell, re.I) for cell in header if cell)
+        if not _TABLE_HEADER.search(line) or data_like:
             continue  # a sibling data row; keep looking upward
         by_column = {}
         for column, cell in enumerate(header):
@@ -2635,20 +2650,24 @@ def measurement_in_source(key, observation, text):
                 cells = re.split(r"[|;\t]", line)
                 if len(cells) != own_cells:
                     break
-                first = cells[0].strip()
-                if (_TABLE_HEADER.search(first) and not _CONTROL.search(first)
-                        and any(_CONTROL.search(cell) for cell in cells[1:])):
+                label = _label_cell(cells)
+                if (label is not None and _TABLE_HEADER.search(cells[label]) and not _CONTROL.search(cells[label])
+                        and any(_CONTROL.search(cell) for cell in cells[label + 1:])):
                     header = cells
                     break
                 # otherwise a sibling target row or a control row: keep looking up
             relevant = []
             for index, row in enumerate(rows):
+                if re.fullmatch(r"[\s|:+=_-]+", row):
+                    continue  # markdown separator row
+                bare = re.sub(r"^[\s|]+", "", row)  # markdown rows start with "|"
                 if index and re.search(r"[:|]", row) and not (
-                        _SAMPLE_LINE.search(row) or _RESULT_LINE.match(row) or _RESULT_LABEL.match(row)
-                        or _CONTROL.search(row) or re.match(r"시험방법|method", row, re.I)):
+                        _SAMPLE_LINE.search(bare) or _RESULT_LINE.match(bare) or _RESULT_LABEL.match(bare)
+                        or _CONTROL.search(row) or re.match(r"시험방법|method", bare, re.I)):
                     break
                 cells = re.split(r"[|;\t]", row)
-                if index and _CONTROL.search(cells[0]):
+                label = _label_cell(cells)
+                if index and label is not None and _CONTROL.search(cells[label]):
                     continue  # a control row below the analyte ("양성대조군 | 검출")
                 control_columns = ({column for column, cell in enumerate(header) if _CONTROL.search(cell)}
                                    if len(header) == len(cells) else set())
@@ -2657,6 +2676,20 @@ def measurement_in_source(key, observation, text):
             words = _pork_result_words("\n".join(relevant))
             if (values[0] == 1 and 1.0 in words) or (values[0] == 0 and words == {0.0}):
                 return True
+            # A numeric result may follow the analyte in its own row ("Porcine DNA |
+            # PCR | 1.0"); a row number before it ("1 | Porcine DNA | ...") or a
+            # number elsewhere in the window is never the result.
+            own_row = text[row_start:row_end]
+            name_cell = _cell_index(own_row, name.start() - row_start)
+            if re.search(r"[|;\t]", own_row):
+                after = [cell for column, cell in enumerate(re.split(r"[|;\t]", own_row)) if column > name_cell]
+            else:
+                after = [text[name.end():row_end]]  # "Porcine DNA: 1.0"
+            own = [float(m[0].replace(",", ".")) for cell in after
+                   for m in re.finditer(r"(?<![\w.])" + _QUANT_NUMBER + r"(?![\w.])", cell)]
+            if any(math.isclose(float(values[0]), number) for number in own):
+                return True
+            continue
         found = []
         for token in re.finditer(r"(?<![\w.])(" + _QUANT_NUMBER + r")\s*(" + _QUANT_UNIT + r")?(?![\w.])", context, re.I):
             number = float(token[1].replace(",", "."))
@@ -2672,7 +2705,8 @@ def measurement_in_source(key, observation, text):
                 column_unit = row_units.get(column)
                 if column_unit:
                     found.append(number * _quant_factor(key, column_unit))
-                continue  # a unit-less cell of a table with units is not a raw value
+                    continue  # a cell with a column unit is grounded only after conversion
+                # a column without a unit ("기준 (%) | 시험결과") keeps its printed value
             elif key != "pork_dna" and not in_row and table_row:
                 continue  # another table row's bare number belongs to that row
             found.append(number)

@@ -920,3 +920,49 @@ def test_sds_returns_after_stray_report_heading():
 ])
 def test_personal_care_vs_facility_chemicals(case, name, text, expected):
     assert pm.source_group(doc(case, text, {}, name=name))[0] == expected
+
+
+# ── Gemini 5차 검수 지적 고정 ─────────────────────────────────────────────
+@pytest.mark.parametrize('heading', ['2. 유해중금속 시험결과', '3. 유해물질 분석', '8. 노출 시험'])
+def test_report_section_titles_do_not_return_to_sds(heading):
+    from app import measurement_context as mc
+    text = 'Certificate of Analysis\n' + heading + '\nEthanol: 2.5%\n'
+    row = next(r for r in mc.lines(text, filename='coa.pdf') if 'Ethanol' in r['evidence'])
+    assert row['reason'] is None and row['test_result']
+
+
+@pytest.mark.parametrize('heading', ['4. 응급조치 요령', '11. 독성에 관한 정보', '11. Toxicological information',
+                                     '2. 유해성·위험성'])
+def test_real_sds_titles_return_to_sds(heading):
+    from app import measurement_context as mc
+    assert mc._sds_only_section(heading)
+
+
+@pytest.mark.parametrize('key,observation,text,grounded', [
+    ('ethanol_pct', {'value': 2.5}, '시험항목 | 기준 (%) | 시험결과\n에탄올 | 0.5 | 2.5', True),
+    ('lead_ppm', {'value': 0.05}, '시험항목 | 시료 1 (ppb)\n납 | 50', True),
+    ('lead_ppm', {'value': 50.0}, '시험항목 | 시료 1 (ppb)\n납 | 50', False),
+    ('lead_ppm', {'value': 0.05}, '시험항목 | 기준 (1.0 ppm 이하) | 결과 (ppb)\n납 | 1.0 | 50', True),
+])
+def test_partial_and_numbered_header_units(key, observation, text, grounded):
+    assert intake.measurement_in_source(key, observation, text) is grounded
+
+
+@pytest.mark.parametrize('text,value,grounded', [
+    ('| 시험항목 | 시료 | 양성대조군 |\n|---|---|---|\n| Porcine DNA | 불검출 | 검출 |', 0, True),
+    ('| 시험항목 | 시료 | 양성대조군 |\n|---|---|---|\n| Porcine DNA | 불검출 | 검출 |', 1, False),
+    ('번호 | 시험항목 | 시료 | 양성대조군\n1 | Porcine DNA | 불검출 | 검출', 0, True),
+    ('No. | Target | Sample | Positive control\n1 | Porcine DNA | Not detected | Detected', 1, False),
+    ('| 구분 | Porcine DNA |\n|---|---|\n| 시료 | 검출 |', 1, True),
+])
+def test_markdown_and_numbered_pcr_tables(text, value, grounded):
+    assert intake.measurement_in_source('pork_dna', {'value': value}, text) is grounded
+
+
+@pytest.mark.parametrize('name,text,expected', [
+    ('세척사과_규격서.pdf', '', 'product'),
+    ('여성세정제_MSDS.pdf', 'Safety Data Sheet', 'product'),
+    ('CIP세척제.pdf', '', 'processing_aid'),
+])
+def test_food_and_intimate_care_names(case, name, text, expected):
+    assert pm.source_group(doc(case, text, {}, name=name))[0] == expected

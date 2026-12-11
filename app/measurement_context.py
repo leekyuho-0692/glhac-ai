@@ -24,11 +24,28 @@ _TITLE_STOP = re.compile(r"참조|참고|근거|보유|별도|제출|첨부|동�
                          r"\baccording\b|\bper\b|\bavailable\b|\brequest\b|\battached\b|\benclosed\b|"
                          r"\bOECD\b|\bno\.?\s*[:：]?\s*\w", re.I)
 _ATTACHMENT = re.compile(r"^(?:첨부|별첨|부속|attachment|appendix|annex)\s*\d+\s*[.)．:-]?\s*", re.I)
-# Section titles that exist only in an SDS: seeing one returns to SDS context.
-_SDS_ONLY_SECTION = re.compile(
-    r"^\s*(?:section\s*)?(?:[2-9]|1[0-6])\s*[.:)．-]?\s*(?:유해|응급|폭발|화재|소화|누출|취급|노출|독성|생태|폐기|운송|법적|"
-    r"hazards?\s+identification|first[- ]aid|fire[- ]?fighting|accidental|handling|exposure|toxicolog|ecolog|"
-    r"disposal|transport|regulatory)", re.I)
+# Section titles that exist only in an SDS (GHS number + its standard title),
+# e.g. "4. 응급조치 요령", "11. Toxicological information". A test report's
+# "2. 유해중금속 시험결과" is not one: the number must match the GHS title.
+_SDS_ONLY_TITLES = {
+    2: r"유해\s*(?:성|·|ㆍ|\s)*\s*위험성|hazards?\s+identification",
+    4: r"응급\s*조치|first[- ]aid\s+measures",
+    5: r"폭발\s*[·ㆍ/,]?\s*화재|화재\s*시\s*대처|fire[- ]?fighting\s+measures",
+    6: r"누출\s*사고|accidental\s+release",
+    7: r"취급\s*(?:및|과)\s*저장|handling\s+and\s+storage",
+    8: r"노출\s*방지|exposure\s+controls",
+    11: r"독성\s*에\s*관한|toxicological\s+information",
+    12: r"환경\s*에\s*미치는|ecological\s+information",
+    13: r"폐기\s*시|disposal\s+considerations",
+    14: r"운송\s*에\s*필요한|transport\s+information",
+    15: r"법적\s*규제|regulatory\s+information",
+}
+
+
+def _sds_only_section(line):
+    match = re.match(r"^\s*(?:section\s*)?(1[0-6]|[2-9])\s*[.:)．-]?\s*(.*)$", line, re.I)
+    title = _SDS_ONLY_TITLES.get(int(match[1])) if match else None
+    return bool(title and re.match(r"(?:" + title + r")", match[2].strip(), re.I))
 
 
 def _heading(regex, line):
@@ -79,7 +96,7 @@ def lines(text, doc_type="coa_msds", filename="", fields=None):
             sds, report, section = False, True, None
         if match := _SECTION.match(line):
             section = int(match[1])
-            if report and _SDS_ONLY_SECTION.match(line):
+            if report and _sds_only_section(line):
                 sds, report = True, False  # an SDS continues after a stray report mention
         reason = None
         toxic = (lambda text: bool(_TOXIC.search(text) or _ECO.search(text)))
