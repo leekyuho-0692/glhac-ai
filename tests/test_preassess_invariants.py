@@ -760,3 +760,21 @@ def test_pdf_external_headers_are_never_strong(monkeypatch, grid, header):
     result, doc, rows = draft(fields, text)
     assert result["recommendation"] != "reject"
     assert all(not evidence.strong_evidence(row, doc) for row in rows)
+
+
+def test_every_suspected_halal_fail_is_a_priority_ground(case, monkeypatch):
+    """Gemini 최종 검수: 대표값 하나가 아니라 모든 기준 초과 행이 우선 근거로 보여야 한다."""
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    db, c = case
+    docs = []
+    for name, value in (("A_CoA.xlsx", 0.1), ("B_CoA.xlsx", 2.0), ("C_CoA.xlsx", 3.0)):
+        d = models.DocumentAsset(case_id=c.case_id, filename=name, doc_type="coa_msds", confidence=.99,
+                                 text_full=f"Certificate of Analysis\nEthanol: {value}%", fields={})
+        db.add(d); db.flush(); docs.append(d)
+        db.add(models.MaterialMeasurement(case_id=c.case_id, document_id=d.document_id, param_key="ethanol_pct",
+                                          value=value, verdict="review", recorded_by="ai"))
+    db.commit()
+    drafted = pe._build_draft(db, c, docs)
+    flagged = {g["filename"] for g in drafted["grounds"] if g["code"] == "HALAL_MEASUREMENT_SUSPECTED_FAIL"}
+    assert flagged == {"B_CoA.xlsx", "C_CoA.xlsx"}
+    assert drafted["recommendation"] == "supplement"

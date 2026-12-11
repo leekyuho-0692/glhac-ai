@@ -406,7 +406,11 @@ def _edition_measurements(db, case_id, docs):
     document_ids = {did for d in docs for did in [d.document_id, *(d.fields or {}).get("_duplicate_document_ids", [])]}
     measurements = {}
     def rank(row):
-        return (_m._QUANT_RANK[_edition_measurement_verdict(db, row)], row.value if row.value is not None else float('-inf'))
+        # Verdicts are all "review" in the edition; a suspected fail must still
+        # be the representative, then the larger value.
+        return (measurement_evidence.numeric_verdict(row) == "fail",
+                _m._QUANT_RANK[_edition_measurement_verdict(db, row)],
+                row.value if row.value is not None else float('-inf'))
     for row in db.query(_m.models.MaterialMeasurement).filter_by(case_id=case_id):
         if row.param_key not in _m.QUANT_CRITERIA or (row.document_id and row.document_id not in document_ids):
             continue
@@ -617,8 +621,15 @@ def _build_draft(db, c, docs, *, sources=None):
     quant = max((_edition_measurement_verdict(db, r) for r in measurements.values()), key=_m._QUANT_RANK.get, default="unknown")
     # 측정값으로는 부적합을 자동 확정하지 않는다(사용자 결정 2026-12-11). 수치상 할랄
     # 기준 초과 의심은 맨 앞 근거로 드러내고, 확정은 담당자가 한다.
-    suspected = [(key, row) for key, row in measurements.items()
-                 if key in halal_parameters and measurement_evidence.numeric_verdict(row) == "fail"]
+    # Every stored row, not only the per-parameter representative: several
+    # certificates or materials may each exceed a halal limit.
+    document_ids = {did for d in docs for did in [d.document_id, *(d.fields or {}).get("_duplicate_document_ids", [])]}
+    suspected = [(row.param_key, row) for row in sorted(
+                     db.query(_m.models.MaterialMeasurement).filter_by(case_id=c.case_id),
+                     key=lambda r: str(r.measurement_id or ""))
+                 if row.param_key in halal_parameters
+                 and (not row.document_id or row.document_id in document_ids)
+                 and measurement_evidence.numeric_verdict(row) == "fail"]
     for key, row in suspected:
         doc = next((d for d in docs if d.document_id == row.document_id), None)
         source = _measurement_source(db, row)
