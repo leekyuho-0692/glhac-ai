@@ -368,9 +368,12 @@ def _unique_documents(docs):
             did for d in copies for did in [d.document_id, *(d.fields or {}).get("_duplicate_document_ids", [])]))
         fields["_source_groups"] = list(dict.fromkeys(group for d in copies
             for group in (d.fields or {}).get("_source_groups", [preassess_materials.source_group(d)[0]])))
-        merged = SimpleNamespace(**{k: getattr(representative, k) for k in _m.models.DocumentAsset.__table__.columns.keys()})
-        merged.fields = fields
-        merged.text_full = "\n".join(dict.fromkeys(d.text_full or d.text_excerpt or "" for d in ordered))
+        # A detached, read-only view for draft/intake computation; never persisted.
+        merged = SimpleNamespace(**{**{k: getattr(representative, k)
+                                       for k in _m.models.DocumentAsset.__table__.columns.keys()},
+                                    "fields": fields,
+                                    "text_full": "\n".join(dict.fromkeys(
+                                        d.text_full or d.text_excerpt or "" for d in ordered))})
         unique.append(merged)
     return unique, duplicates
 

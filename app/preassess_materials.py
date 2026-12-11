@@ -61,19 +61,43 @@ def source_group(doc):
     body = doc.text_full or doc.text_excerpt or ""
     # Titles/product labels and section 1 uses describe the material's purpose.
     # Pesticide residues anywhere else in a CoA are test results, not its use.
-    context += " " + " ".join(str(fields.get(k) or "") for k in ("title", "product_name"))
-    title = next((line for line in body.splitlines() if line.strip()), "")
+    named = " ".join(str(fields.get(k) or "") for k in ("title", "product_name"))
+    head = [line for line in body.splitlines() if line.strip()][:20]
+    title = head[0] if head else ""
     if not re.search(r"residue|시험항목|\bND\b|[:|]", title, re.I):
-        context += " " + title
-    section_one = re.split(r"(?m)^\s*(?:section\s*)?(?:[2-9]|1[0-6])\s*[.)．:-]\s*", body, maxsplit=1, flags=re.I)[0]
-    context += " " + " ".join(re.findall(
-        r"(?:recommended\s*use|identified\s*use|권고\s*용도|제품의\s*용도|용도|제품명|product\s*name)"
-        r"\s*(?:\(\s*(?:recommended\s*use|권고\s*용도|용도)\s*\))?\s*[)）]?\s*[:：]\s*([^\n]+)",
-        section_one, re.I))
-    if re.search(r"제조\s*관련\s*물질|세정|세척|살충|방역|시설관리|유한락스|퐁퐁|latex|"
-                 r"소독|살균제|구서제|insecticide|rodenticide|disinfectant|pest[_ -]|pesticide(?![\s_-]+residue)|"
-                 r"윤활|cleaning|cleaner|lubricant|machinery|facility chemical", context, re.I):
+        named += " " + title
+    # Facility chemicals are submitted as safety data sheets. Generic words such
+    # as 세척/세정/소독 also name foods ("세척사과"), directions ("세척 후 가열")
+    # and halal-relevant cosmetics ("피부 세정제"), so they count only for an
+    # SDS that is not a test report, and only from its section-1 use.
+    sds = bool(re.search(r"(?<![a-z])M?SDS(?![a-z])|safety\s+data\s+sheet|물질\s*안전\s*보건\s*자료",
+                         " ".join([context, named] + head[:5]), re.I) or
+               # GHS section 1 heading ("1. Identification", "1. 화학제품과 회사에 관한 정보").
+               any(re.match(r"\s*(?:section\s*)?1\s*[.:)．-]?\s*(?:identification|product\s+and\s+company|"
+                            r"화학\s*제품과|제품\s*및\s*회사)", line, re.I) for line in head))
+    report = bool(re.search(r"(?<![a-z])CoA(?![a-z])|certificate\s+of\s+analysis|(?:test|analytical|analysis)\s+report|"
+                            r"시험\s*성적서|분석\s*성적서|품목\s*제조\s*보고서", " ".join([context, named] + head[:5]), re.I))
+    use = ""
+    if sds and not report:
+        parts = re.split(r"(?m)^\s*(?:section\s*)?(?:[2-9]|1[0-6])\s*[.)．:-]\s*", body, maxsplit=1, flags=re.I)
+        section_one = parts[0] if len(parts) > 1 else "\n".join(head)
+        use = " ".join(re.findall(
+            r"(?:recommended\s*use|identified\s*use|권고\s*용도|제품의\s*용도|용도)"
+            r"\s*(?:\(\s*(?:recommended\s*use|권고\s*용도|용도)\s*\))?\s*[)）]?\s*[:：]\s*([^\n]+)",
+            section_one, re.I))
+    strong = (r"제조\s*관련\s*물질|살충|방역|시설관리|유한락스|퐁퐁|latex|구서제|insecticide|rodenticide|"
+              r"pest[_ -]|pesticide(?![\s_-]+residue)|윤활|lubricant|machinery|facility chemical")
+    weak = r"세정|세척|소독|살균제|disinfectant|cleaning|cleaner|detergent"
+    # A test report's title may name the residues it tested ("잔류 살충제 시험성적서").
+    residue = r"잔류\s*(?:살충제|농약|방역제)|pesticides?[\s_-]+residues?|residues?\s+of\s+pesticides?"
+    strip = lambda value: re.sub(residue, " ", value, flags=re.I)
+    context, named, use = strip(context), strip(named), strip(use)
+    if (re.search(strong, " ".join([context, use] + ([] if report else [named])), re.I)
+            # Filename/folder/explicit fields ("소독약품.pdf", "세정제/") are the
+            # uploader's own label; body text counts only for an SDS.
+            or (not report and re.search(weak, " ".join([context] + ([named, use] if sds else [])), re.I))):
         return "processing_aid", "manufacturing_document"
+    context += " " + named
     if re.search(r"포장|packaging|lid\s*paper|al\s*foil|실린지|syringe|pvdc\s*film", context, re.I):
         return "packaging", "packaging_document"
     return "product", "material_document"

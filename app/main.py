@@ -6963,7 +6963,8 @@ def _apply_document_measurements(db, c, doc):
     if excluded:
         fields[context.EXCLUSIONS] = excluded
     if fields != (doc.fields or {}):
-        doc.fields = fields
+        write_document_fields(db, doc, base_fields=document_snapshot(doc), new_fields=fields,
+                              source="measurement_context")
     db.flush()
     measurements = dict(fields.get("measurements") or {})
     unclear = measurements.pop("pork_dna_unclear", False)
@@ -7067,7 +7068,10 @@ def _apply_document_measurements(db, c, doc):
             if row.verdict != "fail":
                 row.verdict = "review"
     if corrected:
-        doc.fields = {**fields, "measurements": corrected_values, "measurements_meta": corrected_meta}
+        write_document_fields(db, doc, base_fields=document_snapshot(doc),
+                              new_fields={**fields, "measurements": corrected_values,
+                                          "measurements_meta": corrected_meta},
+                              source="measurement_grounding")
     db.flush()
     return count
 

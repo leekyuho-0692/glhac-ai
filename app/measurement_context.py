@@ -10,8 +10,22 @@ _SECTION = re.compile(
     r"^\s*(?:section\s*)?(1[0-6]|[1-9])\s*[.:)．-]?\s*(?:화학|유해|구성|응급|폭발|화재|소화|누출|"
     r"취급|노출|물리|안정|독성|환경|생태|폐기|운송|법적|그\s*밖|chemical|product|identification|hazard|"
     r"composition|first|fire|accidental|handling|exposure|physical|stability|toxic|ecolog|disposal|transport|regulat|other)", re.I)
-_TOXIC = re.compile(r"\b(?:TWA|STEL|[LE]C\s*50|LD\s*50|BOD\s*\d*|COD)\b|노출\s*기준|독성|"
+_TOXIC = re.compile(r"\b(?:TWA|STEL|[LE]C\s*50|LD\s*50)\b|노출\s*기준|독성|"
                     r"\b(?:toxicity|toxicological|exposure\s+limits?)\b", re.I)
+# BOD/COD are also ordinary water-test parameters (and "cod" is a fish), so they
+# are matched in upper case only and never inside a declared test report.
+_ECO = re.compile(r"\b(?:BOD\s*\d*|COD)\b")
+# A document-type switch inside a combined PDF must be a heading, not a
+# reference such as "분석성적서 참조", "See SDS" or "Source: OECD test report".
+_TITLE_STOP = re.compile(r"참조|참고|근거|첨부|기준|\bsee\b|\brefer|\bsource\b|\battached\b|\baccording\b|\bper\b", re.I)
+
+
+def _heading(regex, line):
+    stripped = line.strip()
+    if not stripped or len(stripped) > 60 or _TITLE_STOP.search(stripped):
+        return False
+    match = regex.search(stripped)
+    return bool(match and match.start() <= 6)
 _COMPOSITION = re.compile(r"성분|함량|농도|composition|ingredients?|concentration|content|%|ppm|mg\s*/\s*(?:kg|l)", re.I)
 REASONS = {"msds_toxic_exposure": "MSDS 독성/노출 문맥",
            "msds_composition": "MSDS 구성성분 문맥",
@@ -38,20 +52,23 @@ def lines(text, doc_type="coa_msds", filename="", fields=None):
     section, result, previous = None, [], ""
     for number, line in enumerate(text.splitlines(keepends=True), 1):
         # A combined PDF may contain a real CoA after an SDS (or vice versa).
-        if _SDS.search(line) and len(line.strip()) < 160:
+        if _heading(_SDS, line):
             sds, report, section = True, False, None
-        elif _REPORT.search(line) and len(line.strip()) < 160:
+        elif _heading(_REPORT, line):
             sds, report, section = False, True, None
         if match := _SECTION.match(line):
             section = int(match[1])
         reason = None
-        continuation = bool(_TOXIC.search(previous) and (line.lstrip().startswith('(') or
+        toxic = (lambda text: bool(_TOXIC.search(text) or _ECO.search(text)))
+        continuation = bool(toxic(previous) and (line.lstrip().startswith('(') or
                             re.fullmatch(r"\s*(?:" + _TOXIC.pattern + r")\s*[:：]?\s*", previous, re.I)))
-        if _TOXIC.search(line) or continuation:
+        # A declared test report keeps every numeric result; only SDS/unknown
+        # documents can carry toxicology, exposure or facility-chemical context.
+        if not report and (toxic(line) or continuation):
             reason = "msds_toxic_exposure"
         elif sds and section in (2, 3, 8, 11, 12):
             reason = "msds_composition" if section in (2, 3) else "msds_toxic_exposure"
-        elif group == "processing_aid" and (_COMPOSITION.search(line) or
+        elif not report and group == "processing_aid" and (_COMPOSITION.search(line) or
                 any(re.search(pattern, line, re.I) for pattern in intake._QUANT_PATTERNS.values())):
             reason = "facility_chemical_concentration"
         result.append({"line": number, "evidence": line, "reason": reason,

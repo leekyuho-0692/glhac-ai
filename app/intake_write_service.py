@@ -30,6 +30,9 @@ FIELD_POLICIES = {
     "_missing_fields": "replace",
     "_certificate_validity": "replace",
     "_certificate_expiry_candidates": "replace",
+    "_duplicate_document_ids": "replace",  # 전용판 중복 파일 읽기 전용 보기(저장 안 함)
+    "_source_groups": "replace",
+    "_measurement_context_exclusions": "replace",
     "_manufacturing_report": "replace",
     "_empty": "replace",
     "_cert_not_valid": "replace",

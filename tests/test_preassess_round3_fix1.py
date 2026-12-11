@@ -207,11 +207,55 @@ def test_b3a_residue_testing_is_not_processing_aid(case, text):
     ('disinfectant_MSDS.pdf', '', {}), ('source.pdf', 'Disinfectant\nSafety Data Sheet', {}),
     ('source.pdf', '1. Identification\nRecommended use: cleaning\n2. Hazards', {}),
     ('source.pdf', '1. 화학제품과 회사\n용도(Recommended use): 소독제\n2. 유해성', {}),
-    ('source.pdf', '', {'product_name': '소독 세정제'}),
+    ('source.pdf', 'Safety Data Sheet', {'product_name': '소독 세정제'}),
 ])
 def test_b3a_purpose_sources_allow_processing_aid(case, name, text, fields):
     d = doc(case, text, fields, name=name)
     assert pm.source_group(d)[0] == 'processing_aid'
+
+
+# Gemini 2차 재검수 차단급 1: 본문·제품명의 일반 단어(세척·세정·소독)는 식품·화장품
+# 이름이나 조리 지시일 수 있다. MSDS가 아니면 시설 약품으로 보내지 않는다.
+@pytest.mark.parametrize('name,text,fields', [
+    ('source.pdf', '', {'product_name': '피부 세정제'}),
+    ('source.pdf', '제품명: 세척사과\n원재료명: 사과 100%', {}),
+    ('source.pdf', '품목제조보고서\n1 | 원유 | 80% | 2 | 젤라틴 | 20%\n용도·용법 : 세척 후 가열조리', {}),
+    ('세척사과_시험성적서.pdf', '시험성적서\n에탄올: 2.5%', {}),
+    ('피부세정제_CoA.pdf', 'Certificate of Analysis\nLead: 5.0 ppm', {}),
+    ('잔류살충제_시험성적서.pdf', '잔류 살충제 시험성적서\nFipronil: ND', {}),
+])
+def test_b3a_generic_words_outside_sds_stay_product(case, name, text, fields):
+    d = doc(case, text, fields, name=name)
+    assert pm.source_group(d)[0] == 'product'
+
+
+# 차단급 2: 문서 성격은 본문 참조 문장으로 뒤집히지 않는다.
+def test_reference_lines_do_not_switch_document_type():
+    from app import measurement_context as mc
+    sds = 'Safety Data Sheet\n3. Composition\n근거자료: 자체 시험성적서\nEthanol: 95%\n'
+    rows = mc.lines(sds, filename='향료_MSDS.pdf')
+    assert next(r for r in rows if 'Ethanol' in r['evidence'])['reason'] == 'msds_composition'
+    coa = 'Certificate of Analysis\n안전정보: MSDS 참조\nSee SDS\nEthanol: 2.5%\n'
+    rows = mc.lines(coa, filename='product_CoA.pdf')
+    row = next(r for r in rows if 'Ethanol' in r['evidence'])
+    assert row['reason'] is None and row['test_result']
+
+
+def test_report_keeps_cod_water_parameter_and_coa_ethanol_fail():
+    fields = {}
+    intake._measurement_fields(fields, 'Certificate of Analysis\nCOD: 12 mg/L\nEthanol: 2.5%', filename='water_CoA.pdf')
+    assert fields['measurements']['ethanol_pct'] == 2.5
+
+
+# 차단급 3: 단위가 별도 열·표 머리글에 있어도 원문 근거로 인정한다.
+@pytest.mark.parametrize('observation,text', [
+    ({'value': 0.05, 'source_unit': 'ppb'}, '시험항목 | 단위 | 결과\n납 | ppb | 50'),
+    ({'value': 2.5}, '항목 | 단위 | 결과\n에탄올 | ppm | 25000'),
+    ({'value': 0.05}, 'Parameter | Result (ppb)\nLead | 50'),
+])
+def test_measurement_grounding_uses_unit_columns(observation, text):
+    key = 'ethanol_pct' if '에탄올' in text else 'lead_ppm'
+    assert intake.measurement_in_source(key, observation, text)
 
 
 @pytest.mark.parametrize('name', ['Polyethylene', 'LLDPE UL814', 'PET', 'PVC', 'PVDC', 'Polyolefine',

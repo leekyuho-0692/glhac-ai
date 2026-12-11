@@ -2544,6 +2544,15 @@ def measurement_in_source(key, observation, text):
         values = [observation["lod"]]
     if not values:
         return True  # A review without a number cannot become a passing result.
+    # Units may live in a separate column or a table header, e.g. "납 | ppb | 50"
+    # or "Result (ppb)". A unitless number is grounded through the unit recorded
+    # at extraction time or any unit printed in the source.
+    def _unit_key(raw):
+        return re.sub(r"\s", "", raw or "").lower().replace("μ", "µ")
+    header_units = {_unit_key(u) for u in re.findall(_QUANT_UNIT, text, re.I)}
+    if observation.get("source_unit"):
+        header_units.add(_unit_key(observation["source_unit"]))
+    header_units &= {"%", "ppm", "mg/kg", "ppb", "µg/kg", "ug/kg"}
     for name in re.finditer(pattern, text, re.I):
         # Include the complete table row even when it is wider than 300 chars.
         start = max(0, min(text.rfind("\n", 0, name.start()) + 1, name.start() - 300))
@@ -2553,13 +2562,21 @@ def measurement_in_source(key, observation, text):
         if key == "pork_dna" and len(set(values)) == 1:
             own_row_start = text.rfind("\n", 0, name.start()) + 1
             rows = [row for row in text[own_row_start:end].splitlines() if row.strip()]
+            # A table header names the control columns ("Positive control |
+            # Negative control"); their cells are not the sample's result.
+            above = [row for row in text[:max(0, own_row_start - 1)].splitlines() if row.strip()]
+            header = re.split(r"[|;\t]", above[-1]) if above else []
             relevant = []
             for index, row in enumerate(rows):
                 if index and re.search(r"[:|]", row) and not (
                         _SAMPLE_LINE.search(row) or _RESULT_LINE.match(row) or _RESULT_LABEL.match(row)
                         or _CONTROL.search(row) or re.match(r"시험방법|method", row, re.I)):
                     break
-                relevant.extend(cell for cell in re.split(r"[|;\t]", row) if not _CONTROL.search(cell))
+                cells = re.split(r"[|;\t]", row)
+                control_columns = ({column for column, cell in enumerate(header) if _CONTROL.search(cell)}
+                                   if len(header) == len(cells) else set())
+                relevant.extend(cell for column, cell in enumerate(cells)
+                                if column not in control_columns and not _CONTROL.search(cell))
             words = _pork_result_words("\n".join(relevant))
             if (values[0] == 1 and 1.0 in words) or (values[0] == 0 and words == {0.0}):
                 return True
@@ -2571,6 +2588,8 @@ def measurement_in_source(key, observation, text):
                 continue
             if unit and key != "pork_dna":
                 number *= _quant_factor(key, unit)
+            elif key != "pork_dna":
+                found.extend(number * _quant_factor(key, u) for u in header_units)
             found.append(number)
         if all(any(math.isclose(float(value), number, rel_tol=1e-9, abs_tol=1e-12)
                    for number in found) for value in values):
@@ -4096,7 +4115,15 @@ def _field_value_grounded(key, value, text, *, doc_type=None):
         from datetime import datetime
         if doc_type == "halal_certificate" and key == "expiry_date":
             wanted = _certificate_date(value)
-            return bool(wanted and any(_certificate_date(token[0]) == wanted for token in _CERT_DATE_TOKEN.finditer(text)))
+            if not wanted:
+                return False
+            # A labelled expiry in the source decides the role: an issue date
+            # elsewhere in the text cannot stand in for it. Without a readable
+            # label the value only needs to be printed in the source.
+            labelled = {candidate["value"] for candidate in _certificate_expiry_evidence(text)}
+            if labelled:
+                return wanted in labelled
+            return any(_certificate_date(token[0]) == wanted for token in _CERT_DATE_TOKEN.finditer(text))
         try:
             wanted = datetime.strptime(value, "%Y-%m-%d").date()
         except (TypeError, ValueError):
