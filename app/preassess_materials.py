@@ -94,10 +94,17 @@ def source_group(doc):
     residue = r"잔류\s*(?:살충제|농약|방역제)|pesticides?[\s_-]+residues?|residues?\s+of\s+pesticides?"
     strip = lambda value: re.sub(residue, " ", value, flags=re.I)
     context, named, use = strip(context), strip(named), strip(use)
+    # Personal-care and cosmetic products (피부/구강 세정제, 손소독제, 샴푸 …) are
+    # halal-assessed products even when submitted with an SDS.
+    personal_care = re.search(r"피부|구강|외음부|바디|얼굴|페이셜|헤어|두피|샴푸|클렌징|클렌저|폼\s*클렌|가글|치약|"
+                              r"손\s*(?:소독|세정)|hand\s*(?:saniti[sz]er|wash|soap)|\bskin\b|\boral\b|mouth\s*wash|"
+                              r"facial|body\s*wash|\bhair\b|shampoo|cosmetic|화장품",
+                              " ".join([context, named, use]), re.I)
     if (re.search(strong, " ".join([context, use] + ([] if report else [named])), re.I)
             # Filename/folder/explicit fields ("소독약품.pdf", "세정제/") are the
             # uploader's own label; body text counts only for an SDS.
-            or (not report and re.search(weak, " ".join([context] + ([named, use] if sds else [])), re.I))):
+            or (not report and not personal_care
+                and re.search(weak, " ".join([context] + ([named, use] if sds else [])), re.I))):
         return "processing_aid", "manufacturing_document"
     context += " " + named
     if re.search(r"포장|packaging|lid\s*paper|al\s*foil|실린지|syringe|pvdc\s*film", context, re.I):

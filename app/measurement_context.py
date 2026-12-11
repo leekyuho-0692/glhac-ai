@@ -5,8 +5,10 @@ from types import SimpleNamespace
 
 EXCLUSIONS = "_measurement_context_exclusions"
 _SDS = re.compile(r"(?<![a-z])(?:MSDS|SDS)(?![a-z])|(?:material\s+)?safety\s+data\s+sheet|물질\s*안전\s*보건\s*자료", re.I)
+# Test reports only: a specification or ingredient list (규격서, 전성분표) may
+# describe a facility chemical's own concentration and is not a test result.
 _REPORT = re.compile(r"(?<![a-z])CoA(?![a-z])|certificate\s+of\s+analysis|(?:test|analytical|analysis)\s+report|"
-                     r"성적서|규격서|전\s*성분\s*표?|product\s+specification|품목\s*제조\s*보고서", re.I)
+                     r"성적서|품목\s*제조\s*보고서", re.I)
 _SECTION = re.compile(
     r"^\s*(?:section\s*)?(1[0-6]|[1-9])\s*[.:)．-]?\s*(?:화학|유해|구성|응급|폭발|화재|소화|누출|"
     r"취급|노출|물리|안정|독성|환경|생태|폐기|운송|법적|그\s*밖|chemical|product|identification|hazard|"
@@ -18,22 +20,33 @@ _TOXIC = re.compile(r"\b(?:TWA|STEL|[LE]C\s*50|LD\s*50)\b|노출\s*기준|독성
 _ECO = re.compile(r"\b(?:BOD\s*\d*|COD)\b")
 # A document-type switch inside a combined PDF must be a heading, not a
 # reference such as "분석성적서 참조", "See SDS" or "Source: OECD test report".
-_TITLE_STOP = re.compile(r"참조|참고|근거|보유|별도|제출|\bsee\b|\brefer|\bsource\b|\baccording\b|\bper\b|"
-                         r"\bavailable\b|\brequest\b|\bOECD\b|\bno\.?\s*[:：]?\s*\w", re.I)
+_TITLE_STOP = re.compile(r"참조|참고|근거|보유|별도|제출|첨부|동봉|기준|\bsee\b|\brefer|\bsource\b|"
+                         r"\baccording\b|\bper\b|\bavailable\b|\brequest\b|\battached\b|\benclosed\b|"
+                         r"\bOECD\b|\bno\.?\s*[:：]?\s*\w", re.I)
+_ATTACHMENT = re.compile(r"^(?:첨부|별첨|부속|attachment|appendix|annex)\s*\d+\s*[.)．:-]?\s*", re.I)
+# Section titles that exist only in an SDS: seeing one returns to SDS context.
+_SDS_ONLY_SECTION = re.compile(
+    r"^\s*(?:section\s*)?(?:[2-9]|1[0-6])\s*[.:)．-]?\s*(?:유해|응급|폭발|화재|소화|누출|취급|노출|독성|생태|폐기|운송|법적|"
+    r"hazards?\s+identification|first[- ]aid|fire[- ]?fighting|accidental|handling|exposure|toxicolog|ecolog|"
+    r"disposal|transport|regulatory)", re.I)
 
 
 def _heading(regex, line):
     stripped = line.strip()
-    if not stripped or len(stripped) > 60 or _TITLE_STOP.search(stripped):
+    # An explicit attachment heading ("첨부 2. 시험성적서") names the next document.
+    attachment = _ATTACHMENT.match(stripped)
+    if attachment:
+        stripped = stripped[attachment.end():]
+    if not stripped or len(stripped) > 60 or "|" in stripped or "\t" in stripped or _TITLE_STOP.search(stripped):
         return False
     # "SDS No.: 123", "MSDS: 별도제출", "CoA: Available on request" are fields,
     # not headings; a heading has nothing after a label colon.
     if re.search(r"[:：]\s*\S", stripped):
         return False
-    # Allow an attachment prefix: "첨부 2. 시험성적서", "Attachment 1 - CoA".
-    stripped = re.sub(r"^(?:첨부|attachment|appendix|별첨|부속)\s*\d*\s*[.)．:-]?\s*", "", stripped, flags=re.I)
     match = regex.search(stripped)
     return bool(match and match.start() <= 6)
+
+
 _COMPOSITION = re.compile(r"성분|함량|농도|composition|ingredients?|concentration|content|%|ppm|mg\s*/\s*(?:kg|l)", re.I)
 REASONS = {"msds_toxic_exposure": "MSDS 독성/노출 문맥",
            "msds_composition": "MSDS 구성성분 문맥",
@@ -66,6 +79,8 @@ def lines(text, doc_type="coa_msds", filename="", fields=None):
             sds, report, section = False, True, None
         if match := _SECTION.match(line):
             section = int(match[1])
+            if report and _SDS_ONLY_SECTION.match(line):
+                sds, report = True, False  # an SDS continues after a stray report mention
         reason = None
         toxic = (lambda text: bool(_TOXIC.search(text) or _ECO.search(text)))
         continuation = bool(toxic(previous) and (line.lstrip().startswith('(') or

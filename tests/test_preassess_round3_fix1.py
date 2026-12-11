@@ -850,3 +850,73 @@ def test_field_lines_do_not_switch_document_type(line):
 def test_real_headings_switch(line):
     from app import measurement_context as mc
     assert mc._heading(mc._REPORT, line) or mc._heading(mc._SDS, line)
+
+
+# ── Gemini 4차 검수(Claude 재수정분) 지적 고정 ────────────────────────────
+@pytest.mark.parametrize('text,value,grounded', [
+    # 대조군이 '행'으로 먼저 나오는 표: 시료 결과 열이 가려지면 안 된다.
+    ('시험항목 | 결과\n대조군 | 양성대조군 적합\nPorcine DNA | 검출', 1, True),
+    ('Test | Result\nAssay Control | Positive Control Valid\nPorcine DNA | Detected', 1, True),
+    # 세로형 표: 분석 행 아래 대조군 행의 '검출'은 시료 결과가 아니다.
+    ('구분 | Porcine DNA\n시료 | 불검출\n양성대조군 | 검출', 0, True),
+])
+def test_dna_control_rows_never_mask_or_create_results(text, value, grounded):
+    assert intake.measurement_in_source('pork_dna', {'value': value}, text) is grounded
+
+
+def test_vertical_table_positive_control_is_not_sample_result():
+    text = '구분 | Porcine DNA\n시료 | 불검출\n양성대조군 | 검출'
+    assert not intake.measurement_in_source('pork_dna', {'value': 1}, text)
+
+
+@pytest.mark.parametrize('key,observation,text,grounded', [
+    ('lead_ppm', {'value': 50.0}, '시험항목 | 결과 (ppb)\n비소 | 불검출\n납 | 50', False),
+    ('lead_ppm', {'value': 0.05}, '시험항목 | 결과 (ppb)\n비소 | 불검출\n납 | 50', True),
+    ('lead_ppm', {'value': 50.0}, '납 | ppb | 50\n카드뮴 | ppb | 50', False),
+    ('ethanol_pct', {'value': 0.00025}, '시험항목 | 정량한계 (ppm) | 결과 (%)\n에탄올 | 10 | 2.5', False),
+    ('ethanol_pct', {'value': 2.5}, '시험항목 | 정량한계 (ppm) | 결과 (%)\n에탄올 | 10 | 2.5', True),
+    ('ethanol_pct', {'value': 0.00025}, '에탄올 | % | 2.5 | 납 | ppm | 0.1', False),
+    ('ethanol_pct', {'value': 2.5}, '에탄올 | % | 2.5 | 납 | ppm | 0.1', True),
+])
+def test_units_are_column_scoped(key, observation, text, grounded):
+    assert intake.measurement_in_source(key, observation, text) is grounded
+
+
+@pytest.mark.parametrize('text,value', [
+    ('Sah sehingga tanggal: 2025-05-01', '2025-05-01'),
+    ('Tanggal Tamat: 2025-05-01', '2025-05-01'),
+    ('Issued by JAKIM, Tarikh Tamat: 2025-05-01', '2025-05-01'),
+])
+def test_bare_date_words_do_not_block_real_expiry(text, value):
+    assert intake._field_value_grounded('expiry_date', value, text, doc_type='halal_certificate')
+
+
+def test_bpjph_certificate_never_grounds_an_expiry():
+    text = ('SERTIFIKAT HALAL\nNomor Sertifikat ID00410028587300925\n'
+            'Badan Penyelenggara Jaminan Produk Halal\nDiterbitkan di Jakarta pada\n  2024-05-12\nJakarta, 2024-05-12')
+    assert not intake._field_value_grounded('expiry_date', '2024-05-12', text, doc_type='halal_certificate')
+
+
+@pytest.mark.parametrize('line', ['전성분 및 함량', 'CoA attached', '성적서 첨부', '규격서 기준', 'MSDS 첨부',
+                                  'SDS attached', '비고 | MSDS 동봉'])
+def test_reference_lines_never_switch(line):
+    from app import measurement_context as mc
+    assert not mc._heading(mc._REPORT, line) and not mc._heading(mc._SDS, line)
+
+
+def test_sds_returns_after_stray_report_heading():
+    from app import measurement_context as mc
+    text = 'Safety Data Sheet\nCertificate of Analysis\n3. Composition\n11. Toxicological information\nEthanol: 95%\n'
+    row = next(r for r in mc.lines(text, filename='x.pdf') if 'Ethanol' in r['evidence'])
+    assert row['reason'] and not row['test_result']
+
+
+@pytest.mark.parametrize('name,text,expected', [
+    ('피부세정제_MSDS.pdf', 'Safety Data Sheet', 'product'),
+    ('구강세정제_배합비.pdf', '', 'product'),
+    ('손소독제_MSDS.pdf', 'Safety Data Sheet', 'product'),
+    ('CIP세척제_전성분표.pdf', '', 'processing_aid'),
+    ('시설소독제_규격서.pdf', '', 'processing_aid'),
+])
+def test_personal_care_vs_facility_chemicals(case, name, text, expected):
+    assert pm.source_group(doc(case, text, {}, name=name))[0] == expected

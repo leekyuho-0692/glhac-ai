@@ -2535,33 +2535,63 @@ def _measurement_test_medium(key, before, tail):
 
 
 _UNIT_KEYS = {"%", "ppm", "mg/kg", "ppb", "µg/kg", "ug/kg"}
+_TABLE_HEADER = re.compile(r"항목|시험\s*항목|검사\s*항목|parameter|\btest\b|\bitems?\b|analyte|target|구분|결과|"
+                           r"result|단위|\bunits?\b|규격|spec|sample|시료|method|시험\s*방법", re.I)
 
 
 def _unit_key(raw):
     return re.sub(r"\s", "", raw or "").lower().replace("μ", "µ")
 
 
+def _cells(line):
+    return [cell.strip() for cell in re.split(r"[|\t]", line)]
+
+
+def _cell_index(row, offset):
+    """Column index of a character offset inside a table row."""
+    return len(re.findall(r"[|\t]", row[:offset]))
+
+
 def _table_units(text, row_start, row_end):
-    """Units printed in this row's unit cell, else in this table's header row."""
-    split = lambda line: [cell.strip() for cell in re.split(r"[|\t]", line)]
+    """Units per column for this table row: {column: unit}, {None: unit} for all.
+
+    Only this row's own unit cell(s) or this table's header row count; sibling
+    data rows (including "비소 | 불검출") are skipped, never used as a header.
+    """
     row = text[row_start:row_end]
-    cells = split(row)
-    units = {_unit_key(cell) for cell in cells if re.fullmatch(_QUANT_UNIT, cell, re.I)}
-    if units or len(cells) < 2:
-        return units & _UNIT_KEYS
-    above = text[:max(0, row_start - 1)].splitlines()
-    for line in reversed(above[-8:]):
+    cells = _cells(row)
+    if len(cells) < 2:
+        return {}
+    unit_cells = [index for index, cell in enumerate(cells) if re.fullmatch(_QUANT_UNIT, cell, re.I)]
+    if unit_cells:
+        # Each value takes its adjacent unit cell ("Lead | 3000 | ug/kg",
+        # "에탄올 | % | 2.5 | 납 | ppm | 0.1"), else the nearest on the left, then right.
+        by_column = {}
+        for column in range(len(cells)):
+            if column in unit_cells:
+                continue
+            left = [index for index in unit_cells if index < column]
+            right = [index for index in unit_cells if index > column]
+            adjacent = [index for index in (column - 1, column + 1) if index in unit_cells]
+            chosen = adjacent[0] if adjacent else (left[-1] if left else (right[0] if right else None))
+            if chosen is not None:
+                by_column[column] = _unit_key(cells[chosen])
+        return {k: v for k, v in by_column.items() if v in _UNIT_KEYS}
+    for line in reversed(text[:max(0, row_start - 1)].splitlines()[-30:]):
         if not line.strip() or re.fullmatch(r"[\s|:+=_-]+", line):
             continue  # blank or separator row
-        header = split(line)
+        header = _cells(line)
         if len(header) != len(cells):
-            break  # another table or prose: no header for this row
-        if re.search(r"\d", re.sub(_QUANT_UNIT, "", line, flags=re.I)):
+            return {}  # another table or prose: no header for this row
+        if not _TABLE_HEADER.search(line) or re.search(r"\d", re.sub(_QUANT_UNIT, "", line, flags=re.I)):
             continue  # a sibling data row; keep looking upward
-        units = {_unit_key(u) for cell in header
-                 for u in re.findall(r"[(\[]\s*(" + _QUANT_UNIT + r")\s*[)\]]", cell, re.I)}
-        return units & _UNIT_KEYS
-    return set()
+        by_column = {}
+        for column, cell in enumerate(header):
+            found = re.findall(r"[(\[]\s*(" + _QUANT_UNIT + r")\s*[)\]]", cell, re.I)
+            if found and _unit_key(found[0]) in _UNIT_KEYS:
+                by_column[column] = _unit_key(found[0])
+        return by_column
+    return {}
 
 
 def measurement_in_source(key, observation, text):
@@ -2583,6 +2613,7 @@ def measurement_in_source(key, observation, text):
         # grounded only after conversion; never through other rows' units or
         # the observation's own claimed unit.
         row_units = _table_units(text, row_start, row_end)
+        table_row = bool(re.search(r"[|\t]", text[row_start:row_end]))
         # Include the complete table row even when it is wider than 300 chars.
         start = max(0, min(text.rfind("\n", 0, name.start()) + 1, name.start() - 300))
         end = text.find("\n", name.end())
@@ -2592,19 +2623,24 @@ def measurement_in_source(key, observation, text):
             own_row_start = text.rfind("\n", 0, name.start()) + 1
             rows = [row for row in text[own_row_start:end].splitlines() if row.strip()]
             # A table header names the control columns ("Positive control |
-            # Negative control"); their cells are not the sample's result.
+            # Negative control"); their cells are not the sample's result. A
+            # header must look like one (column labels, no result row), so a
+            # control *row* above ("Assay Control | Positive Control Valid")
+            # can never mask the sample's result column.
             own_cells = len(re.split(r"[|;\t]", text[own_row_start:end].splitlines()[0]))
             header = []
-            for line in reversed(text[:max(0, own_row_start - 1)].splitlines()[-8:]):
+            for line in reversed(text[:max(0, own_row_start - 1)].splitlines()[-30:]):
                 if not line.strip() or re.fullmatch(r"[\s|:+=_-]+", line):
                     continue  # blank or separator row
                 cells = re.split(r"[|;\t]", line)
                 if len(cells) != own_cells:
                     break
-                if any(_CONTROL.search(cell) for cell in cells):
-                    header = cells  # the header naming control columns
+                first = cells[0].strip()
+                if (_TABLE_HEADER.search(first) and not _CONTROL.search(first)
+                        and any(_CONTROL.search(cell) for cell in cells[1:])):
+                    header = cells
                     break
-                # otherwise a sibling target row (Bovine DNA ...): keep looking up
+                # otherwise a sibling target row or a control row: keep looking up
             relevant = []
             for index, row in enumerate(rows):
                 if index and re.search(r"[:|]", row) and not (
@@ -2612,6 +2648,8 @@ def measurement_in_source(key, observation, text):
                         or _CONTROL.search(row) or re.match(r"시험방법|method", row, re.I)):
                     break
                 cells = re.split(r"[|;\t]", row)
+                if index and _CONTROL.search(cells[0]):
+                    continue  # a control row below the analyte ("양성대조군 | 검출")
                 control_columns = ({column for column, cell in enumerate(header) if _CONTROL.search(cell)}
                                    if len(header) == len(cells) else set())
                 relevant.extend(cell for column, cell in enumerate(cells)
@@ -2625,12 +2663,18 @@ def measurement_in_source(key, observation, text):
             unit = re.sub(r"\s", "", token[2] or "").lower()
             if unit == "%" and _measurement_test_medium(key, context[:token.end()], context[token.end():]):
                 continue
+            position = start + token.start()
+            in_row = row_start <= position < row_end
             if unit and key != "pork_dna":
                 number *= _quant_factor(key, unit)
-            elif (key != "pork_dna" and row_units
-                  and row_start <= start + token.start() < row_end):
-                found.extend(number * _quant_factor(key, u) for u in row_units)
-                continue
+            elif key != "pork_dna" and in_row and row_units:
+                column = _cell_index(text[row_start:row_end], position - row_start)
+                column_unit = row_units.get(column)
+                if column_unit:
+                    found.append(number * _quant_factor(key, column_unit))
+                continue  # a unit-less cell of a table with units is not a raw value
+            elif key != "pork_dna" and not in_row and table_row:
+                continue  # another table row's bare number belongs to that row
             found.append(number)
         if all(any(math.isclose(float(value), number, rel_tol=1e-9, abs_tol=1e-12)
                    for number in found) for value in values):
@@ -4160,22 +4204,27 @@ def _field_value_grounded(key, value, text, *, doc_type=None):
                 return False
             if wanted in {candidate["value"] for candidate in _certificate_expiry_evidence(text)}:
                 return True
+            # A BPJPH certificate prints no expiry at all: any extracted expiry
+            # is another date (issue, signature) and cannot be grounded.
+            if bpjph_no_expiry_format(text):
+                return False
             # Role conflict, not "another label exists": a combined PDF may hold
             # another certificate's expiry. The value is grounded when printed
-            # anywhere that is not explicitly a different date's label (issue,
-            # cycle start, decree date ...). A BPJPH certificate prints no expiry,
-            # so its issue date can never be read as one.
-            other_role = re.compile(r"(?:issu(?:e|ed)|terbit|diterbitkan|발급|발행|cycle\s+start|start\s+date|"
-                                    r"original|tanggal|decree|keputusan|date\s+of\s+issue|registered|등록)"
-                                    r"[^\n\d]{0,25}$", re.I)
-            expiry_label = re.compile(_CERT_EXPIRY_LABEL.pattern + r"[^\n\d]{0,25}$", re.I)
+            # anywhere that is not explicitly labelled as a different date.
+            # Only explicit date-role labels count ("Issue date", "발급일",
+            # "Diterbitkan"); bare words such as "tanggal" (date), "Issued by"
+            # or "발급기관" do not.
+            other_role = re.compile(r"(?:issue\s*date|date\s+of\s+issue|issued\s+(?:on|in\s+[^\n\d]{0,30}\s+on)|"
+                                    r"diterbitkan(?:\s+di\s+[^\n\d]{0,20})?(?:\s+pada)?|tanggal\s+terbit|"
+                                    r"발급\s*일(?:자)?|발행\s*일(?:자)?|cycle\s+start\s+date|start\s+date|"
+                                    r"original\s+cycle\s+start\s+date|keputusan[^\n\d]{0,20}tanggal|"
+                                    r"signed\s+on|서명\s*일)\s*[:：]?\s*$", re.I)
+            expiry_label = re.compile("(?:" + _CERT_EXPIRY_LABEL.pattern + r")[^\n\d]{0,25}$", re.I)
             for token in _CERT_DATE_TOKEN.finditer(text):
                 if _certificate_date(token[0]) != wanted:
                     continue
-                before = text[max(0, token.start() - 40):token.start()]
+                before = text[max(0, token.start() - 60):token.start()]
                 if expiry_label.search(before) or not other_role.search(before):
-                    if bpjph_no_expiry_format(text) and other_role.search(text[max(0, token.start() - 80):token.start()]):
-                        continue
                     return True
             return False
         try:
