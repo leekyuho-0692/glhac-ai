@@ -70,13 +70,15 @@ def source_group(doc):
     # as 세척/세정/소독 also name foods ("세척사과"), directions ("세척 후 가열")
     # and halal-relevant cosmetics ("피부 세정제"), so they count only for an
     # SDS that is not a test report, and only from its section-1 use.
-    sds = bool(re.search(r"(?<![a-z])M?SDS(?![a-z])|safety\s+data\s+sheet|물질\s*안전\s*보건\s*자료",
-                         " ".join([context, named] + head[:5]), re.I) or
+    from . import measurement_context as _mc
+    # Filename/fields/title name the document; body lines count only as headings
+    # (not "근거자료: 자체 시험성적서" or "SDS No.: 123").
+    labels = " ".join([context, named])
+    sds = bool(_mc._SDS.search(labels) or any(_mc._heading(_mc._SDS, line) for line in head[:5]) or
                # GHS section 1 heading ("1. Identification", "1. 화학제품과 회사에 관한 정보").
                any(re.match(r"\s*(?:section\s*)?1\s*[.:)．-]?\s*(?:identification|product\s+and\s+company|"
                             r"화학\s*제품과|제품\s*및\s*회사)", line, re.I) for line in head))
-    report = bool(re.search(r"(?<![a-z])CoA(?![a-z])|certificate\s+of\s+analysis|(?:test|analytical|analysis)\s+report|"
-                            r"시험\s*성적서|분석\s*성적서|품목\s*제조\s*보고서", " ".join([context, named] + head[:5]), re.I))
+    report = bool(_mc._REPORT.search(labels) or any(_mc._heading(_mc._REPORT, line) for line in head[:5]))
     use = ""
     if sds and not report:
         parts = re.split(r"(?m)^\s*(?:section\s*)?(?:[2-9]|1[0-6])\s*[.)．:-]\s*", body, maxsplit=1, flags=re.I)

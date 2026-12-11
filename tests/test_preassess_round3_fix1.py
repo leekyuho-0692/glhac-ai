@@ -795,3 +795,58 @@ def test_msds_context_same_sentence_keeps_each_file_source(case):
     db.commit(); draft = pe._build_draft(*case, docs)
     excluded = [item for item in draft['sections']['materials']['context_exclusions'] if item.get('kind') == 'measurement']
     assert len(excluded) == 2 and {item['filename'] for item in excluded} == {'first_MSDS.pdf', 'second_MSDS.pdf'}
+
+
+# ── Gemini 3차 검수(Claude 수정분) 지적 고정 ─────────────────────────────
+@pytest.mark.parametrize('key,observation,text,grounded', [
+    # 단위 칸이 있으면 미환산 숫자로는 근거가 되지 않는다(둔갑 방지).
+    ('ethanol_pct', {'value': 50.0}, '항목 | 단위 | 결과\n에탄올 | ppm | 50', False),
+    ('lead_ppm', {'value': 50.0}, '항목 | 단위 | 결과\n납 | ppb | 50', False),
+    ('ethanol_pct', {'value': 0.00025, 'source_unit': 'ppm'}, '항목 | 단위 | 결과\n에탄올 | % | 2.5\n납 | ppm | 0.1', False),
+    ('ethanol_pct', {'value': 2.5}, '항목 | 단위 | 결과\n에탄올 | % | 2.5\n납 | ppm | 0.1', True),
+    # 다른 행의 단위를 빌리지 않는다.
+    ('lead_ppm', {'value': 0.05}, 'Ethanol | 0.1 %\nLead | 50\nArsenic | 10 ppb', False),
+    # 머리글 단위(구분선 포함)
+    ('lead_ppm', {'value': 0.05}, 'Parameter | Result (ppb)\n---|---\nLead | 50', True),
+])
+def test_unit_grounding_is_row_or_header_scoped(key, observation, text, grounded):
+    assert intake.measurement_in_source(key, observation, text) is grounded
+
+
+def test_combined_pdf_keeps_real_expiry_even_if_another_certificate_is_labelled():
+    text = ('HALAL CERTIFICATE A\nCert No: MY-1\nTarikh Tamat 2025-05-01\n\n'
+            'HALAL CERTIFICATE B\nCert No: MY-2\nValid Until: 2028-05-01')
+    assert intake._field_value_grounded('expiry_date', '2025-05-01', text, doc_type='halal_certificate')
+
+
+def test_issue_date_cannot_be_expiry():
+    text = 'Issue date: 2099-01-01\nValid until: 2025-01-01'
+    assert not intake._field_value_grounded('expiry_date', '2099-01-01', text, doc_type='halal_certificate')
+
+
+@pytest.mark.parametrize('text', [
+    'Test | Sample | Positive control | Negative control\n---|---|---|---\nPorcine DNA PCR | Negative | Positive | Negative',
+    'Target | Sample | Positive control | Negative control\nBovine DNA | Negative | Positive | Negative\n'
+    'Porcine DNA | Negative | Positive | Negative',
+])
+def test_dna_control_columns_with_separator_or_sibling_rows(text):
+    assert intake.measurement_in_source('pork_dna', {'value': 0}, text)
+    assert not intake.measurement_in_source('pork_dna', {'value': 1}, text)
+
+
+@pytest.mark.parametrize('name', ['세척사과_시험검사성적서.pdf', '구강세정제_제품규격서.pdf', '피부세정제_전성분표.pdf'])
+def test_report_like_filenames_with_generic_words_stay_product(case, name):
+    assert pm.source_group(doc(case, 'Ethanol: 2.5%', {}, name=name))[0] == 'product'
+
+
+@pytest.mark.parametrize('line', ['SDS No.: 12345', 'MSDS: 별도제출', 'CoA: Available on request',
+                                  'Test report: OECD 401', '자체 시험성적서 보유'])
+def test_field_lines_do_not_switch_document_type(line):
+    from app import measurement_context as mc
+    assert not mc._heading(mc._SDS, line) and not mc._heading(mc._REPORT, line)
+
+
+@pytest.mark.parametrize('line', ['첨부 2. 시험성적서', 'Certificate of Analysis', '물질안전보건자료'])
+def test_real_headings_switch(line):
+    from app import measurement_context as mc
+    assert mc._heading(mc._REPORT, line) or mc._heading(mc._SDS, line)

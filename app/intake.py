@@ -2534,6 +2534,36 @@ def _measurement_test_medium(key, before, tail):
                 re.search(r"(?:simulant|시험\s*용액|용출)\s*[:：=]?\s*\d[^\n]*$", before, re.I))
 
 
+_UNIT_KEYS = {"%", "ppm", "mg/kg", "ppb", "µg/kg", "ug/kg"}
+
+
+def _unit_key(raw):
+    return re.sub(r"\s", "", raw or "").lower().replace("μ", "µ")
+
+
+def _table_units(text, row_start, row_end):
+    """Units printed in this row's unit cell, else in this table's header row."""
+    split = lambda line: [cell.strip() for cell in re.split(r"[|\t]", line)]
+    row = text[row_start:row_end]
+    cells = split(row)
+    units = {_unit_key(cell) for cell in cells if re.fullmatch(_QUANT_UNIT, cell, re.I)}
+    if units or len(cells) < 2:
+        return units & _UNIT_KEYS
+    above = text[:max(0, row_start - 1)].splitlines()
+    for line in reversed(above[-8:]):
+        if not line.strip() or re.fullmatch(r"[\s|:+=_-]+", line):
+            continue  # blank or separator row
+        header = split(line)
+        if len(header) != len(cells):
+            break  # another table or prose: no header for this row
+        if re.search(r"\d", re.sub(_QUANT_UNIT, "", line, flags=re.I)):
+            continue  # a sibling data row; keep looking upward
+        units = {_unit_key(u) for cell in header
+                 for u in re.findall(r"[(\[]\s*(" + _QUANT_UNIT + r")\s*[)\]]", cell, re.I)}
+        return units & _UNIT_KEYS
+    return set()
+
+
 def measurement_in_source(key, observation, text):
     """Ground values in the entire source near the analyte, without re-extraction."""
     pattern = _QUANT_PATTERNS.get(key, _PORK_MARKER.pattern if key == "pork_dna" else None)
@@ -2544,16 +2574,15 @@ def measurement_in_source(key, observation, text):
         values = [observation["lod"]]
     if not values:
         return True  # A review without a number cannot become a passing result.
-    # Units may live in a separate column or a table header, e.g. "납 | ppb | 50"
-    # or "Result (ppb)". A unitless number is grounded through the unit recorded
-    # at extraction time or any unit printed in the source.
-    def _unit_key(raw):
-        return re.sub(r"\s", "", raw or "").lower().replace("μ", "µ")
-    header_units = {_unit_key(u) for u in re.findall(_QUANT_UNIT, text, re.I)}
-    if observation.get("source_unit"):
-        header_units.add(_unit_key(observation["source_unit"]))
-    header_units &= {"%", "ppm", "mg/kg", "ppb", "µg/kg", "ug/kg"}
     for name in re.finditer(pattern, text, re.I):
+        row_start = text.rfind("\n", 0, name.start()) + 1
+        row_end = text.find("\n", name.end())
+        row_end = len(text) if row_end < 0 else row_end
+        # Units in this row's own unit cell or this table's header ("납 | ppb | 50",
+        # "Result (ppb)"). When such a unit exists, a bare number in the row is
+        # grounded only after conversion; never through other rows' units or
+        # the observation's own claimed unit.
+        row_units = _table_units(text, row_start, row_end)
         # Include the complete table row even when it is wider than 300 chars.
         start = max(0, min(text.rfind("\n", 0, name.start()) + 1, name.start() - 300))
         end = text.find("\n", name.end())
@@ -2564,8 +2593,18 @@ def measurement_in_source(key, observation, text):
             rows = [row for row in text[own_row_start:end].splitlines() if row.strip()]
             # A table header names the control columns ("Positive control |
             # Negative control"); their cells are not the sample's result.
-            above = [row for row in text[:max(0, own_row_start - 1)].splitlines() if row.strip()]
-            header = re.split(r"[|;\t]", above[-1]) if above else []
+            own_cells = len(re.split(r"[|;\t]", text[own_row_start:end].splitlines()[0]))
+            header = []
+            for line in reversed(text[:max(0, own_row_start - 1)].splitlines()[-8:]):
+                if not line.strip() or re.fullmatch(r"[\s|:+=_-]+", line):
+                    continue  # blank or separator row
+                cells = re.split(r"[|;\t]", line)
+                if len(cells) != own_cells:
+                    break
+                if any(_CONTROL.search(cell) for cell in cells):
+                    header = cells  # the header naming control columns
+                    break
+                # otherwise a sibling target row (Bovine DNA ...): keep looking up
             relevant = []
             for index, row in enumerate(rows):
                 if index and re.search(r"[:|]", row) and not (
@@ -2588,8 +2627,10 @@ def measurement_in_source(key, observation, text):
                 continue
             if unit and key != "pork_dna":
                 number *= _quant_factor(key, unit)
-            elif key != "pork_dna":
-                found.extend(number * _quant_factor(key, u) for u in header_units)
+            elif (key != "pork_dna" and row_units
+                  and row_start <= start + token.start() < row_end):
+                found.extend(number * _quant_factor(key, u) for u in row_units)
+                continue
             found.append(number)
         if all(any(math.isclose(float(value), number, rel_tol=1e-9, abs_tol=1e-12)
                    for number in found) for value in values):
@@ -4117,13 +4158,26 @@ def _field_value_grounded(key, value, text, *, doc_type=None):
             wanted = _certificate_date(value)
             if not wanted:
                 return False
-            # A labelled expiry in the source decides the role: an issue date
-            # elsewhere in the text cannot stand in for it. Without a readable
-            # label the value only needs to be printed in the source.
-            labelled = {candidate["value"] for candidate in _certificate_expiry_evidence(text)}
-            if labelled:
-                return wanted in labelled
-            return any(_certificate_date(token[0]) == wanted for token in _CERT_DATE_TOKEN.finditer(text))
+            if wanted in {candidate["value"] for candidate in _certificate_expiry_evidence(text)}:
+                return True
+            # Role conflict, not "another label exists": a combined PDF may hold
+            # another certificate's expiry. The value is grounded when printed
+            # anywhere that is not explicitly a different date's label (issue,
+            # cycle start, decree date ...). A BPJPH certificate prints no expiry,
+            # so its issue date can never be read as one.
+            other_role = re.compile(r"(?:issu(?:e|ed)|terbit|diterbitkan|발급|발행|cycle\s+start|start\s+date|"
+                                    r"original|tanggal|decree|keputusan|date\s+of\s+issue|registered|등록)"
+                                    r"[^\n\d]{0,25}$", re.I)
+            expiry_label = re.compile(_CERT_EXPIRY_LABEL.pattern + r"[^\n\d]{0,25}$", re.I)
+            for token in _CERT_DATE_TOKEN.finditer(text):
+                if _certificate_date(token[0]) != wanted:
+                    continue
+                before = text[max(0, token.start() - 40):token.start()]
+                if expiry_label.search(before) or not other_role.search(before):
+                    if bpjph_no_expiry_format(text) and other_role.search(text[max(0, token.start() - 80):token.start()]):
+                        continue
+                    return True
+            return False
         try:
             wanted = datetime.strptime(value, "%Y-%m-%d").date()
         except (TypeError, ValueError):
