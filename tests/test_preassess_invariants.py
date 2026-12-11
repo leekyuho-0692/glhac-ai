@@ -719,3 +719,22 @@ def test_main_xlsx_raw_sheet_and_simulant_are_reference(monkeypatch, baseline, t
     fields = {}
     intake._measurement_fields(fields, "[원재료목록]\n정제수\n[원문 시트]\n에탄올 | 30 %")
     assert "measurements" not in fields
+
+
+@pytest.mark.parametrize("grid", [
+    # 엑셀 1~2행 세로 병합 상위 머리글(openpyxl 은 병합 아래 칸을 None 으로 읽음) + 3행 열 머리글
+    [["", "Sample", "Positive control"], [None, None, None], ["Parameter", "Result (%)", "Result (%)"],
+     ["Ethanol", "0.0", "2.0"]],
+    # 3단 머리글
+    [["", "기준", ""], ["", "Result", "Result"], ["Parameter", "Lot-A (%)", "Spec (%)"], ["Ethanol", "0.0", "2.0"]],
+])
+def test_parent_headers_two_or_more_rows_above_are_never_strong(monkeypatch, grid):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    draft_runner(monkeypatch)
+    grid = [["" if cell is None else cell for cell in row] for row in grid]
+    fields = {}; tables.append_table(fields, grid, source="xlsx")
+    text = "Certificate of Analysis\n" + "\n".join(" | ".join(row) for row in grid)
+    fields = evidence.collect(fields, text, filename="CoA.xlsx")
+    result, doc, rows = draft(fields, text)
+    assert result["recommendation"] != "reject"
+    assert all(not evidence.strong_evidence(row, doc) for row in rows)

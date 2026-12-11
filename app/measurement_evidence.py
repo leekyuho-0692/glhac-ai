@@ -236,9 +236,11 @@ def _simple_table(table):
         return False
     if any(len(tables._roles(cell)) > 1 for cell in block["header"] if cell):
         return False
-    if 0 < header_row <= len(rows):
-        if any(tables._roles(cell) for cell in rows[header_row - 1] if cell):
-            return False
+    # Any role label above the header (a vertically merged parent group or a
+    # third header level, e.g. "Positive control"/"Spec" spanning rows 1-2)
+    # makes column meaning depend on rows we do not resolve.
+    if any(tables._roles(cell) for row in rows[:header_row] for cell in row if cell):
+        return False
     header_like = {"result", "unit", "control", "limit", "lod", "method"}
     for row in rows[block["header_end"] + 1:]:
         # Data rows carry values and an analyte/sample label. A role label in the
