@@ -839,6 +839,7 @@ def _intake_check(db, c, lang, *, sources=None):
         row["certificate_issuers"] = list(dict.fromkeys(c["issuer"] for c in candidate["certificates"]))
         needs_evidence = (candidate["needs_confirmation"] and not row["certificate_linked"]
                           and not candidate.get("own_product")
+                          and not candidate.get('usage_review_required')
                           and row["group"] != "processing_aid")
         if needs_evidence:
             makers = list(dict.fromkeys(row[k] for k in ("manufacturer", "supplier") if row.get(k)))
@@ -847,7 +848,7 @@ def _intake_check(db, c, lang, *, sources=None):
         codes = []
         if needs_evidence:
             codes.append("origin_missing" if row["group"] == "packaging" else "certificate_missing")
-        elif row["group"] == "processing_aid" and candidate["needs_confirmation"]:
+        elif (row["group"] == "processing_aid" or candidate.get('usage_review_required')) and candidate["needs_confirmation"]:
             codes.append("staff_review")
         if candidate["registered"]:
             registered.append({"material_id": candidate["material_id"], **row, "reason_codes": codes})

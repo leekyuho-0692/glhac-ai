@@ -25,7 +25,7 @@ def parse(text):
     title = title_evidence(text)
     if not title:
         return None
-    lines = str(text).splitlines()
+    lines = str(text).replace('\f', '\n\f\n').split('\n')
     report = {"title": title, "in_source": True, "ingredients": [], "unread_rows": []}
     labels = {"product_name": r"제\s*품\s*명", "manufacturer": r"명\s*칭\s*\(\s*상\s*호\s*\)"}
     for key, pattern in labels.items():
@@ -42,6 +42,7 @@ def parse(text):
                 report[key + "_evidence"] = line if value in line else line + "\n" + lines[index + 1]
                 break
     in_table, pending_number, expected_count, table_rows = False, None, None, 0
+    unread_footer = False
     numbers = []
     end_headers = {"용도", "용법", "용도용법", "용도및용법", "보관", "보관방법", "포장", "포장재질",
                    "포장방법", "영양성분", "작성방법", "품목의특성", "보고합니다", "위생관리법", "식품위생법"}
@@ -52,14 +53,29 @@ def parse(text):
             report["unread_rows"].append(item)
 
     for index, line in enumerate(lines):
+        if '\f' in line:
+            in_table, pending_number = False, None
+            unread_footer = False
+            continue
         compact = re.sub(r"\s+", "", line)
         if re.search(r"원재료명|성분명", compact) and re.search(r"배합|함량|또는|^원재료명$|^성분명$", compact):
             if count := re.search(r"총\s*(\d+)\s*(?:종|개|건)", line):
                 expected_count = int(count[1])
             in_table = True
+            unread_footer = False
             table_rows = 0
             continue
+        if unread_footer and compact:
+            unread(line, index, 'unread_continuation')
         if not in_table or not compact:
+            continue
+        if re.match(r'^\s*[|]?\s*(?:용도\s*[·ㆍ-]?\s*용법|용도\s*및\s*용법|보관방법|포장방법|포장단위|성상|제품정보)', line):
+            if pending_number is not None:
+                unread(line, index, 'early_termination')
+            if re.sub(r'\s+', '', line) not in end_headers:
+                unread(line, index, 'unread_continuation')
+                unread_footer = True
+            in_table, pending_number = False, None
             continue
         cells = [c.strip() for c in re.split(r"\s{2,}|[|ㅣ\t]|(?<=%)\s+(?=\d{1,3}\s+[가-힣A-Za-z])", line) if c.strip()]
         has_ratio = bool(re.search(r"\d+(?:\.\d+)?\s*%", line))

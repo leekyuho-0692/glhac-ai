@@ -1959,7 +1959,11 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
         if ext == "pdf":
             from .manufacturing_report import TITLE as report_title
             is_report_file = edition and bool(report_title.search(_nfc(name)))
+            report_layout = is_report_file or (edition and bool(re.search(r'수입\s*신고.*시험\s*성적', _nfc(name))))
             fields, parts, used, total_chars, line_offset = {}, [], 0, 0, 0
+            context_parts, layout_parts, context_chars = [], [], 0
+            context_complete = True
+            report_rotation = None
             context = {}
             with pdf_document(stream=data, filetype="pdf") as doc:
                 with pdf_access():
@@ -1979,6 +1983,8 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                     with pdf_access():
                         pg = doc[index]
                         t = pg.get_text()
+                        context_text = t
+                        layout_text = pg.get_text(sort=True) if edition else t
                         if edition and within_limit:
                             from .measurement_tables import pdf_page
                             pdf_page(fields, pg)
@@ -1992,10 +1998,45 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                     if needs_ocr:
                         record_pdf_render_limit(fields, index + 1, _dpi, render_dpi)
                         if png is not None:
-                            ocr = _ocr_bytes(png, "png")
+                            ocr_lines = []
+                            ocr = _ocr_bytes(png, "png", ocr_lines) if edition else _ocr_bytes(png, "png")
+                            original_ocr = str(ocr)
+                            if edition and ocr_lines:
+                                ocr = _ParsedText('\n'.join(_ocr_kept(ocr_lines)), getattr(ocr, 'parse_fields', {}))
+                            # Some reports are sideways images with /Rotate=0.
+                            # Retry only a named report and accept only a real title.
+                            from .manufacturing_report import title_evidence
+                            report_heading = lambda value: title_evidence(value) or re.search(
+                                r'원\s*재\s*료\s*명.*(?:배합|함량)|제\s*조\s*방\s*법', value)
+                            if (is_report_file and not report_heading(ocr)
+                                    and not getattr(ocr, 'parse_fields', {}).get('_ocr_error')):
+                                for angle in ((report_rotation,) if report_rotation else (90, 270, 180) if index == 0 else ()):
+                                    _check_intake_stopped()
+                                    with pdf_access():
+                                        import fitz
+                                        rotated = pg.get_pixmap(matrix=fitz.Matrix(render_dpi / 72, render_dpi / 72).prerotate(angle)).tobytes('png')
+                                    rotated_lines = []
+                                    candidate = _ocr_bytes(rotated, 'png', rotated_lines)
+                                    if rotated_lines:
+                                        candidate = _ParsedText('\n'.join(_ocr_kept(rotated_lines)), getattr(candidate, 'parse_fields', {}))
+                                    if report_heading(candidate):
+                                        ocr = candidate
+                                        report_rotation = angle
+                                        fields.setdefault('_ocr_rotations', []).append({'page': index + 1, 'degrees': angle})
+                                        break
                             fields.update(getattr(ocr, "parse_fields", {}))
-                            t = str(ocr) or t
+                            # Preserve the legacy extraction text/measurements for
+                            # ordinary PDFs. Line layout is supplementary evidence.
+                            t = (str(ocr) if report_layout else original_ocr) or t
+                            layout_text = context_text = str(ocr) or t
                     del png
+                    if edition:
+                        context_chars += len(context_text)
+                        if context_chars <= PDF_MAX_TEXT_CHARS:
+                            context_parts.append(context_text + '\f\n')
+                            layout_parts.append(re.sub(r'[^\S\n]+', ' ', layout_text) + '\f\n')
+                        else:
+                            context_complete = False
                     t += "\f\n" if edition else "\n"
                     total_chars += len(t)
                     if within_limit:
@@ -2014,6 +2055,15 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                     line_offset += t.count("\n")
                 if total_chars > PDF_MAX_TEXT_CHARS:
                     _record_truncation(fields, "chars", PDF_MAX_TEXT_CHARS, total_chars)
+            if edition:
+                from . import screening
+                from .preassess_sds import sections
+                from .preassess_context import pdf_evidence
+                sds = sections(''.join(layout_parts))
+                if sds:
+                    fields['_sds_sections'] = sds
+                if context_complete and screening._CACHE['by_alias']:
+                    fields['_preassess_pdf_context'] = pdf_evidence(''.join(context_parts), name)
             return _ParsedText("".join(parts), fields)
         if ext in ("txt", "csv"):
             return _decode_text(data)
@@ -2222,6 +2272,10 @@ def certificate_invalid_marker(filename, text):
         if state and marker.match(value[state.end():]):
             return hit[0]
         before, after = value[:hit.start()], value[hit.end():]
+        if (os.environ.get('GLHAC_EDITION') == 'preassess' and
+                re.search(r'cancelled|canceled', hit[0], re.I) and
+                _previous_certificate_reference(value, context)):
+            continue
         if (re.match(r"\s+(?:if|unless|without)\b", after, re.I)
                 or re.search(r"\bmay\s+be\s*$|변조\s*시\s*$", before, re.I)
                 or re.match(r"^(?:previous|formerly|history|이전)\b", value, re.I)
@@ -2233,6 +2287,27 @@ def certificate_invalid_marker(filename, text):
         if re.search(r"\bsample\s+(?:halal\s+)?certificate\b|\bcertificate\s+sample\b", value, re.I):
             return "sample"
     return None
+
+
+def _previous_certificate_reference(line, text):
+    """An origin certificate's remarks can cancel a different numbered original.
+
+    Require both identifiers and the remarks boundary; a cancellation of this
+    certificate or an ambiguous reference remains invalid/reviewable.
+    """
+    text = next((page for page in text.split('\f') if line in page), text)
+    reference = re.search(r'certificate\s*(?:no\.?|number)\s*[:：#]?\s*(\d{10,})(?=Dated|\s|[.,]|$)', line, re.I)
+    remarks = re.search(r'\bremarks\b', text, re.I)
+    if not reference or not remarks or not re.search(r'certificate\s+of\s+origin', text, re.I):
+        return False
+    head = text[:remarks.start()]
+    # Number and label can be separated by the serial-number value in PDF OCR.
+    current = re.search(r'certificate\s*(?:no\.?|number)\s*[:：#]?[^\n]*\n(?:[^\n]*\n){0,2}?\s*(\d{10,})\b', head, re.I)
+    if not current:
+        current = re.search(r'certificate\s*(?:no\.?|number)\s*[:：#]?\s*(\d{10,})\b', head, re.I)
+    if not current:
+        current = re.search(r'(?m)^\s*(\d{10,})\s*\n\s*Certificate\s*(?:No\.?|Number)\s*$', head, re.I)
+    return bool(current and current[1] != reference[1])
 
 
 def _request_document(filename, text):
@@ -4015,6 +4090,11 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
                         evidence[key] = chunk_evidence[key]
     selected = (rule_type or doc_type or "other") if failure else (detected or selected)
     structural_mismatch = False
+    if os.environ.get('GLHAC_EDITION') == 'preassess':
+        from .manufacturing_report import title_evidence
+        if rule_type == 'coa_msds' and title_evidence(text):
+            structural_mismatch = selected != 'coa_msds'
+            selected = 'coa_msds'
     if _parse_ingredient_markers(text) is not None:
         structural_mismatch = selected != "material_list"
         selected = rule_type = "material_list"
@@ -4059,15 +4139,41 @@ def _form_or_photo(name, text):
     from .application_form import is_application_form
     from .manufacturing_report import parse as parse_report
     report = parse_report(text) if os.environ.get("GLHAC_EDITION") == "preassess" else None
-    if report and report["ingredients"]:
+    if report and report['ingredients']:
         fields = {"_manufacturing_report": report,
                   "material_names": list(dict.fromkeys(item["name"] for item in report["ingredients"])),
                   "_sources": {"material_names": "structural"},
                   "_classification": {"source": "structural", "review": not report["composition_read"],
                                       "rule_type": "coa_msds"}}
+        uncertain = [item for item in report['ingredients'] if '%' in item['name'] and not report['composition_read']]
+        if uncertain:
+            names = {item['name'] for item in uncertain}
+            fields['material_names'] = [name for name in fields['material_names'] if name not in names]
+            fields['_scope_pending'] = [{'kind': 'material_names', 'value': item['name'],
+                'suspect': 'unread_report_row', 'suspect_reason': '성분명에 수치가 섞인 불완전 OCR 행 · 담당자 원문 확인',
+                'evidence': item['evidence']} for item in uncertain]
         _measurement_fields(fields, text, filename=name)
-        return {"doc_type": "coa_msds", "confidence": .95, "decided_by": "structural",
+        return {"doc_type": "coa_msds", "confidence": .95 if report['composition_read'] else .7, "decided_by": "structural",
                 "fields": fields, "field_sources": fields["_sources"]}
+    if os.environ.get('GLHAC_EDITION') == 'preassess' and not certificate_invalid_marker(name, text) and not _request_document(name, text):
+        # Korean certificate titles can follow the table fields in native PDF
+        # reading order. Filename alone, a checklist mention or an acronym in a
+        # process description is insufficient. AI may still review every field.
+        title = re.search(r'(?m)^\s*안전\s*관리\s*인증\s*\(\s*HACCP\s*\)\s*적용\s*인증서\s*$', text, re.I)
+        if title and re.search(r'HACCP', name, re.I):
+            fields = _deterministic_fields('quality_cert', text) or {}
+            fields['_classification'] = {'source': 'structural', 'review': True,
+                'rule_type': 'quality_cert', 'evidence': title[0].strip()}
+            _measurement_fields(fields, text, doc_type='quality_cert', filename=name)
+            return {'doc_type': 'quality_cert', 'confidence': .9, 'fields': fields, 'decided_by': 'structural'}
+        # A bundle named as a test report may start with an import declaration.
+        # Retain the full original and mark the identified title for staff review.
+        title = re.search(r'(?mi)^\s*Product\s+Quality\s+Inspection\s+Report\s*$', text)
+        if title and re.search(r'시험\s*성적서', name):
+            fields = {'_classification': {'source': 'structural', 'review': True,
+                'rule_type': 'coa_msds', 'evidence': title[0].strip()}}
+            _measurement_fields(fields, text, doc_type='coa_msds', filename=name)
+            return {'doc_type': 'coa_msds', 'confidence': .8, 'fields': fields, 'decided_by': 'structural'}
     if "[제품목록]" in (text or "") and "[전성분표]" not in text and MATRIX_MARK not in text:
         names = list(dict.fromkeys(n.strip() for n in re.findall(r"\[제품/시트:\s*([^\]]+)\]", text) if n.strip()))
         if names:

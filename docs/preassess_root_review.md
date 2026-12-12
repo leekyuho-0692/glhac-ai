@@ -213,3 +213,73 @@ GLHAC_LLM_PROVIDER=none /Users/dany/glhac-wt-bizparse/.venv/bin/python \
 - `_docx_parts` 문단·표 순서 변경(원래: 문단 전체 → 표 전체)
 - `_xlsx_form_sheet`/`_form_or_photo`의 GLHAC 양식(Form.1~5) 처리: `[제품목록]`·제품명 줄 추가, 명시 유형(`coa_msds`/`halal_certificate`) 파싱 단락, Form 6~10 열 처리
 - 원칙: 메인 본문·분류는 1c99df6 형식, 추가로 읽은 내용은 위험 검사에만 사용(엑셀 원문 시트와 같은 방식). 메인 대조 테스트로 확인.
+
+## 실서버 2차 실행 잔여 결함 수정 — 2026-12-12
+
+작업 기준은 `feat/preassess-edition`, `4884048`이다. 커밋·배포·새 의존성 설치 없이 작업 트리만 수정했다. 지정된 cli-v2를 먼저 호출했으나 설계 포트에서 `api.openai.com` DNS/연결 실패로 `REJECT`되었다(trace `5da3fb18`). 사용자 AGENTS.md의 실패 시 fallback 규칙으로 직접 수정했다. 읽기 전용 패키지를 코드로 실행하거나 import하지 않았고 저장소로 복사하지 않았다. 원문 렌더, OCR 캐시, 격리 DB, 재현 결과는 `/private/tmp/pe-round2/`에만 두었다.
+
+### 결함별 원인과 변경
+
+| 결함 | 원인·확인 근거 | 수정 위치와 결과 |
+|---|---|---|
+| 1. 묶음 MSDS의 시설약품이 제품 원료로 요청됨 | 167쪽 파일의 앞부분은 증빙 요약·사업자등록 등이다. 기존 판별은 앞 20줄/첫 구간에서 콜론이 있는 용도만 읽었고, 여러 SDS를 파일 단위의 한 용도로 취급했다. 실제 31쪽은 1절 용도 라벨과 값이 다른 열에 있고, 콜론 없이 살충 용도를 명시한다. 긴 Fipronil 화학명은 3절에서 줄바꿈 중간에 CAS/농도 열이 끼어 있다. | `app/preassess_sds.py:27,68`, `app/preassess_materials.py:52,502`, `app/intake.py:1960,2064`. 읽은 PDF 전체의 배치 순서 텍스트에서 각 GHS 1절의 제품명·용도와 그 3절 성분을 연결한다. 이번 원문에서 1절 13개를 확보했고, 문제 성분 6행 모두 product → processing_aid가 됐다. 용도 원문·구간 번호는 sources에 남는다. 개인위생·화장품·잔류농약 예외, 다른 SDS/성적서 구간 경계, 단일 파일의 기존 시설약품 라벨을 유지한다. 용도 구간을 못 찾으면 담당자 확인이며 업체 인증서 요청으로 보내지 않는다(`app/routers/preassess_edition.py:840`). |
+| 2. PORK-ID 음성과 MSDS 문맥 제외가 위험 목록에도 남음 | `Probability` 마스킹 자체는 동작했다. 2차 결과에도 `probability_label`, `msds_safety_section` 근거가 이미 있었다. 그러나 72쪽 PORK-ID와 167쪽 MSDS 모두 `_truncated`가 있어, 표시 단계가 문서 전체를 근거 미확보로 취급하며 저장 hit를 다시 살렸다. Alcoholic beverage의 문장은 90쪽이라 저장된 40쪽 본문에도 없었다. MSDS 37·38쪽의 Probability/혈장 독성 문장, 90쪽의 alcoholic beverages 독성 분류를 원문에서 확인했다. | `app/preassess_context.py:21,87`, `app/intake.py:2066`, `app/preassess_materials.py:379,406,593`. OCR/LLM 앞부분과 별도로 읽은 native 텍스트의 문맥 scan을 보존한다. 같은 문서·같은 uid의 확인 가능한 hit만 이동한다. Pork-ID는 `negative_confirmed`와 `original_hit`·음성 근거를 보존하며 UI는 “음성 확인(근거)”를 표시한다(`app/static/preassess/i18n.json:282`). MSDS Pork/Blood plasma/Alcoholic beverage는 문맥 참고로 이동한다. 실제 조성 Ethanol/Glycerin 및 다른 문서·다른 양성 hit는 유지한다. 근거 없는 과거 tail hit는 계속 `evidence_unavailable`이다. |
+| 3-a. 우유·식초 제조보고서 인식 | 우유는 native text가 없는 4쪽 스캔이고 `/Rotate=0`인데 내용이 옆으로 돌아가 있다. 식초는 1쪽 이미지 위에 메일 인쇄 머리글만 native text로 남아 있다. 두 문서 모두 원문 제목은 읽을 수 있다. 기존 OCR은 줄을 한 줄로 합쳐 제목 판별을 방해했고, 제목을 읽어도 성분 표가 없으면 성공한 AI `other`가 규칙 유형을 덮었다. | `app/intake.py:1962,2009,4095,4148`, `app/manufacturing_report.py:24`. 제조보고서 OCR의 줄과 페이지 경계를 유지하고, 제목/보고서 구조를 확인한 회전만 채택한다. 다음 스캔 쪽도 같은 회전으로 보고서 구조가 확인될 때만 채택한다. 제목 근거가 있으면 coa_msds로 분류하되 AI 성분 추출 fallback을 유지한다. 표 영역이 다음 페이지/용도·포장 설명까지 번지지 않게 했다. 우유 1·2쪽은 90도 보정으로 제목·원료표가 확인된다. 원료표의 세균수 등급을 OCR이 수치/기호로 잘못 읽은 후보는 원문과 함께 suspect로 남기고 업체 인증서 요청에 넣지 않는다. 원자료 저해상도/회전으로 남은 성분 판독 문제는 담당자 확인이다. |
+| 3-b. HACCP 1차→2차 유형 변동 | 실제 2쪽 PDF에 native text와 “안전관리인증(HACCP) 적용인증서” 제목이 있다. 첫 제목이 추출 순서상 회사·주소·유효기간 뒤로 밀려 있다. 1차 저장 결과는 quality_cert, 2차는 other였다. `af7c61b..4884048`의 intake 변경 커밋 및 양 끝 15개를 동일 원문으로 대조한 결과, 전부 규칙 경로는 quality_cert, AI other 응답을 재현하면 other였다. 해당 범위에서 유형 선택 규칙의 결정론적 회귀는 확인되지 않았다. | `app/intake.py:4158`. 파일명 HACCP와 실제 인증서 제목이 함께 있을 때 구조 근거로 quality_cert를 유지한다. 신청서/체크리스트/파일명 단독은 인정하지 않는다. 필드·유효성 검토는 별도로 남는다. 당시 AI 원응답/추출 로그가 제공되지 않았으므로 실서버 발생 원인을 특정 커밋으로 단정하지 않는다. 확인한 취약 경로는 기존의 AI 유형 우선이며 이를 재현·차단했다. 커밋 대조 기록: `/private/tmp/pe-round2/haccp-history-1212.json`. |
+| 3-c. 가공소금 파일 구분 | 요청의 `5 가공소금(수입신고필증 시험성적서).pdf`는 품목제조보고서가 아니다. 5쪽 묶음은 수입신고필증·수입신고확인증·도장·품질 시험성적·원산지증명서다. 별도 `5 가공소금(시험성적서 품목제조보고서).pdf` 3쪽 묶음에 제조보고서가 있고, 2차 결과의 대표본은 이미 coa_msds였다. 수입 묶음 5쪽 remarks의 **서로 다른 번호의 이전 원산지 인증서 취소**가 전체 파일을 무효/other로 만들었다. | `app/intake.py:2292,4174`. 같은 페이지의 현재 번호·remarks·취소된 다른 번호가 모두 확인된 경우에만 과거 인증서 참조로 구분한다. 현재 번호의 취소·상태 취소·번호 불명은 기존대로 유지한다. 수입 묶음은 본문 `Product Quality Inspection Report` 제목을 근거로 coa_msds, 담당자 검토로 인식한다. 인증서 유효성을 자동 승인하지 않는다. |
+| 4. 합성 포장재 원료 기원 요청 과다 | 기존 저위험 목록은 짧은 PE/PET 등과 일부 정확한 별칭뿐이어서 IUPAC polymer 이름, Poly(…), 한글 중합체, C.I. Pigment 및 명확한 아조 안료 이름을 놓쳤다. | `app/preassess_materials.py:146,174,195`. 포장재에서 전체 화학명 문법을 일치시킨다. 동물성/유래 단서, amide, glycer, stear, fatty acid, tallow, oleate·sorbitan, 혼합물 및 기존 고위험 screening이 우선한다. 8행이 저위험으로 이동한다. EBS·Calcium/Zinc stearate는 유지하며, PEG sorbitan oleate·animal fat coated·불완전 상표/부분 일치도 확인 대상으로 남는다. |
+
+일반 PDF의 기존 측정 추출 본문은 그대로 두고 새 OCR 줄 배치는 보조 문맥에 사용한다. 제조보고서/수입·시험 묶음에만 제목 판독용 줄 배치를 적용했다. 새 `_preassess_pdf_context`, `_sds_sections`, `_ocr_rotations`는 직원에게만 보이며 중첩 fields/history의 업체 응답에서도 숨긴다(`app/main.py:10383`).
+
+### 재현 방법과 실서버 결과와의 차이
+
+기존 `reproduce.py`를 바탕으로 `/private/tmp/pe-round2/replay-1212.py`를 만들었다. before는 `git archive 4884048`로 `/private/tmp/pe-round2/base-4884048`에 저장한 **코드만** 사용하고, after는 이 워크트리를 사용한다. 실자료는 원래 경로에서 읽는다. 저장된 실제 원재료 후보·공급사 정보·위험 hit를 재사용하며, 분류 결함은 저장 결과의 other 응답을 고정한 AI stub으로 재현한다. 새 모델 호출·서버·알림·메일은 없다. 해당 PDF는 실제 `parse_file` 경로를 거치며, OCR 서비스 대신 이미 설치된 로컬 Tesseract와 캐시를 사용한다. 다른 문서는 기존 로컬 텍스트 캐시를 사용한다.
+
+따라서 아래는 **동일한 로컬 재현 조건의 4884048 → 수정본 대조**이며 운영 재실행 수치로 표현하지 않는다. 운영 OCR/AI 원응답은 없으므로 로컬 재현과 저장된 실서버 결과는 완전히 같지 않다. 특히 질경이 사진 2건은 로컬 OCR 캐시에 글자가 없어 재업로드 actions가 두 버전 모두에 있고, 에탄올 용도 필드도 재현에 없어 제품 41/가공보조 0이다. 운영은 제품 40/가공보조 1이다. 아미라 일부 제조보고서 OCR 및 원문 전체의 위험 hit 수도 다르다. 회사 정보·사업자번호 충돌은 이번 재현/수정 범위가 아니다.
+
+| 지표 | 질경이 로컬 before → after | 아미라 로컬 before → after |
+|---|---|---|
+| 문서 / 중복 | 44 / 5 → 동일 | 82 / 30 → 동일 |
+| 원재료 행 / 고유 이름 | 79 / 75 → 동일 | 27 / 27 → 동일 |
+| 제품 / 포장 / 가공보조 | 41 / 38 / 0 → 동일 | 20 / 0 / 7 → **14 / 0 / 13** |
+| low_risk / needs_confirmation | 18 / 61 → **26 / 53** | 4 / 23 → 동일 |
+| 포장재 확인 행 / 업체 요청 고유 이름 | 24 / 23 → **16 / 15** | 0 → 0 |
+| 위험 / 문맥 참고 / 음성 선언 | 20 / 36 / 3 → 동일 | 19 / 10 / 1 → **15 / 14 / 1** |
+| suspect 후보 | 47 → 47 | 94 → 95 (불완전 우유 OCR 후보를 직원 확인으로 보존) |
+| 인식 / 미인식 / 중복 | 36 / 0 / 5 → 동일 (추가로 unreadable 2·attached 1) | 46 / 6 / 30 → **50 / 2 / 30** |
+| 업체 actions 수 | 5 → 5 | 2 → 2 |
+| 업체 actions 내용 | 공장등록증·사진 2건·제품 원료 요청은 유지; 포장재 요청 이름 **8개 감소** | 만료 인증서 갱신 2건 유지; 제품 원료 할랄인증서 요청에서 **시설약품 6개 제외** |
+| recommendation | supplement → supplement | supplement → supplement |
+| 측정 DB 행 / verdict | 32 / 전부 review → 동일 | 6 / 전부 review → **8 / 전부 review** |
+| 기존 측정 행·값 손실 | **0** | **0** (인식된 수입/시험 묶음의 납 미판독 None 행 2개 추가, 사본별 보존) |
+
+참고로 저장된 **2차 실서버**는 질경이 79행, 18 low_risk/61 확인, 제품·포장·가공보조 40/38/1, 위험·참고·음성 18/40/3이다. 아미라는 27행, 4 low_risk/23 확인, 20/0/7, 14/11/1이며 인식 47·미인식 5·중복 30이다. 이 운영 수치와 위 로컬 전후 수치를 혼합하지 않았다.
+
+아미라 지정 4개 파일은 모두 수정 후 인식된다(우유·식초·수입/시험 묶음은 coa_msds, HACCP는 quality_cert). 다른 가공소금 제조보고서 묶음도 coa_msds를 유지한다. 로컬 재현에 남은 미인식 2건은 교육수료증과 게피르 보고서다. 게피르 보고서는 운영 대표본이 product_list였지만 로컬 OCR/stub에서는 사본 other가 남는 차이로, 이번 수정으로 새로 생긴 미인식이 아니다. 수치가 불명확한 우유 성분은 자동 확정하거나 업체 요청에 추가하지 않았다.
+
+추가 검증기 `/private/tmp/pe-round2/validate-1212.py`가 두 DB의 문서 해시와 실제 읽은 **126개 문서**를 대조했다. 기존 원재료 이름과 `(document_id, param_key, value)`가 모두 after에 남고, 시설약품 6개/포장재 8개가 업체 actions에서 빠졌으며, 해당 위험 4건의 이동과 지정 문서 인식을 단언한다. 결과는 `1212-validation.json`과 `1212-validation.log`에 있다.
+
+### 테스트와 메인 OFF 대조
+
+신규 합성 회귀는 `tests/test_preassess_live_round2.py` **68개**다. SDS 혼합·동일 성분의 복수 용도·줄바꿈/CAS 열·개인위생·잔류농약·성적서 경계, 같은 uid의 다른 문서/양성/불명 결과, 근거 없는 tail, 포장재 전체 일치·동물성 단서 우선, 원문 제목·회전·페이지 경계·불완전 OCR, 직원 전용 메타데이터를 검사한다.
+
+전용판 OFF에서는 `10b43a8:app/intake.py`를 별도 모듈로 불러 규칙/AI 경로의 전체 분류 응답, 측정값과 전체 메타데이터, PDF 본문/파싱 필드, 취소 인증서 처리를 대조한다(`tests/test_preassess_live_round2.py:278`). 대조 대상의 동작 차이는 **0**이다. 공용 `main.py` 변경은 새 전용판 내부 메타데이터 3개를 업체에게 숨기는 것뿐이며 기존 측정값은 그대로 노출된다. 기존 문서에 이 새 키가 없으면 응답 변화가 없다.
+
+- 관련 Python **7개 파일, 984 passed, 152.13초**: `/private/tmp/pe-round2/1212-final-related-tests.log`.
+- 마지막 문맥 경계 보강 후 변경 영향이 있는 핵심 **6개 파일, 628 passed, 30.45초**를 재검증: `/private/tmp/pe-round2/1212-final-core-tests.log`. `tests/test_preassess_invariants.py` 전체와 기존 2,466개 변형/I1·자동확정 금지 검사를 포함한다.
+- 전용판 프런트엔드 **176 passed**: `/private/tmp/pe-round2/1212-frontend-tests.log`. 새 표시 상태는 기존 범용 렌더러와 3개 언어 사전으로 처리한다.
+- `git diff --check` 통과. 전체 CI는 실행하지 않았다. 기존 공유 venv와 기존 PyMuPDF/Tesseract만 사용했다.
+
+```bash
+GLHAC_LLM_PROVIDER=none /Users/dany/glhac-wt-bizparse/.venv/bin/python -m pytest -q \
+  tests/test_preassess_live_round2.py tests/test_preassess_invariants.py \
+  tests/test_preassess_round2.py tests/test_preassess_round3.py \
+  tests/test_preassess_round3_fix1.py tests/test_preassess_material_accuracy.py \
+  tests/test_preassess_edition.py
+node --test tests/preassess_edition.test.cjs
+/Users/dany/glhac-wt-bizparse/.venv/bin/python /private/tmp/pe-round2/replay-1212.py 1212-before
+/Users/dany/glhac-wt-bizparse/.venv/bin/python /private/tmp/pe-round2/replay-1212.py 1212-after
+/Users/dany/glhac-wt-bizparse/.venv/bin/python /private/tmp/pe-round2/validate-1212.py
+```
+
+읽기 제한/자동확정 계약은 유지한다. 40쪽 OCR/LLM 및 20만 자 상한을 늘리지 않고, 상한 이후 이미 읽는 native text를 보조 근거로 사용한다. 텍스트가 없는 상한 이후 이미지나 문맥 수집 상한 때문에 근거를 확보하지 못한 신호는 담당자 확인으로 남는다. 새 문맥 메타데이터와 회전 보정은 **재파싱 시 생성**되므로 운영의 기존 분석 결과에 반영하려면 배포 후 해당 문서 재처리가 필요하다. 이번 작업은 운영 배포나 재처리를 실행하지 않았다.

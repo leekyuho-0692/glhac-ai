@@ -6,6 +6,7 @@ Identity aliases are exact substance names, never broad ontology risk concepts.
 import re
 import unicodedata
 from functools import lru_cache
+from types import SimpleNamespace
 
 from . import intake, screening, preassess_context
 
@@ -48,8 +49,32 @@ def identity(name):
     return _key(canonical), canonical
 
 
-def source_group(doc):
+def source_group(doc, name=None):
     fields = doc.fields or {}
+    from .preassess_sds import sections, material_uses
+    body = doc.text_full or doc.text_excerpt or ""
+    segments = fields.get('_sds_sections') or sections(body)
+    base = _document_source_group(doc)
+    if len(segments) == 1 and segments[0].get('personal_care'):
+        return 'product', 'sds_section_1'
+    explicit = _document_source_group(SimpleNamespace(filename=doc.filename,
+        fields={k: v for k, v in fields.items() if k != '_source_groups'}, text_full='', text_excerpt=''))
+    if len(segments) <= 1 and explicit[0] != 'product':
+        return explicit
+    if segments:
+        uses = material_uses(name, segments) if name else segments
+        if uses:
+            groups = {s['group'] for s in uses}
+            return (min(groups, key=GROUPS.index), 'sds_section_1' if len(groups) == 1 else 'sds_mixed_uses')
+        if name:
+            # An unlocated candidate in a bundle cannot inherit another SDS's purpose.
+            return 'product', 'sds_usage_unlocated'
+    return base
+
+
+def _document_source_group(doc):
+    fields = doc.fields or {}
+    body = doc.text_full or doc.text_excerpt or ''
     if fields.get("_source_groups"):
         return min(fields["_source_groups"], key=GROUPS.index), "duplicate_uses"
     # Individual uploads may only retain the basename. Packaging/application
@@ -58,7 +83,6 @@ def source_group(doc):
         fields.get("material_type"), fields.get("category"), fields.get("usage")))
     # Only labelled usage statements supplement missing archive paths. General
     # safety paragraphs mention cleaning/packaging even for product ingredients.
-    body = doc.text_full or doc.text_excerpt or ""
     # Titles/product labels and section 1 uses describe the material's purpose.
     # Pesticide residues anywhere else in a CoA are test results, not its use.
     named = " ".join(str(fields.get(k) or "") for k in ("title", "product_name"))
@@ -126,7 +150,7 @@ _SOURCE_CHECK = re.compile(r"collagen|콜라겐|gelatin|젤라틴|stear|스테�
     r"lard|돈지|라드|우지|swine|rennet|레넷|whey|유청|유당|cysteine|시스테인|"
     r"chondroitin|콘드로이틴|squalane|스쿠알란|lanolin|라놀린|keratin|케라틴|"
     r"carmine|카민|cochineal|코치닐|wine|와인|shellac|셸락|쉘락|erucamide|oleamide|에루카|올레아|"
-    r"fatty\s*acid|지방산|oleate|올리에이트|palmitate|팔미테이트|polysorbate|폴리소르베이트|"
+    r"amide|아미드|아마이드|fatty\s*acid|지방산|oleate|올리에이트|palmitate|팔미테이트|polysorbate|폴리소르베이트|"
     r"sorbitan|소르비탄|beeswax|밀랍|chitosan|키토산|lecithin|레시틴|bone|"
     r"fragrance|flavou?r|향료|unknown|미상|혼합|mixture|blend", re.I)
 _SYNTHETIC = {_key(n) for n in (
@@ -146,11 +170,34 @@ _PLANTS = re.compile(r"^(?:병풀|레몬|보검선인장|싸리나무껍질|도�
     r"centella\s+asiatica|citrus\s+limon|aloe(?:\s+barbadensis)?|camellia\s+sinensis)\s*"
     r"(?:추출물|(?:leaf\s*|fruit\s*|root\s*)?extract)$", re.I)
 
+# Match the complete chemical name, never an arbitrary product containing a safe
+# substring. Source/animal, extract and screening checks still take precedence.
+_CHEMICAL = r"[\w\s,.'′’()\[\]{}:+/−–-]+"
+_PACKAGING_CHEMICAL = re.compile(
+    r"(?:" + _CHEMICAL + r"\b(?:co)?polymers?\s+(?:with|of)\s+" + _CHEMICAL +
+    r"|(?:co)?polymers?\s+of\s+" + _CHEMICAL +
+    r"|poly\([\w\s,.'′()\[\]:+−–-]+\)"
+    r"|[가-힣\w\s,().-]+(?:공중합체|중합체)"
+    r"|C\.?\s*I\.?\s*(?:Pigment\s+(?:Blue|Red|Yellow|Green|Black|White|Violet|Orange|Brown)|"
+    r"색소\s*(?:청색|적색|황색|녹색|흑색|백색|자색))\s*\d+(?::\d+)?"
+    r"|(?:azo|phthalocyanine|아조|프탈로시아닌)\s*(?:pigment|안료)(?:\s+\d+)?"
+    r"|(?:copper\s+)?phthalocyanine"
+    r"|(?:Benzenesulfonic\s+acid,|\d+-클로로-)" + _CHEMICAL +
+    r"(?:diazenyl|일라조)" + _CHEMICAL + r"(?:calcium\s+salt\s*\(1:1\)|칼슘\s*솔트))", re.I)
+
+
+def _packaging_low(name):
+    canonical = identity(name)[1]
+    return (_key(name) in _SYNTHETIC or _PACKAGING_LOW.fullmatch(canonical)
+            or _PACKAGING_CHEMICAL.fullmatch(canonical))
+
 
 def classify_row(row):
     names = row["original_names"]
     if row.get("blocked"):
         return "needs_confirmation", ["blocked"]
+    if row.get('usage_review_required'):
+        return 'needs_confirmation', ['source_check']
     if any(a.get("screen_result") not in ("PASS", "CLEARED") or not a.get("source_known")
            for a in row.get("registered_assessments", [])):
         return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
@@ -171,7 +218,7 @@ def classify_row(row):
     if row.get("certificates"):
         # Receipt linkage is not a validity decision. The label deliberately says linked.
         return "certificate_linked", ["certificate_document_linked"]
-    if row.get("group") == "packaging" and all(_key(n) in _SYNTHETIC or _PACKAGING_LOW.fullmatch(identity(n)[1])
+    if row.get("group") == "packaging" and all(_packaging_low(n)
                                                for n in dict.fromkeys([canonical, *names])):
         return "low_risk", ["synthetic_or_mineral_packaging"]
     if row.get("group") == "packaging":
@@ -327,6 +374,15 @@ def project(sources):
         scan, evidence = (_document_scan(text, ontology_token, doc.doc_type, doc.filename,
             tuple(certificate_products(doc)) if doc.doc_type == "halal_certificate" else ()) if can_scan
             else (fields.get("_tail_screening", {}), {}))
+        # Native text beyond the OCR/LLM prefix was scanned during PDF parsing.
+        # Resolve only UIDs covered by that evidence; unknown legacy hits survive.
+        pdf_context = fields.get('_preassess_pdf_context') or {}
+        covered = set(pdf_context.get('covered_uids', [])) if pdf_context.get('coverage') == 'available_pdf_text' else set()
+        if covered:
+            scan = {**scan,
+                    'context_exclusions': [*scan.get('context_exclusions', []), *pdf_context.get('context_exclusions', [])],
+                    'negated_hits': [*scan.get('negated_hits', []), *pdf_context.get('negated_hits', [])]}
+            evidence = {**evidence, **pdf_context.get('evidence', {})}
         context_exclusions = list(scan.get("context_exclusions", []))
         context_exclusions.extend(item for item in (fields.get("_tail_screening") or {}).get("context_exclusions", [])
                                   if item not in context_exclusions)
@@ -338,18 +394,24 @@ def project(sources):
         current_hits = scan.get("risk_hits", scan.get("haram_hits", []) if not can_scan else
                                 [h for h in scan.get("ontology_hits", [])
                                  if h["status"] in ("haram", "mushbooh") or h["severity"] == "high"])
+        if covered:
+            current_hits = [h for h in current_hits if h['uid'] not in covered] + pdf_context.get('risk_hits', [])
         current = {h["uid"] for h in current_hits}
         negated = {item.ingredient_uid for declaration in scan.get("negated_hits", [])
                    for alias, item in screening._CACHE["by_alias"].items()
                    if screening._contains_alias(screening._norm_key(declaration["declaration"]), alias, item)}
         negated.update(item['uid'] for item in scan.get('negated_hits', []) if item.get('uid'))
         for hit in [*current_hits, *[h for h in old_hits if h["uid"] not in current]]:
-            missing_context = not can_scan or fields.get("_truncated") or fields.get("_truncations")
+            missing_context = (not can_scan or fields.get("_truncated") or fields.get("_truncations")) and hit['uid'] not in covered
             resolved = not missing_context and hit["uid"] in negated and hit["uid"] not in current
             if resolved:
                 resolved_findings.add((doc.document_id, hit['name']))
             if resolved and any(item.get("uid") == hit["uid"] and item.get("reason") == "negative_test_result"
                                 for item in scan.get("negated_hits", [])):
+                declarations.extend({**item, 'name': hit['name'], 'disposition': 'negative_confirmed',
+                    'needs_confirmation': False, 'original_hit': dict(hit),
+                    'document_id': doc.document_id, 'filename': doc.filename}
+                    for item in scan['negated_hits'] if item.get('uid') == hit['uid'] and item.get('reason') == 'negative_test_result')
                 continue
             if not missing_context and hit["uid"] in excluded_uids and hit["uid"] not in current:
                 continue  # Full source sentence is retained in context_exclusions.
@@ -361,7 +423,9 @@ def project(sources):
                 "needs_confirmation": not resolved and (hit.get("status") in ("haram", "mushbooh")
                                                         or hit.get("severity") == "high")})
         declarations.extend({**item, "document_id": doc.document_id, "filename": doc.filename}
-                            for item in scan.get("negated_hits", []))
+                            for item in scan.get("negated_hits", []) if not any(
+                                d.get('document_id') == doc.document_id and d.get('uid') == item.get('uid')
+                                and d.get('evidence') == item.get('evidence') for d in declarations))
 
     for material in sorted(sources["materials"], key=lambda m: (m.name, m.material_id)):
         remember({"value": material.name, "material_id": material.material_id,
@@ -435,14 +499,22 @@ def project(sources):
         if name not in row["original_names"]:
             row["original_names"].append(name)
         if doc:
-            group, basis = source_group(doc)
-            for use in (doc.fields or {}).get("_source_groups", [group]):
+            group, basis = source_group(doc, name)
+            if basis == 'sds_usage_unlocated':
+                row['usage_review_required'] = True
+            from .preassess_sds import sections, material_uses
+            segments = (doc.fields or {}).get('_sds_sections') or sections(doc.text_full or doc.text_excerpt or '')
+            sds_uses = material_uses(name, segments)
+            for use in ([s['group'] for s in sds_uses] if len(segments) > 1 and sds_uses else
+                        [group] if sds_uses else (doc.fields or {}).get("_source_groups", [group])):
                 if use not in row["groups"]:
                     row["groups"].append(use)
             source = {"document_id": doc.document_id, "filename": doc.filename, "group": group,
                       "group_reason": basis, "original_name": name,
                       **sheet_details.get(location, {}),
                       **{k: item[k] for k in ("sheet", "row") if k in item}}
+            if sds_uses:
+                source['usage_evidence'] = [{k: s[k] for k in ('section', 'line', 'purpose', 'group')} for s in sds_uses]
             if source not in row["sources"]:
                 row["sources"].append(source)
         if item.get("material_id"):
@@ -518,7 +590,14 @@ def project(sources):
                 previous["evidence"].append(evidence)
     findings = list(unique_findings.values())
     exclusions = [item for i, item in enumerate(exclusions) if item not in exclusions[:i]]
-    declarations = [item for i, item in enumerate(declarations) if item not in declarations[:i]]
+    unique_declarations = {}
+    for item in declarations:
+        key = (item.get('document_id'), item.get('uid'), item.get('declaration'), item.get('evidence'))
+        previous = unique_declarations.get(key)
+        if previous and previous.get('original_hit') and item.get('original_hit'):
+            item = {**item, 'original_hit': {**previous['original_hit'], **item['original_hit']}}
+        unique_declarations[key] = item
+    declarations = list(unique_declarations.values())
     return {"rows": ordered, "groups": [{"key": group, "count": sum(r["group"] == group for r in ordered),
             "rows": [r for r in ordered if r["group"] == group]} for group in GROUPS],
             "suspects": suspects, "risk_keywords": findings, "negative_declarations": declarations,

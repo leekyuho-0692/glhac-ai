@@ -1,7 +1,7 @@
 """Document-context exclusions for the edition, with original evidence retained."""
 import re
 
-from . import intake, screening
+from . import intake, screening, measurement_context as mc
 
 
 _SAFETY = re.compile(r"^(?:section\s*)?(4|5|8|11|12)\s*[.:)．-]?\s*(?:응급|폭발|화재|소화|노출|독성|환경|생태|"
@@ -24,6 +24,7 @@ def prepare(text, doc_type, filename, products=()):
     safety = False
     nutrition = False
     ingredient_list = False
+    report = bool(mc._REPORT.search(filename or '') and not mc._SDS.search(filename or ''))
     certificate_rows = {intake._norm_key(p) for p in products}
     pork_result = intake._pork_measurement(text) if re.search(r"pork[ -]*id", text, re.I) else {}
     pork_negative = pork_result.get("pork_dna") == 0 and not pork_result.get("pork_dna_unclear")
@@ -41,6 +42,12 @@ def prepare(text, doc_type, filename, products=()):
 
     for line in text.splitlines(keepends=True):
         stripped = line.strip()
+        if mc._heading(mc._REPORT, line):
+            report = True
+            safety = False
+            ingredient_list = False
+        elif mc._heading(mc._SDS, line) or mc._sds_only_section(line):
+            report = False
         if _SECTION.match(stripped):
             safety = bool(_SAFETY.match(stripped))
             ingredient_list = False
@@ -49,7 +56,7 @@ def prepare(text, doc_type, filename, products=()):
             nutrition = False
         elif re.match(r"(?:product\s*(?:name)?|제품명)\s*[:：]", stripped, re.I):
             ingredient_list = False
-        if doc_type == "coa_msds" and (safety or _SAFETY_SENTENCE.search(line)):
+        if doc_type == "coa_msds" and not report and (safety or _SAFETY_SENTENCE.search(line)):
             # Explicit composition/use assertions still require review even in a
             # misnumbered safety section or mixed document.
             if not ingredient_list and not re.search(r"used\s+in\s+production", line, re.I):
@@ -75,3 +82,23 @@ def prepare(text, doc_type, filename, products=()):
         output.append(line)
     declarations = list({(item['uid'], item['evidence']): item for item in declarations}.values())
     return ''.join(output), exclusions, declarations
+
+
+def pdf_evidence(text, filename):
+    """Account for all available PDF text, even outside the OCR/LLM prefix.
+
+    This is evidence for display only. Raw tail hits and every measurement stay
+    untouched. Unknown saved hits outside this coverage must still be reviewed.
+    """
+    contextual, exclusions, declarations = prepare(text, 'coa_msds', filename)
+    raw = screening.screen_text(intake._material_scan_text(text))
+    scan = screening.screen_text(intake._material_scan_text(contextual))
+    exclusions += scan.get('context_exclusions', [])
+    declarations += scan.get('negated_hits', [])
+    hits = [h for h in scan['ontology_hits'] if h['status'] in ('haram', 'mushbooh') or h['severity'] == 'high']
+    covered = {h['uid'] for h in raw['ontology_hits']}
+    covered.update(e['uid'] for e in exclusions if e.get('uid'))
+    covered.update(e['uid'] for e in declarations if e.get('uid'))
+    return {'coverage': 'available_pdf_text', 'covered_uids': sorted(covered), 'risk_hits': hits,
+            'evidence': {h['uid']: screening.risk_evidence(contextual, h['uid']) for h in hits},
+            'context_exclusions': exclusions, 'negated_hits': declarations}
