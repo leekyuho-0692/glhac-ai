@@ -167,15 +167,8 @@ def test_04_form_guidance_is_excluded_at_numbered_row_boundary():
         *[[None, note] for note in INSTRUCTIONS], [2, "Water", "Supplier", "Korea"]]})
     parsed = intake.parse_file("Form 3-10.xlsx", raw)
     assert intake._parse_ingredient_markers(parsed)[1] == ["1,3-BG", "Water"]
+    assert all(note in parsed for note in INSTRUCTIONS)
     assert not any(note in intake._parse_ingredient_markers(parsed)[1] for note in INSTRUCTIONS)
-    # 원문 시트(안내문 원문 보존)는 전용판 본문에만 붙는다.
-    import os
-    os.environ["GLHAC_EDITION"] = "preassess"
-    try:
-        edition_text = intake.parse_file("Form 3-10.xlsx", raw)
-    finally:
-        os.environ.pop("GLHAC_EDITION", None)
-    assert all(note in edition_text for note in INSTRUCTIONS)
 
 
 def test_04_legacy_guidance_and_suspects_are_retained_with_reasons(case):
@@ -334,5 +327,5 @@ def test_origin_main_non_material_and_guidance_differences_are_explicit(case):
         [1, "Water", "Supplier", "Korea"], [None, INSTRUCTIONS[0]]]})
     before = old.parse_file("Form 3-10.xlsx", raw)
     after = intake.parse_file("Form 3-10.xlsx", raw)
-    assert INSTRUCTIONS[0] in before  # 메인 본문은 원문 시트를 붙이지 않는다(전용판 전용)
+    assert INSTRUCTIONS[0] in before and INSTRUCTIONS[0] in after
     assert old._parse_ingredient_markers(before)[1] == intake._parse_ingredient_markers(after)[1] == ["Water"]

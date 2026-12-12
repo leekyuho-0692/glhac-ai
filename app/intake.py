@@ -2045,17 +2045,10 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                              + product_labels
                              + (["[원재료 확인대기]"] + [item["value"] for item in pending] if pending else [])
                              + ["[원재료목록]"] + mats)
-                    if edition:
-                        parsed = _bounded_office_text(chain(parts, ["[원문 시트]"], _xlsx_parts(wb, "")),
-                                                      min(60000, OFFICE_MAX_TEXT_CHARS))
-                    else:
-                        # 메인: 본문은 1c99df6 그대로. 표에서 제외된 안내문·비고 행의
-                        # 할랄 위험 신호만 원문 시트로 별도 검사해 남긴다(탐지 약화 금지).
-                        parsed = _bounded_office_text(parts, min(60000, OFFICE_MAX_TEXT_CHARS))
-                        raw = _bounded_office_text(_xlsx_parts(wb, ""), min(60000, OFFICE_MAX_TEXT_CHARS))
-                        _scan_tail(parsed.parse_fields, str(raw), risks_only=True)
-                        if raw.parse_fields.get("_tail_screening"):  # 상한 밖 원문 시트의 위험 신호
-                            _merge_tail_scan(parsed.parse_fields, raw.parse_fields["_tail_screening"])
+                    # 원문 시트(표에서 제외된 안내·비고 행, 공급사 인증번호 등)는 본문에 보존한다.
+                    # 메인의 측정값 추출은 _measurement_fields 에서 원문 시트 앞까지만 본다.
+                    parsed = _bounded_office_text(chain(parts, ["[원문 시트]"], _xlsx_parts(wb, "")),
+                                                  min(60000, OFFICE_MAX_TEXT_CHARS))
                     if pending:
                         parsed.parse_fields["_material_pending"] = list({item["value"]: item for item in pending}.values())
                 else:
