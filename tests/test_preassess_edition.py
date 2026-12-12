@@ -755,9 +755,10 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
     assert any(row["status"] == "duplicate" for row in check["documents"])
     assert len(intake_mail) == 1
     mail = intake_mail[0]
-    assert "4. 다음 원재료의 공급사 할랄인증서를 올려 주세요: Gelatin" in mail["text"]
+    assert "4. 다음 원재료의 공급사 할랄인증서를 올려 주세요" in mail["text"]
+    assert "   - Gelatin |" in mail["text"] and "Gelatin" in mail["markup"]
     assert "5. " not in mail["text"]
-    actions_text = mail["text"].split("\n\n", 2)[1]
+    actions_text = mail["text"].split("[해야 할 일]", 1)[1].split("[제출 서류 현황]", 1)[0]
     assert all(value not in actions_text for value in ("Germany", "ID00110012345", "Gula Pasir", "원산지로 보임"))
     (tmp_path / "intake_mail_ko.txt").write_text(mail["subject"] + "\n\n" + mail["text"] + "\n", encoding="utf-8")
     with SessionLocal() as db:
@@ -1722,9 +1723,10 @@ def test_preassess_requires_factory_but_never_requests_sjph(client, actors, lang
     assert "sjph_manual" not in {row["doc_type"] for row in check["missing"]}
     assert "factory_registration" in {row["doc_type"] for row in check["missing"]}
     assert "sjph_manual" not in {row.get("doc_type") for row in check["actions"]}
-    _, body = pe._intake_mail(cid, check)
-    assert pe._doc_label("sjph_manual", lang) not in body
-    assert pe._doc_label("factory_registration", lang) in body
+    _, body, markup = pe._intake_mail(cid, check)
+    for content in (body, markup):
+        assert pe._doc_label("sjph_manual", lang) not in content
+        assert pe._doc_label("factory_registration", lang) in content
 
 
 def test_main_required_documents_and_empty_intake_keep_origin_contract(monkeypatch):
@@ -1825,10 +1827,11 @@ def test_unknown_files_and_photos_need_staff_review_not_reupload(client, actors,
         draft = pe._build_draft(db, case, docs)
         assert any(row.get("document_id") == docs[0].document_id and row["code"] == "UNRECOGNIZED_DOCUMENT"
                    for row in draft["sections"]["documents"]["grounds"])
-        _, body = pe._intake_mail(cid, check)
+        _, body, markup = pe._intake_mail(cid, check)
         request_lines = "\n".join(line for line in body.splitlines() if line[:1].isdigit())
         assert "unclassified.pdf" not in request_lines and "JilGyungYi Pro.jpg" not in request_lines
         assert "empty.pdf" in request_lines
+        assert pe._dictionary()[lang]["intake_mail_staff"] in markup
 
 
 @pytest.mark.parametrize("photo_first", [False, True])
@@ -2150,12 +2153,14 @@ def test_intake_ok_notice_is_receipt_only_and_uses_signup_email(client, actors, 
     assert "factory_reg_no" in {row["field"] for row in check["company"]["empty"]}
     assert len(intake_mail) == 1
     mail = intake_mail[0]; tr = pe._dictionary()[lang]
-    assert mail["to"] == "joined@example.test" and mail["markup"] is None and mail["subject_prefix"] == ""
+    assert mail["to"] == "joined@example.test" and mail["markup"].startswith("<!doctype html>") and mail["subject_prefix"] == ""
     assert mail["subject"] == tr["intake_mail_subject"].format(agency="접수기관", case_id=cid)
     assert tr["intake_received"] in mail["text"] and "Water" in mail["text"] and "ID00123456" in mail["text"]
     assert "http" not in mail["text"]
-    for internal in ("PRIVATE_HALAL_CONCLUSION", "BLOCK", "reject", "recommendation", "할랄 판정", "AI 초안"):
-        assert internal not in mail["text"]
+    for body in (mail["text"], mail["markup"]):
+        assert tr["intake_mail_disclaimer"] in body
+        for internal in ("PRIVATE_HALAL_CONCLUSION", "BLOCK", "reject", "recommendation", "할랄 판정", "AI 초안"):
+            assert internal not in body.replace(tr["intake_mail_disclaimer"], "")
     data = public_intake(client, actors, cid, lang)
     assert "draft" not in data and data["result"] is None
     assert_receipt_only(data["intake_check"])
@@ -2210,8 +2215,10 @@ def test_intake_supplement_notice_lists_missing_unreadable_and_suspect_items(cli
     assert "<script>alert(1)</script>.pdf" in mail  # Literal plain text, never markup.
     for i, action in enumerate(check["actions"], 1):
         assert f"{i}. {action['text']}" in mail
-    for internal in ("PRIVATE_ERROR_DETAIL", "screen_result", "recommendation", "할랄 판정", "AI 초안"):
-        assert internal not in mail
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;.pdf" in intake_mail[0]["markup"]
+    for body in (mail, intake_mail[0]["markup"]):
+        for internal in ("PRIVATE_ERROR_DETAIL", "screen_result", "recommendation", "할랄 판정", "AI 초안"):
+            assert internal not in body.replace(tr["intake_mail_disclaimer"], "")
     assert data["intake_notice"]["action_count"] == len(check["actions"])
     assert_receipt_only(check)
     with SessionLocal() as db:
@@ -2238,6 +2245,48 @@ def test_intake_notice_deduplicates_sent_content_and_resends_changed_content(cli
     assert len(intake_mail) == 2 and changed["content_hash"] != initial["content_hash"]
     assert changed["action_count"] == initial["action_count"] - 1
     assert "nib_business_license" not in {row["doc_type"] for row in public_intake(client, actors, cid)["intake_check"]["missing"]}
+
+
+def test_intake_html_only_change_is_hashed_and_identical_next_day_is_deduplicated(client, actors, intake_mail, monkeypatch):
+    cid = create(client, actors); documents(cid)
+    clock = fixed_notice_clock(monkeypatch, cid)
+    assert submit(client, actors, cid).status_code == 200
+    first = events(cid, "pe.intake_notice")[-1]
+    render = pe.preassess_mail.render_html
+    monkeypatch.setattr(pe.preassess_mail, "render_html", lambda view: render(view).replace("border-radius:4px", "border-radius:5px"))
+    assert submit(client, actors, cid).status_code == 200
+    second = events(cid, "pe.intake_notice")[-1]
+    assert len(intake_mail) == 2
+    assert intake_mail[0]["text"] == intake_mail[1]["text"]
+    assert intake_mail[0]["markup"] != intake_mail[1]["markup"]
+    assert first["content_hash"] != second["content_hash"]
+    mail = intake_mail[1]
+    assert second["content_hash"] == pe._intake_mail_hash(mail["to"], "ko", mail["subject"], mail["text"], mail["markup"])
+    clock.advance(86400)
+    assert submit(client, actors, cid).status_code == 200
+    latest = events(cid, "pe.intake_notice")[-1]
+    assert len(intake_mail) == 2 and latest["deduplicated"] is True
+    assert latest["content_hash"] == second["content_hash"] and latest["checked_at"] == second["checked_at"]
+
+
+def test_intake_retry_preserves_timestamp_and_both_bodies(client, actors, intake_mail, monkeypatch):
+    cid = create(client, actors); documents(cid)
+    clock = fixed_notice_clock(monkeypatch, cid)
+    attempts = []
+    def send(recipient, subject, text, markup, **kwargs):
+        attempts.append((recipient, subject, text, markup))
+        if len(attempts) == 1:
+            raise OSError("synthetic failure")
+    monkeypatch.setattr(pe.mail_delivery, "send", send)
+    assert submit(client, actors, cid).status_code == 200
+    failed = events(cid, "pe.intake_notice")[-1]
+    assert failed["status"] == "failed"
+    clock.advance(86400)
+    assert client.post(f"/pe/cases/{cid}/intake-notice/resend", headers=actors["reviewer"]["headers"]).status_code == 200
+    sent = events(cid, "pe.intake_notice")[-1]
+    assert sent["status"] == "sent" and sent["attempts"] == 1  # Manual resend starts a new attempt budget.
+    assert len(attempts) == 2 and attempts[0] == attempts[1] and "<table" in attempts[1][3]
+    assert sent["content_hash"] == failed["content_hash"] and sent["checked_at"] == failed["checked_at"]
 
 
 @pytest.mark.parametrize("failure", ["no_smtp", "no_email", "exception"])
@@ -2425,7 +2474,12 @@ def test_reading_status_matches_detail_intake_and_mail_for_all_formats(client, a
         assert row["status"] == checked[filename]["status"] == status
         assert row["status_label"] == checked[filename]["status_label"] == pe._dictionary()[lang]["intake_doc_" + status]
         assert row["recognized"] is (status == "recognized") and not row["analysis_pending"]
-        assert f"{filename} · {row['label']} · {row['status_label']}" in intake_mail[0]["text"]
+        mail_status = pe._dictionary()[lang]["intake_mail_" + (status if status in ("recognized", "unreadable") else "staff")]
+        if filename in [d["filename"] for d in check["documents"][:pe.preassess_mail.ROW_LIMIT]]:
+            assert f"{filename} | {row['label']} | {mail_status}" in intake_mail[0]["text"]
+        else:
+            assert pe._dictionary()[lang]["intake_mail_more"].format(
+                count=len(check["documents"]) - pe.preassess_mail.ROW_LIMIT) in intake_mail[0]["text"]
         actions = [a for a in check["actions"] if a.get("document_id") == row["document_id"]]
         if status in ("recognized", "attached"):
             assert actions == []
@@ -2545,7 +2599,7 @@ def test_intake_upload_does_not_send_and_disabled_mode_preserves_legacy(client, 
     assert not intake_mail and not events(cid, "pe.intake_notice")
 
 
-def test_intake_mail_wire_is_plain_text_and_existing_mail_defaults_are_unchanged(monkeypatch):
+def test_optional_plain_text_delivery_and_existing_mail_defaults_are_unchanged(monkeypatch):
     from app import mail_delivery
     captured = []
     class SMTP:

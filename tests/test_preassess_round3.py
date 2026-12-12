@@ -176,8 +176,12 @@ def test_renewal_actions_and_mail_include_expired_invalid_once(case, lang):
     expired = next(a for a in actions if a['reason'] == 'expired')
     assert len(expired['documents']) == 1
     assert 'expired.pdf / HQ-12345678' in expired['text']
-    _, body = pe._intake_mail(case[1].case_id, check)
-    assert all(a['text'] in body for a in actions)
+    _, body, markup = pe._intake_mail(case[1].case_id, check)
+    for action in actions:
+        for document in action['documents']:
+            assert document['filename'] in body and document['cert_no'] in body
+            assert document['filename'] in markup and document['cert_no'] in markup
+    assert pe._dictionary()[lang]['intake_mail_action_certificate_renewal'] in body
     assert not any(w in json.dumps(actions, ensure_ascii=False).lower() for w in ('haram', 'mushbooh', '위험', 'reject', 'verdict'))
 
 

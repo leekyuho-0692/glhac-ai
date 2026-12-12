@@ -29,6 +29,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import get_route_path
 
 from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
+from .. import preassess_mail
 
 
 def enabled():
@@ -880,35 +881,37 @@ def _intake_check(db, c, lang, *, sources=None):
             "missing": missing, "actions": actions, "ok": not actions}
 
 
-def _intake_mail(case_id, check):
-    tr = _dictionary()[check["lang"]]
+def _intake_mail_view(case_id, check, *, checked_at=None):
+    lang = _intake_lang(check.get("lang"))
     agency = (os.environ.get("GLHAC_PE_ORG_NAME") or "").strip() or "Halal Pre-Assessment"
-    # Header values cannot contain line breaks. Body is text/plain, including filenames.
-    subject = tr["intake_mail_subject"].format(agency=" ".join(agency.splitlines()), case_id=case_id)
-    lines = [tr["intake_title"], tr["intake_case_number"].format(case_id=case_id), "",
-             tr["intake_received" if check["ok"] else "intake_supplement"]]
-    if check["actions"]:
-        lines.extend(f"{i}. {action['text']}" for i, action in enumerate(check["actions"], 1))
-        lines.extend(["", tr["intake_resubmit"]])
-        url = os.environ.get("GLHAC_PE_PUBLIC_URL", "").strip()
-        if url:
-            lines.append(tr["intake_access"].format(url=url))
-    lines.extend(["", tr["files"]])
-    lines.extend(f"- {row['filename']} · {row['label']} · {row['status_label']}" for row in check["documents"])
-    for key, title in (("registered", "intake_registered"), ("needs_confirmation", "intake_confirmation")):
-        lines.extend(["", tr[title]])
-        for row in check["materials"][key]:
-            certificate = (tr["intake_certificate_linked"].format(numbers=", ".join(row["certificate_numbers"]))
-                           if row["certificate_linked"] else " · ".join(
-                               tr["intake_reason_" + code] for code in row.get("reason_codes", [])))
-            if not certificate and row["group"] != "packaging" and not row.get("own_product"):
-                certificate = tr["intake_reason_staff_review" if row["group"] == "processing_aid" else "intake_reason_certificate_missing"]
-            lines.append(f"- {row['name']}" + (f" · {certificate}" if certificate else ""))
-        if not check["materials"][key]:
-            lines.append(tr["intake_none"])
-    if count := check["materials"].get("reviewer_confirmation_count"):
-        lines.extend(["", tr["intake_reviewer_values"].format(count=count)])
-    return subject, "\n".join(lines)
+    # Direct previews get a timestamp too; an explicit empty string is reserved
+    # for the time-independent comparison used by delivery below.
+    if checked_at is None:
+        checked_at = datetime.now(timezone.utc).isoformat()
+    return preassess_mail.prepare(case_id, {**check, "lang": lang}, _dictionary()[lang], _doc_labels(lang),
+        agency=agency, checked_at=_report_time(checked_at)[1] if checked_at else "",
+        public_url=os.environ.get("GLHAC_PE_PUBLIC_URL", ""))
+
+
+def _intake_mail_text(case_id, check, *, checked_at=None):
+    return preassess_mail.render_text(_intake_mail_view(case_id, check, checked_at=checked_at))
+
+
+def _intake_mail_html(case_id, check, *, checked_at=None):
+    return preassess_mail.render_html(_intake_mail_view(case_id, check, checked_at=checked_at))
+
+
+def _intake_mail(case_id, check, *, checked_at=None):
+    view = _intake_mail_view(case_id, check, checked_at=checked_at)
+    # Preserve the existing subject format, without allowing header line breaks.
+    subject = view["tr"]["intake_mail_subject"].format(
+        agency=" ".join(view["agency"].splitlines()), case_id=" ".join(str(case_id).splitlines()))
+    return subject, preassess_mail.render_text(view), preassess_mail.render_html(view)
+
+
+def _intake_mail_hash(recipient, lang, subject, text, markup):
+    return hashlib.sha256(json.dumps([recipient, lang, subject, text, markup],
+        ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
 def _notice_events(db, case_id):
@@ -974,10 +977,17 @@ def _deliver_intake_notice(case_id):
                 return
             org = db.get(_m.models.Org, c.org_id)
             recipient = ((org.profile_ext or {}).get("company_email") or "").strip() if org else ""
-            subject, text = _intake_mail(case_id, check)
-            digest = hashlib.sha256(json.dumps([recipient, lang, subject, text],
-                ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-            payload.update(to=recipient, ok=check["ok"], action_count=len(check["actions"]), content_hash=digest)
+            # Compare both rendered alternatives before adding the inspection time.
+            # Reuse the first timestamp for identical content, across retries and
+            # resubmissions, so a fresh clock value cannot defeat deduplication.
+            render_hash = _intake_mail_hash(recipient, lang, *_intake_mail(case_id, check, checked_at=""))
+            previous = next((e.payload or {} for e in notices
+                if (e.payload or {}).get("render_hash") == render_hash and (e.payload or {}).get("checked_at")), {})
+            checked_at = previous.get("checked_at") or draft.created_at.isoformat()
+            subject, text, markup = _intake_mail(case_id, check, checked_at=checked_at)
+            digest = _intake_mail_hash(recipient, lang, subject, text, markup)
+            payload.update(to=recipient, ok=check["ok"], action_count=len(check["actions"]), content_hash=digest,
+                           render_hash=render_hash, checked_at=checked_at)
             final = next((e.payload or {} for e in notices if
                 (e.payload or {}).get("status") in ("sent", "failed") or
                 (e.payload or {}).get("status", "").startswith("skipped_")), {})
@@ -1003,7 +1013,7 @@ def _deliver_intake_notice(case_id):
         if payload["status"] != "sending":
             return
         try:
-            mail_delivery.send(recipient, subject, text, None, subject_prefix="")
+            mail_delivery.send(recipient, subject, text, markup, subject_prefix="")
             status = "sent"
         except Exception:
             status = "failed"

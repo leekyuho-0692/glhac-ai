@@ -198,7 +198,10 @@ def test_04_identical_names_merge_with_all_sources_and_one_request(case):
     check = pe._intake_check(*case, 'ko')
     action, = [a for a in check['actions'] if a['code'] == 'material_evidence']
     assert action['text'].count('Collagen') == 1
-    assert pe._intake_mail(case[1].case_id, check)[1].count(action['text']) == 1
+    _, text, markup = pe._intake_mail(case[1].case_id, check)
+    action_text = text.split('[해야 할 일]', 1)[1].split('[제출 서류 현황]', 1)[0]
+    assert action_text.count('Collagen') == 1
+    assert markup.count('>Collagen</td>') == 2  # One request row and one material-status row.
 
 
 @pytest.mark.parametrize('name,text', [('pest_MSDS.pdf','Fipronil'),('Latex_MSDS.pdf',''),

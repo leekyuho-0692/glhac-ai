@@ -288,8 +288,10 @@ def test_07_public_receipt_is_neutral_and_requests_only_unlinked_confirmation(ca
     assert not any(a["code"] == "material_confirmation" for a in check["actions"])
     requests = [a["text"] for a in check["actions"] if a["code"] == "material_evidence"]
     assert requests and "병풀추출물" in requests[0] and "Water" not in requests[0]
-    _, mail = pe._intake_mail(c.case_id, check)
-    assert "요청 없음" not in mail and "면제" not in mail
+    _, mail, markup = pe._intake_mail(c.case_id, check)
+    for body in (mail, markup):
+        assert "요청 없음" not in body and "면제" not in body
+        assert not any(value in body for value in ("low_risk", "blocked", "source_check"))
     assert not any(key in json.dumps(check) for key in ("low_risk", "blocked", "source_check"))
 
 
