@@ -33,6 +33,9 @@ FIELD_POLICIES = {
     "_duplicate_document_ids": "replace",  # 전용판 중복 파일 읽기 전용 보기(저장 안 함)
     "_source_groups": "replace",
     "_measurement_context_exclusions": "replace",
+    "_preassess_pdf_context": "replace",  # PDF 문맥 근거는 재추출 결과로 교체
+    "_sds_sections": "replace",  # SDS 구획별 용도·성분은 재추출 결과로 교체
+    "_ocr_rotations": "replace",  # 페이지별 OCR 회전 기록은 재추출 결과로 교체
     "_tables": "replace",
     "_tables_truncated": "replace",
     "_tables_error": "replace",
