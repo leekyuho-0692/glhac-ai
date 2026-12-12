@@ -84,7 +84,7 @@ def test_startup_recovers_then_real_worker_completes_once(recovery, monkeypatch,
     assert m._autoparse_q.qsize() == 0
 
 
-def test_recovery_retries_after_interrupted_processing(recovery, monkeypatch):
+def test_worker_failure_is_terminal_until_explicit_retry(recovery, monkeypatch):
     pending, _ = recovery
     [did] = pending()
     real_reprocess = m._reprocess_doc
@@ -97,17 +97,21 @@ def test_recovery_retries_after_interrupted_processing(recovery, monkeypatch):
     with pytest.raises(StopIteration):
         m._autoparse_worker()
     with SessionLocal() as db:
-        assert db.get(models.DocumentAsset, did).confidence is None
-    # A new process has an empty memory queue and inflight set; the DB original survives.
+        doc = db.get(models.DocumentAsset, did)
+        assert doc.confidence == 0 and doc.fields["_parse_error"] == "AUTOPARSE_FAILED"
+    # A restart does not retry exhausted failures; the original supports an explicit retry.
     monkeypatch.setattr(m, "_autoparse_q", DrainQueue(maxsize=500))
     monkeypatch.setattr(m, "_autoparse_inflight", set())
     monkeypatch.setattr(m, "_reprocess_doc", real_reprocess)
     m._startup()
+    assert m._autoparse_q.empty()
+    assert m.autoparse_enqueue(did)
     assert list(m._autoparse_q.queue) == [(did, False)]
     with pytest.raises(StopIteration):
         m._autoparse_worker()
     with SessionLocal() as db:
-        assert db.get(models.DocumentAsset, did).confidence == .8
+        doc = db.get(models.DocumentAsset, did)
+        assert doc.confidence == .8 and "_parse_error" not in doc.fields
     assert m._autoparse_recover_pending() == 0
 
 

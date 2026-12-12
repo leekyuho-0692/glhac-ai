@@ -16,6 +16,15 @@ function apiHarness(){
 const payload={filename:'한글.pdf',file_b64:btoa('AAAA'),upload_id:'request-00000000-aaaa'};
 const stored={document_id:'saved',filename:'한글.pdf',file_size:4,file_hash:digest('AAAA'),confidence:null,upload_id:payload.upload_id};
 
+test('terminal parser errors show failure instead of remaining pending or appearing complete',()=>{
+  const h=harness(),c=h.c; c.load('ent-apply-more.js');
+  c.run("globalThis.item={status:'pending'}; ENTA_applyParsedStatus(item,{confidence:0,fields:{_parse_error:'AUTOPARSE_FAILED'}})");
+  assert.equal(c.item.status,'failed'); assert.equal(c.item.verdict,'unknown');
+  assert.ok(c.item.reason);
+  c.run("ENTA_applyParsedStatus(item,{confidence:.97,fields:{}})");
+  assert.equal(c.item.status,'complete'); assert.equal(c.item.reason,'');
+});
+
 test('every file upload uses the long timeout independent of endpoint spelling',async()=>{
   for(const path of ['/cases/c1/documents','/cases/c1/parse-file','/cases/c1/sjph-evidence','/admin/forms/new-version','/feedback/1/images','/corrections/1']){
     const h=apiHarness(); await h.c.apiFetch(path,{method:'POST',body:JSON.stringify(payload)});

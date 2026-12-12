@@ -367,6 +367,7 @@ function ENTA_applyParsedStatus(it,d){
     const code=['CORRUPT','ENCRYPTED','TIMEOUT'].includes(it.ocrError)?it.ocrError:'ERROR';
     it.status='failed'; it.verdict='unknown'; it.reason=ENTA_t('upload.ocr.'+code);
   }
+  else if((d.fields||{})._parse_error){ it.status='failed'; it.verdict='unknown'; it.reason=ENTA_t('upload.analysis_failed'); }
   else if((d.fields||{})._llm_error==='LLM_UNAVAILABLE'){ it.status='complete'; it.verdict='unknown'; it.reason=ENTA_t('docs.ai_unavailable'); }
   else if((d.fields||{})._llm_error){ it.status='failed'; it.verdict='unknown'; it.reason=ENTA_t('upload.analysis_failed'); }
   else if(d.confidence!=null){ it.status='complete'; it.reason=''; }

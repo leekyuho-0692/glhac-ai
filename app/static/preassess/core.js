@@ -20,7 +20,8 @@
   }
   function analysisPending(docs) {
     return docs.some(d => d.analysis_pending === true || d.autoparse_queued === true ||
-      (Object.hasOwn(d, 'confidence') && d.confidence == null && !(d.fields || {})._ocr_error));
+      (Object.hasOwn(d, 'confidence') && d.confidence == null &&
+        !['_ocr_error', '_llm_error', '_parse_error', '_empty'].some(key => (d.fields || {})[key])));
   }
   function requestItems(value) {
     if (value.some(row => row.doc_type === 'other' && !String(row.custom || '').trim())) {

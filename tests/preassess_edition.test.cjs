@@ -54,6 +54,9 @@ test('polling waits for queued, unparsed and verification-pending documents', ()
   assert.equal(PE.analysisPending([{analysis_pending: true}]), true);
   assert.equal(PE.analysisPending([{confidence: 0, fields: {_ocr_error: 'CORRUPT'}}]), false);
   assert.equal(PE.analysisPending([{confidence: null, fields: {_ocr_error: 'CORRUPT'}}]), false);
+  for (const key of ['_parse_error', '_llm_error', '_empty']) {
+    assert.equal(PE.analysisPending([{confidence: null, fields: {[key]: 'failed'}}]), false);
+  }
   assert.equal(PE.analysisPending([{confidence: .99}]), false);
 });
 
@@ -123,6 +126,10 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     else if (url === '/pe/cases') data = {items: [model]};
     else if (url.startsWith('/cases/case1/documents')) data = docs;
     else if (url === '/pe/cases/case1/submit') {model.status = 'in_review'; data = {ok: true};}
+    else if (url === '/pe/cases/case1/documents/failed-doc/reprocess') {
+      model.analysis_pending = true; model.documents[0].status = 'pending';
+      model.documents[0].analysis_pending = true; data = {ok: true, autoparse_queued: true};
+    }
     else if (url === '/pe/cases/case1/intake-notice/resend') {
       model.intake_notice = {...model.intake_notice, status: 'queued', event_id: 'retry'};
       data = {ok: true};
@@ -176,6 +183,32 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
       model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} failed analysis is terminal and retry is reviewer-only`, async () => {
+    for (const role of ['applicant', 'auditor']) {
+      const app = await appHarness(role, lang);
+      app.model.documents = [{document_id: 'failed-doc', filename: 'registration.pdf',
+        doc_type: 'nib_business_license', status: 'failed', has_file: true, analysis_pending: false}];
+      await app.click(app.company);
+      assert.ok(app.get('main').textContent.includes(dict[lang].intake_doc_failed));
+      const retry = app.all().find(n => n.tagName === 'button' && n.textContent === dict[lang].reprocess);
+      assert.equal(!!retry, role === 'auditor');
+      if (retry) {
+        await app.click(dict[lang].reprocess); await tick();
+        assert.ok(app.calls.some(c => c.url.endsWith('/documents/failed-doc/reprocess') && c.method === 'POST'));
+        assert.ok(app.get('main').textContent.includes(dict[lang].file_pending));
+        app.model.analysis_pending = false;
+        app.model.documents[0].status = 'recognized'; app.model.documents[0].analysis_pending = false;
+        app.model.documents[0].identity_check = true;
+        await app.intervals[0]();
+        assert.ok(app.get('main').textContent.includes(dict[lang].nib_check_required));
+        assert.ok(!app.get('main').textContent.includes(dict[lang].intake_doc_failed));
+      }
+    }
+  });
+}
+
 const hasClass = (node, name) => (node.className || '').split(' ').includes(name);
 const uploadRows = app => app.all().filter(n => hasClass(n, 'upload-row'));
 const uploadSummary = app => app.all().find(n => hasClass(n, 'upload-summary')).textContent;

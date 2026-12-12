@@ -314,7 +314,7 @@ def _unique_documents(docs):
 
     def quality(doc):
         fields = doc.fields or {}
-        errors = any(fields.get(k) for k in ("_ocr_error", "_llm_error", "_empty"))
+        errors = any(fields.get(k) for k in ("_ocr_error", "_llm_error", "_parse_error", "_empty"))
         extracted = sum(len(fields.get(k) or []) for k in ("material_names", "product_names", "measurements"))
         extracted += sum(len(form.get(k) or []) for form in fields.get("_sheet_forms", []) for k in ("materials", "products"))
         extracted += len((fields.get("_tail_screening") or {}).get("risk_hits", []))
@@ -341,7 +341,7 @@ def _unique_documents(docs):
             duplicates[doc.document_id] = representative.document_id
         # An unsuccessful copy's diagnostics must not replace the successful
         # extraction, while its risk candidates and source rows remain in union.
-        for key in ("_ocr_error", "_llm_error", "_empty"):
+        for key in ("_ocr_error", "_llm_error", "_parse_error", "_empty"):
             if not (representative.fields or {}).get(key):
                 fields.pop(key, None)
         # Scalar representatives cannot overwrite a conflicting observation in
@@ -431,7 +431,8 @@ def _busy(docs):
     # NULL confidence also covers queue overflow / disabled / other worker processes.
     docs = [d for d in _unique_documents(docs)[0] if not attachment_status(d.filename) and d.doc_type != "product_photo"]
     return _m._problem_documents_busy(docs) or any(
-        d.confidence is None and not (d.fields or {}).get("_ocr_error") for d in docs)
+        d.confidence is None and not any((d.fields or {}).get(key)
+            for key in ("_ocr_error", "_llm_error", "_parse_error", "_empty")) for d in docs)
 
 
 def _revision(db, case_id, docs):
@@ -575,6 +576,16 @@ def _build_draft(db, c, docs, *, sources=None):
                       "text": _m._problem_document_explanation(issue, "ko"),
                       "text_by_lang": {lang: _m._problem_document_explanation(issue, lang)
                                        for lang in ("ko", "en", "id")}}
+            if issue["code"] == "OWNERSHIP_MISMATCH":
+                reason["conflicts"] = [deepcopy(row) for row in
+                    ((doc.fields or {}).get("_autofill") or {}).get("conflicts", [])
+                    if row.get("status") == "pending"]
+                owners = list(dict.fromkeys(" / ".join(str(row[k]) for k in ("used_by", "used_case_id") if row.get(k))
+                    for row in reason["conflicts"] if row.get("code") == "NIB_ALREADY_USED"))
+                if owners:
+                    for lang in reason["text_by_lang"]:
+                        reason["text_by_lang"][lang] += " [" + "; ".join(owners) + "]"
+                    reason["text"] = reason["text_by_lang"]["ko"]
             doc_issues.append(reason)
         text = doc.text_full or doc.text_excerpt or ""
         if doc.doc_type == "halal_certificate" and _m.intake.bpjph_no_expiry_format(text, doc.fields):
@@ -741,11 +752,13 @@ def _document_data(doc, lang, duplicate_of=None, *, company_name=None):
     status = attachment_status(doc.filename)
     text = doc.text_full if doc.text_full is not None else doc.text_excerpt
     if (doc.doc_type == "product_photo" and (text or "").strip()
-            and not (doc.fields or {}).get("_ocr_error") and not (doc.fields or {}).get("_empty")):
+            and not any((doc.fields or {}).get(key) for key in ("_ocr_error", "_empty", "_parse_error"))):
         status = "attached"
     if not status:
         if _busy([doc]):
             status = "pending"
+        elif (doc.fields or {}).get("_parse_error"):
+            status = "failed"
         elif (doc.fields or {}).get("_ocr_error") or (doc.fields or {}).get("_empty") or not (text or "").strip():
             status = "unreadable"
         else:
@@ -758,6 +771,9 @@ def _document_data(doc, lang, duplicate_of=None, *, company_name=None):
     return {"document_id": doc.document_id, "filename": doc.filename, "doc_type": doc.doc_type,
             "label": _doc_label(doc.doc_type, _intake_lang(lang)) or tr["other"],
             "status": status, "status_label": tr[label_key],
+            **({"identity_check": True, "identity_message": tr["nib_check_required"]}
+               if any(row.get("code") == "NIB_ALREADY_USED" and row.get("status") == "pending"
+                      for row in ((doc.fields or {}).get("_autofill") or {}).get("conflicts", [])) else {}),
             "auxiliary_doc_types": ["product_list"] if (_report_products(doc, company_name) or
                 any(f.get("products") for f in (doc.fields or {}).get("_sheet_forms", []) if f.get("form") in (3, 4))) else [],
             **({"duplicate_of": duplicate_of} if duplicate_of else {})}
@@ -773,9 +789,12 @@ def _intake_check(db, c, lang, *, sources=None):
                      for doc in sources.get("all_docs", docs)]
     for row in document_rows:
         status = row["status"]
-        if status in ("unreadable", "unsupported"):
+        if status in ("unreadable", "unsupported", "failed"):
             actions.append({"code": "document_" + status, "document_id": row["document_id"],
                             "text": tr["intake_action_" + status].format(filename=row["filename"])})
+        if row.get("identity_check"):
+            actions.append({"code": "identity_check", "document_id": row["document_id"],
+                            "text": row["identity_message"]})
     from ..cert_verify import certificate_evidence_issues
     renewals = {"expired": [], "invalid_status": []}
     for doc in docs:
@@ -1141,6 +1160,27 @@ def _case_data(db, c, user, *, detail=False, lang=None):
 @router.get("/config")
 def config(db=Depends(_m.get_db)):
     return _settings(db)
+
+
+@router.post("/cases/{case_id}/documents/{document_id}/reprocess")
+def reprocess_document(case_id: str, document_id: str,
+                       user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
+    _role(user, "auditor", "admin")
+    c = _case(db, case_id, user)
+    _m._assert_case_open(c)
+    guard_submission(db, case_id)
+    doc = db.get(_m.models.DocumentAsset, document_id)
+    if not doc or doc.case_id != case_id or not doc.content_b64:
+        raise HTTPException(404, {"code": "FILE_NOT_AVAILABLE"})
+    # Release the request's read/guard transaction before the worker writes.
+    keep_type = doc.doc_type not in (None, "other")
+    db.rollback()
+    queued = _m.autoparse_enqueue(document_id, keep_doc_type=keep_type)
+    with _m._autoparse_lock:
+        running = document_id in _m._autoparse_inflight
+    if not queued and not running:
+        raise HTTPException(503, {"code": "AUTOPARSE_UNAVAILABLE"})
+    return {"ok": True, "document_id": document_id, "autoparse_queued": True}
 
 
 @router.post("/cases")

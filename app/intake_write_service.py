@@ -48,6 +48,7 @@ FIELD_POLICIES = {
     "_original_not_stored": "replace",
     "_llm_error": "error",
     "_ocr_error": "error",
+    "_parse_error": "error",
     "_verify": "verification",
     "_autofill": "decision",
     "_autofill.applied": "decision",

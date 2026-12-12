@@ -73,7 +73,7 @@ def certificate_evidence_issues(doc, today=None, *, check_expiry=True):
         issues.append("invalid_status")
     if fields.get("_counts_as_evidence") is False:
         issues.append("excluded")
-    if fields.get("_ocr_error") or fields.get("_empty") or fields.get("_llm_error"):
+    if fields.get("_ocr_error") or fields.get("_empty") or fields.get("_llm_error") or fields.get("_parse_error"):
         issues.append("unreadable")
     if doc.get("review_status") not in (None, "approved"):
         issues.append("unapproved")

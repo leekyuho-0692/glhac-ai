@@ -1425,7 +1425,11 @@ def _assert_unique_case_identity(db, c):
         related = (other.org_id == c.org_id and c.case_id and other.case_id
                    and _renewal_root(db, c.case_id) == _renewal_root(db, other.case_id))
         if not (same_company or related):
-            raise HTTPException(409, {"code": "NIB_ALREADY_USED", "used_by": other.company_name})
+            exc = HTTPException(409, {"code": "NIB_ALREADY_USED", "message": "사업자번호 확인이 필요합니다"})
+            # Internal provenance only; never add another case ID to an HTTP detail.
+            exc.used_case_id = other.case_id
+            exc.used_by = other.company_name
+            raise exc
 
 
 @event.listens_for(SessionLocal, "before_flush")
@@ -1789,6 +1793,11 @@ PROBLEM_DOC_MSG = {
         "en": ("An error occurred during automatic document analysis.", "The required application information may not have been fully extracted.", "Ask the reviewer to retry the analysis or check the required information manually."),
         "id": ("Terjadi kesalahan saat analisis dokumen otomatis.", "Informasi yang diperlukan untuk permohonan mungkin belum diambil seluruhnya.", "Minta petugas mengulangi analisis atau periksa informasi yang diperlukan secara manual."),
     },
+    "PARSE_FAILED": {
+        "ko": ("분석 실패 — 담당자 확인", "담당자가 원본을 확인하거나 재처리할 수 있습니다."),
+        "en": ("Analysis failed — reviewer check required", "The reviewer can check the original or retry analysis."),
+        "id": ("Analisis gagal — perlu pemeriksaan petugas", "Petugas dapat memeriksa dokumen asli atau mengulangi analisis."),
+    },
     "VERIFY_ERROR": {
         "ko": ("자동 검증을 완료하지 못했습니다.", "담당자가 확인합니다 — 업체 조치 불필요."),
         "en": ("Automatic verification could not be completed.", "The reviewer will check it — no company action is required."),
@@ -1944,7 +1953,7 @@ _PKG_LABEL = {"company": "업체 정보", "product": "제품", "material": "성�
 def _document_content_ok(d):
     fields = d.fields or {}
     return bool((d.text_full or d.text_excerpt or "").strip()) and not any(
-        fields.get(k) for k in ("_empty", "_ocr_error", "_llm_error"))
+        fields.get(k) for k in ("_empty", "_ocr_error", "_llm_error", "_parse_error"))
 
 
 def _document_parse_warnings(d):
@@ -2070,7 +2079,7 @@ def _problem_document_reasons(document, measurements=()):
     fields = document.fields or {}
     reasons = []
     error = fields.get("_ocr_error")
-    primary = {"TIMEOUT": "OCR_FAILED", "ERROR": "OCR_FAILED",
+    primary = "PARSE_FAILED" if fields.get("_parse_error") else {"TIMEOUT": "OCR_FAILED", "ERROR": "OCR_FAILED",
                "ENCRYPTED": "ENCRYPTED", "CORRUPT": "CORRUPT", "BOMB": "BOMB"}.get(error)
     text = document.text_full if document.text_full is not None else document.text_excerpt
     if not primary and document.content_b64 and not (text or "").strip():
@@ -2124,10 +2133,10 @@ def _problem_document_reasons(document, measurements=()):
     ownership = ["%s: %s" % (x.get("field") or "company_name", x.get("issue") or x["code"])
                  for x in issues if x.get("code") == "company_name_mismatch"]
     # H1~H3 실제 저장 키. 사람 확인으로 해결한 conflicts는 재요청하지 않는다.
-    ownership += ["%s: %s" % (x.get("field") or "?", x["reason"])
+    ownership += ["%s: %s" % (x.get("field") or "?", x.get("code") or x["reason"])
                   for x in ((fields.get("_autofill") or {}).get("conflicts") or [])
                   if isinstance(x, dict) and x.get("status", "pending") == "pending" and
-                  x.get("reason") in ("nib_conflict", "company_conflict", "ownership_unconfirmed", "factory_conflict")]
+                  x.get("reason") in ("nib_conflict", "company_conflict", "ownership_unconfirmed", "factory_conflict", "identity_conflict")]
     if ownership:
         reasons.append({"code": "OWNERSHIP_MISMATCH", "params": {"fields": "; ".join(ownership)}})
     if fields.get("_llm_error"):
@@ -7807,8 +7816,33 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
     if profile_updates:
         case_changes["profile_ext"] = {**(c.profile_ext or {}), **profile_updates}
     if case_changes:
-        write_case(db, c, base=base_case if base_case is not None else case_snapshot(c),
-                   changes=case_changes, source="owned_autofill")
+        try:
+            # Extraction has already been flushed. Roll back only the optional
+            # identity write, including its version/provenance, on ownership conflicts.
+            with db.begin_nested():
+                write_case(db, c, base=base_case if base_case is not None else case_snapshot(c),
+                           changes=case_changes, source="owned_autofill")
+                db.flush()
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            code = detail.get("code")
+            if exc.status_code != 409 or code not in ("NIB_ALREADY_USED", "IDENTITY_CHANGE_REQUIRES_RENEWAL"):
+                raise
+            reason = "nib_conflict" if code == "NIB_ALREADY_USED" else "identity_conflict"
+            for key in applied:
+                change = changes[key]
+                conflicts.append({"field": change["field"], "scope": change["scope"],
+                    "current": change["before"], "proposed": change["value"], "reason": reason,
+                    "code": code, "status": "pending", "document_id": doc.document_id,
+                    "filename": doc.filename,
+                    **({"used_by": getattr(exc, "used_by", detail.get("used_by")),
+                        "used_case_id": getattr(exc, "used_case_id", None)}
+                       if code == "NIB_ALREADY_USED" else {})})
+                if key in previous.get("changes", {}):
+                    changes[key] = dict(previous["changes"][key])
+                else:
+                    changes.pop(key)
+            applied.clear()
     if edition_on and is_nib and "company_name" in applied and org:
         org = db.get(models.Org, c.org_id, populate_existing=True, with_for_update=True)
         if replaceable_name(org.name):
@@ -7857,7 +7891,9 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
     if reason:
         applied["skipped"] = reason
     if conflicts:
-        applied["conflicts"] = conflicts
+        # Full provenance lives on the document; events/aggregate replies need
+        # only the public conflict projection.
+        applied["conflicts"] = _document_visible_fields(conflicts, "applicant")
     return applied
 
 
@@ -8349,6 +8385,12 @@ def _autoparse_worker():
             # 자동 파싱이 실패해도 업로드는 유효하다 — 사람이 재처리를 누르면 된다.
             _autoparse_state["failed"] += 1
             log.warning("자동 파싱 실패 %s: %s", doc_id, e)
+            db.rollback()
+            try:
+                _autoparse_mark_failed(db, doc_id, case_id)
+            except Exception:
+                db.rollback()
+                log.exception("자동 파싱 실패 표시 저장 실패 %s", doc_id)
         finally:
             db.close()
             _autoparse_state["running"] = None
@@ -8358,6 +8400,25 @@ def _autoparse_worker():
                 from .routers.preassess_edition import resume_requested_submissions
                 resume_requested_submissions(case_id)
             _autoparse_q.task_done()
+
+
+def _autoparse_mark_failed(db, document_id, case_id):
+    """The worker has no retry loop; persist its exhausted exception as a terminal result."""
+    if not case_id:
+        return
+    c = _lock_case(db, case_id)
+    if c is None or sm.is_terminal(c.status):
+        return
+    d = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
+    # A concurrent/manual successful parse, or a post-commit notification error,
+    # must not be overwritten by this worker's failure.
+    if d is None or d.confidence is not None:
+        return
+    write_document_fields(db, d, base_fields=document_snapshot(d),
+                          new_fields={**(d.fields or {}), "_parse_error": "AUTOPARSE_FAILED"},
+                          source="autoparse_failed")
+    d.confidence = 0.0
+    db.commit()
 
 
 def autoparse_enqueue(document_id, keep_doc_type=False):
@@ -8428,7 +8489,7 @@ def _autoparse_recover_pending():
             .order_by(models.DocumentAsset.created_at, models.DocumentAsset.document_id).yield_per(100))
         for doc in candidates:
             fields = doc.fields or {}
-            if attachment_status(doc.filename) or any(fields.get(k) for k in ("_ocr_error", "_empty", "_llm_error")):
+            if attachment_status(doc.filename) or any(fields.get(k) for k in ("_ocr_error", "_empty", "_llm_error", "_parse_error")):
                 continue
             pending.append((doc.document_id, doc.doc_type))
             if len(pending) == 500:
@@ -8832,11 +8893,11 @@ def _failed_analyses(db, case_id):
     out = []
     for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
         fields = d.fields or {}
-        err = fields.get("_ocr_error") or fields.get("_llm_error")
+        err = fields.get("_parse_error") or fields.get("_ocr_error") or fields.get("_llm_error")
         if err:
             out.append({"document_id": d.document_id, "filename": d.filename,
                         "doc_type": d.doc_type, "error": err,
-                        "stage": "ocr" if fields.get("_ocr_error") else "llm",
+                        "stage": "parse" if fields.get("_parse_error") else "ocr" if fields.get("_ocr_error") else "llm",
                         "note": "서류 판독·분석 실패 — 재처리 또는 원본 교체가 필요합니다."})
     return out
 
@@ -8863,10 +8924,10 @@ def list_pending_extractions(case_id: str, user=Depends(auth.get_current_user),
     items = _pending_extractions(db, case_id)
     conflicts = _pending_autofill(db, case_id)
     failed = _failed_analyses(db, case_id)
-    return {"count": len(items), "items": items,
+    return _document_visible_fields({"count": len(items), "items": items,
             "conflict_count": len(conflicts), "conflicts": conflicts,
             "failed_count": len(failed), "failed": failed,
-            "note": "AI 추출값입니다 — 원본 서류와 대조한 뒤 반영하세요."}
+            "note": "AI 추출값입니다 — 원본 서류와 대조한 뒤 반영하세요."}, user["role"])
 
 
 def _extraction_review_reason(user, body):
@@ -9721,6 +9782,7 @@ def reprocess_pending(case_id: str, user=Depends(auth.require_roles("consultant"
             models.DocumentAsset.content_b64.isnot(None), models.DocumentAsset.content_b64 != "",
             or_(models.DocumentAsset.confidence.is_(None),
                 models.DocumentAsset.fields["_ocr_error"].as_string() != "",
+                models.DocumentAsset.fields["_parse_error"].as_string() != "",
                 models.DocumentAsset.fields["_llm_error"].as_string() != "")).all()]
     queued = sum(1 for i in ids if autoparse_enqueue(i, keep_doc_type=True))
     _audit(db, user, "documents.reprocess_pending", "case", c.case_id, c.case_id, {"queued": queued, "found": len(ids)})
@@ -10307,6 +10369,10 @@ def _measurement_visible_note(note, role):
 def _document_visible_fields(fields, role):
     """문서 응답 전체에 공통 적용한다. 중첩 verify·이력·추출 결과도 같은 역할 정책."""
     if isinstance(fields, dict):
+        if role not in STAFF_ROLES and fields.get("code") == "NIB_ALREADY_USED":
+            return {**{k: fields[k] for k in ("code", "field", "scope", "current", "proposed", "reason", "status",
+                                            "conflict_id", "document_id", "filename") if k in fields},
+                    "message": "사업자번호 확인이 필요합니다"}
         visible = {}
         for k, v in fields.items():
             if k == "_upload_id":

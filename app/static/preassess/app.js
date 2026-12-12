@@ -306,7 +306,7 @@
   }
   function documentState(doc) {
     // Reading/attachment facts only; never use analysis or halal verdict fields.
-    return ['recognized', 'unrecognized', 'unreadable', 'pending', 'attached', 'unsupported', 'duplicate'].includes(doc.status)
+    return ['recognized', 'unrecognized', 'unreadable', 'failed', 'pending', 'attached', 'unsupported', 'duplicate'].includes(doc.status)
       ? doc.status : doc.analysis_pending ? 'pending' : doc.recognized ? 'recognized' : 'unrecognized';
   }
   function documentStatus(doc) {
@@ -319,11 +319,11 @@
   function documentsView(parent) {
     const c = state.selected, labels = (state.config.doc_types || {})[state.lang] || {};
     const card = el('section', null, 'card document-files'); card.append(el('h2', t('files')));
-    const counts = {recognized: 0, unrecognized: 0, pending: 0, attached: 0, unsupported: 0, unreadable: 0, duplicate: 0};
+    const counts = {recognized: 0, unrecognized: 0, pending: 0, attached: 0, unsupported: 0, unreadable: 0, failed: 0, duplicate: 0};
     for (const doc of c.documents) counts[documentState(doc)]++;
     let summary = t('files_summary').replace('{total}', c.documents.length)
       .replace('{recognized}', counts.recognized).replace('{unrecognized}', counts.unrecognized).replace('{pending}', counts.pending);
-    for (const status of ['attached', 'unsupported', 'unreadable', 'duplicate']) {
+    for (const status of ['attached', 'unsupported', 'unreadable', 'failed', 'duplicate']) {
       if (counts[status]) summary += ' · ' + t('files_count_' + status).replace('{count}', counts[status]);
     }
     const toolbar = el('div', null, 'file-toolbar'), total = el('p', summary, 'file-summary');
@@ -374,7 +374,16 @@
           preview.replaceChildren(el('span', t('file_preview_label'), 'file-preview-label'), icon);
           preview.title = doc.has_file ? t('preview') : t('file_preview_unavailable');
           preview.setAttribute('aria-label', preview.title + ': ' + filename);
-          row.append(extension, name, documentChip(doc), preview); group.append(row);
+          row.append(extension, name, documentChip(doc), preview);
+          if (doc.identity_check) row.append(el('span', t('nib_check_required'), 'muted file-note'));
+          if (documentState(doc) === 'failed' && ['auditor', 'admin'].includes(state.user.role) &&
+              !['ready', 'reject'].includes(c.status)) {
+            row.append(button('reprocess', async () => {
+              await api('/pe/cases/' + c.case_id + '/documents/' + doc.document_id + '/reprocess', 'POST');
+              await reloadCase();
+            }, 'file-reprocess'));
+          }
+          group.append(row);
         }
         groups.append(group);
       }
@@ -750,9 +759,9 @@
       if (!state.user || !state.selected || locked()) return;
       const applicantPending = state.user.role === 'applicant' &&
         (state.selected.status === 'in_review' || state.selected.analysis_pending);
-      const reviewerPending = ['auditor', 'admin'].includes(state.user.role) && state.selected.intake_check &&
-        !state.selected.result && (!state.selected.intake_notice ||
-          ['queued', 'sending'].includes(state.selected.intake_notice.status));
+      const reviewerPending = ['auditor', 'admin'].includes(state.user.role) && (state.selected.analysis_pending ||
+        state.selected.intake_check && !state.selected.result && (!state.selected.intake_notice ||
+          ['queued', 'sending'].includes(state.selected.intake_notice.status)));
       if (!applicantPending && !reviewerPending) return;
       try {
         const id = state.selected.case_id, updated = await json(detailPath(id));
