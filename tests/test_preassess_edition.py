@@ -1183,6 +1183,11 @@ def test_first_real_name_connects_factory_rejects_other_company_and_allows_next_
         assert c.facility_ids == facility_ids and c.factory_address == "Jl. Pabrik Kami 1, Bogor"
         assert any(row["reason"] == "company_conflict" for row in
                    db.get(models.DocumentAsset, foreign).fields["_autofill"]["conflicts"])
+    # The accepted identity is inherited by a reassessment after staff finalizes
+    # this application; a second active application is no longer permitted.
+    assert client.post("/pe/cases", headers=actors["applicant"]["headers"], json={}).status_code == 409
+    assert submit(client, actors, cid).status_code == 200
+    assert client.post(f"/pe/cases/{cid}/finalize", headers=actors["reviewer"]["headers"], json=finalize_body()).status_code == 200
     response = client.post("/pe/cases", headers=actors["applicant"]["headers"], json={"company_name": ""})
     assert response.status_code == 200, response.text
     second_id = response.json()["case_id"]
@@ -1386,7 +1391,8 @@ def test_empty_organization_cannot_list_or_access_cases(client, actors, empty_or
 def test_changed_documents_expose_resubmission_and_clear_after_submit(client, actors):
     cid = create(client, actors); did = documents(cid); submit(client, actors, cid)
     with SessionLocal() as db:
-        doc = db.get(models.DocumentAsset, did); doc.fields = {**doc.fields, "process_steps": ["Changed"]}; db.commit()
+        # Only an actual source upload/change triggers the applicant warning.
+        doc = db.get(models.DocumentAsset, did); doc.file_hash = "changed-source-bytes"; db.commit()
     for who in ("applicant", "reviewer"):
         detail = client.get(f"/pe/cases/{cid}", headers=actors[who]["headers"]).json()
         assert detail["status"] == "in_review" and detail["draft_outdated"] is True
@@ -2734,6 +2740,9 @@ def test_manual_resend_checks_assignment_active_lease_and_dedup(client, actors, 
 def test_notice_result_commit_retries_without_resending_mail(client, actors, intake_mail, monkeypatch, failures):
     from types import SimpleNamespace
     from sqlalchemy.exc import OperationalError
+    # This fault injection targets the intake completion commit only. Reviewer
+    # journal commits are covered independently in test_preassess_workspace.
+    monkeypatch.setattr(pe.preassess_reviewer_mail, "deliver_pending", lambda cid: None)
     cid = create(client, actors); documents(cid)
     sleeps, commits = [], []
     monkeypatch.setattr(pe, "time", SimpleNamespace(sleep=sleeps.append))
@@ -3154,7 +3163,11 @@ def test_reaper_limits_batch_to_twenty_and_excludes_old_drafts_without_json_sql(
     clock.advance(8 * 86400)
     recent = []
     for _ in range(21):
-        current = create(client, actors); documents(current)
+        # Legacy history can contain several active cases in the same org.
+        # Seed those rows through the shared factory, outside the edition guard.
+        with SessionLocal() as db:
+            current = m.create_case(m.schemas.CaseCreate(company_name="PE Co <script>"), actors["applicant"], db)["case_id"]
+        documents(current)
         assert submit(client, actors, current).status_code == 200
         recent.append(current)
     clock.advance(30)

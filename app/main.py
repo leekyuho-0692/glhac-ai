@@ -12076,12 +12076,13 @@ def upload_case_document(case_id: str, body: dict = None,
                 return {"document_id": stored.document_id, "upload_id": upload_id,
                         "filename": stored.filename, "doc_type": stored.doc_type,
                         "autoparse_queued": stored.document_id in _autoparse_inflight}
-    doc_type = b.get("doc_type") or "other"
+    from .routers import preassess_edition as edition
+    supplement_item = edition.supplement_upload_hint(db, c, b) if edition.enabled() else None
+    doc_type = supplement_item["doc_type"] if supplement_item else b.get("doc_type") or "other"
     d = models.DocumentAsset(case_id=case_id, filename=fn, filename_en=_fn_en(fn), doc_type=doc_type,
                              content_b64=b64, content_type=_ctype(fn),
                              file_hash=_sha256_b64(b64), uploaded_by=user["uid"], uploader_role=user["role"],
                              fields={"_upload_id": upload_id} if upload_id else {})
-    from .routers import preassess_edition as edition
     attachment = edition.attachment_status(fn) if edition.enabled() else None
     if attachment:
         d.confidence = 0.0
@@ -12106,6 +12107,8 @@ def upload_case_document(case_id: str, body: dict = None,
     if not c.scheme_frozen:
         c.scheme_frozen = True
     db.flush()
+    if edition.enabled():
+        edition.record_supplement_upload(db, c, d, supplement_item, user)
     _audit(db, user, "document.upload", "document", d.document_id)
     # 증빙 항목에 제자리가 있으면 바로 편철 — 올려두고 어디에도 안 걸리는 문서를 없앤다
     filed = _autofile_evidence(db, case_id, d, user, allow_parse=False)
@@ -12116,7 +12119,7 @@ def upload_case_document(case_id: str, body: dict = None,
     # 사람이 유형을 정해 올렸으면 자동 파싱이 그걸 덮지 않는다 — 무엇을 낸 서류인지는
     # 올린 사람이 안다(모의심사 증거·입금증처럼 본문으로는 알 수 없는 것도 있다).
     # 본문 추출(회사명·원재료)은 그대로 하고, 유형만 보존한다.
-    queued = False if attachment else autoparse_enqueue(d.document_id, keep_doc_type=bool(b.get("doc_type")))
+    queued = False if attachment else autoparse_enqueue(d.document_id, keep_doc_type=bool(b.get("doc_type") or supplement_item))
     return {"document_id": d.document_id, "upload_id": upload_id, "filename": fn, "doc_type": d.doc_type,
             "sjph_evidence": filed, "autoparse_queued": queued}
 

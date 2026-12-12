@@ -123,7 +123,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     else if (url === '/auth/me') data = {role, username: 'test'};
     else if (url === '/auth/register') data = {role: 'applicant', username: 'new-company', token: 'new-token'};
     else if (url === '/pe/cases' && options.method === 'POST') data = model;
-    else if (url === '/pe/cases') data = {items: [model]};
+    else if (url === '/pe/cases') data = {items: role ? [model] : []};
     else if (url.startsWith('/cases/case1/documents')) data = docs;
     else if (url === '/pe/cases/case1/submit') {model.status = 'in_review'; data = {ok: true};}
     else if (url === '/pe/cases/case1/documents/failed-doc/reprocess') {
@@ -133,6 +133,14 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     else if (url === '/pe/cases/case1/intake-notice/resend') {
       model.intake_notice = {...model.intake_notice, status: 'queued', event_id: 'retry'};
       data = {ok: true};
+    }
+    else if (url === '/pe/cases/case1/reviewer-report/resend') {
+      model.reviewer_report = {...model.reviewer_report, status: 'queued', event_id: 'report-retry'};
+      data = {ok: true};
+    }
+    else if (url === '/pe/cases/case1/close-duplicate') {
+      model.status = model.stage = 'closed'; model.active = false;
+      model.closure = JSON.parse(options.body); model.can_finalize = false; data = {ok: true};
     }
     else if (url === '/pe/cases/case1/finalize') {
       const body = JSON.parse(options.body); model.status = body.verdict;
@@ -1279,3 +1287,99 @@ for (const archive of [false, true]) {
     assert.ok(uploadRows(app).some(row => row.textContent.includes(dict.en.failed)));
   });
 }
+
+test('one active case hides creation until terminal; search and sort include account and normalized number', async () => {
+  const app = await appHarness('applicant');
+  assert.ok(!app.all().some(n => n.tagName === 'button' && n.textContent === dict.en.new_case));
+  app.model.status = 'ready'; await app.click(dict.en.refresh);
+  assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict.en.new_case));
+  assert.equal(PE.activeCase({status: 'supplement'}), true);
+  assert.equal(PE.activeCase({status: 'closed'}), false);
+  const values = [{case_id: 'a', company_name: 'Zed', nib: '123-45-67890', applicant_accounts: ['jil'], status: 'in_review', priority_count: 4, updated_at: '2026-12-01'},
+    {case_id: 'b', company_name: null, applicant_accounts: ['amira'], status: 'ready', priority_count: 1, updated_at: '2026-12-02'}];
+  assert.deepEqual(PE.caseRows(values, 'JIL').map(c => c.case_id), ['a']);
+  assert.deepEqual(PE.caseRows(values, '1234567890').map(c => c.case_id), ['a']);
+  assert.deepEqual(PE.caseRows(values, '', 'ready').map(c => c.case_id), ['b']);
+  assert.deepEqual(PE.caseRows(values, '', '', 'priority').map(c => c.case_id), ['a', 'b']);
+  assert.deepEqual(PE.caseRows(values).map(c => c.case_id), ['b', 'a']);
+});
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} staff list is searchable table with summaries, account, duplicate and mail status`, async () => {
+    const app = await appHarness('auditor', lang);
+    Object.assign(app.model, {company_name_pending: true, applicant_accounts: ['applicant-01'], nib: '123-45-67890',
+      recommendation: 'supplement', missing_required_count: 3, applicant_action_count: 4, priority_count: 2,
+      reviewer_report: {status: 'sent'}, duplicate_cases: [{case_id: 'other'}]});
+    await app.click(dict[lang].refresh);
+    const table = app.all().find(n => n.tagName === 'table');
+    for (const value of [dict[lang].company_pending_short, 'applicant-01', '123-45-67890',
+      dict[lang].reviewer_report_sent, dict[lang].duplicate_warning]) assert.ok(table.textContent.includes(value));
+    assert.equal(table.children[0].children[0].children.length, 10);
+    const search = app.all().find(n => n.type === 'search');
+    search.value = 'absent'; await search.fire('input');
+    assert.ok(app.get('main').textContent.includes(dict[lang].empty));
+    search.value = 'applicant-01'; await search.fire('input');
+    assert.ok(app.get('main').textContent.includes('123-45-67890'));
+  });
+
+  test(`real ${lang} supplements are open, uploads carry item/type and submit waits for analysis`, async () => {
+    const app = await appHarness('applicant', lang);
+    Object.assign(app.model, {status: 'in_review', stage: 'intake', supplement_items: [{item_id: 'renewal-1',
+      doc_type: 'halal_certificate', label: 'Certificate', text: 'Expired two documents <script>',
+      status: 'missing', active: true, issue_count: 2}]});
+    await app.click(app.company);
+    const region = app.all().find(n => hasClass(n, 'supplements'));
+    assert.ok(region && region.tagName === 'section' && region.textContent.includes('Expired two documents <script>'));
+    assert.ok(app.get('main').textContent.includes(dict[lang].checklist_supplement.replace('{count}', 2)));
+    const input = app.all().find(n => n.type === 'file' && n.attributes['aria-label'].startsWith(dict[lang].supplement_upload));
+    input.files = [{name: 'renewal.pdf', size: 12}]; await input.fire('change'); await tick();
+    assert.equal(app.xhrs[0].body.doc_type, 'halal_certificate');
+    assert.equal(app.xhrs[0].body.supplement_item_id, 'renewal-1');
+    const submitButton = () => app.all().find(n => n.tagName === 'button' && n.textContent === dict[lang].submit_supplement);
+    assert.equal(submitButton().disabled, true);
+    app.xhrs[0].finish(); await tick();
+    assert.equal(submitButton().disabled, true);
+    app.completeAnalysis(); await app.intervals[0]();
+    assert.equal(submitButton().disabled, false);
+    await app.click(dict[lang].submit_supplement);
+    assert.ok(app.calls.some(c => c.url.endsWith('/submit')));
+    assert.ok(!app.get('main').textContent.includes(dict[lang].ai_draft));
+  });
+
+  test(`real ${lang} current status shows only confirmed result and reviewer mail controls stay private`, async () => {
+    const applicant = await appHarness('applicant', lang);
+    applicant.model.draft = {recommendation: 'reject'};
+    applicant.model.reviewer_report = {status: 'failed'};
+    await applicant.click(applicant.company);
+    assert.ok(applicant.all().some(n => n.attributes['aria-current'] === 'step'));
+    assert.ok(!applicant.get('main').textContent.includes(dict[lang].reviewer_report));
+    assert.ok(!applicant.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].pdf));
+    Object.assign(applicant.model, {status: 'ready', stage: 'final', result: {verdict: 'ready', sections: {}, at: '2026-12-12'}});
+    await applicant.click(dict[lang].refresh);
+    const card = applicant.all().find(n => hasClass(n, 'current-state'));
+    assert.ok(card.textContent.includes(dict[lang].ready));
+    assert.ok(card.children.some(n => n.tagName === 'button' && n.textContent === dict[lang].pdf));
+    const staff = await appHarness('auditor', lang);
+    staff.model.reviewer_report = {status: 'failed', event_id: 'failed'};
+    await staff.click(staff.company);
+    assert.ok(staff.get('main').textContent.includes(dict[lang].reviewer_report_failed));
+    await staff.click(dict[lang].reviewer_report_resend); await tick();
+    assert.ok(staff.calls.some(c => c.url.endsWith('/reviewer-report/resend')));
+    staff.model.reviewer_report = {status: 'sent', event_id: 'sent'};
+    await staff.intervals[0]();
+    assert.ok(staff.get('main').textContent.includes(dict[lang].reviewer_report_sent));
+  });
+}
+
+test('duplicate closure requires an internal reason and posts to the staff endpoint', async () => {
+  const app = await appHarness('admin');
+  app.model.duplicate_cases = [{company_name: '<script>Company', case_id: 'peer', href: '/pre/?case=peer'}];
+  await app.click(app.company);
+  assert.ok(app.all().some(n => n.tagName === 'a' && n.href === '/pre/?case=peer'));
+  await app.click(dict.en.close_duplicate);
+  assert.equal(app.get('message').textContent, dict.en.reason_required);
+  const reason = app.all().find(n => n.name === 'duplicate_close_reason'); reason.value = 'Checked duplicate';
+  await app.click(dict.en.close_duplicate); await tick();
+  assert.deepEqual(app.calls.find(c => c.url.endsWith('/close-duplicate')).body, {reason: 'Checked duplicate'});
+  assert.ok(app.get('main').textContent.includes(dict.en.closed));
+});

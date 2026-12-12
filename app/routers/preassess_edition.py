@@ -29,7 +29,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import get_route_path
 
 from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
-from .. import preassess_mail
+from .. import preassess_mail, preassess_cases, preassess_reviewer_mail
 
 
 def enabled():
@@ -280,8 +280,10 @@ def _latest(db, case_id, action):
     if action in ("pe.submit_requested", "pe.submit_completed"):
         return max(db.query(_m.models.WorkflowEvent).filter_by(case_id=case_id, action=action),
                    key=lambda e: ((e.payload or {}).get("request_sequence", 0), e.created_at, e.event_id), default=None)
+    tie = (literal_column("workflow_event.rowid") if db.get_bind().dialect.name == "sqlite"
+           else _m.models.WorkflowEvent.event_id)
     return (db.query(_m.models.WorkflowEvent).filter_by(case_id=case_id, action=action)
-            .order_by(_m.models.WorkflowEvent.created_at.desc(), _m.models.WorkflowEvent.event_id.desc()).first())
+            .order_by(_m.models.WorkflowEvent.created_at.desc(), tie.desc()).first())
 
 
 def _drafts(db, case_id):
@@ -296,6 +298,8 @@ def _drafts(db, case_id):
 def guard_submission(db, case_id, *, locked=False):
     """Called at the boundary and again in the upload write transaction."""
     c = None if locked else _m._lock_case(db, case_id)
+    if c:
+        _m._assert_case_open(c)
     final = _latest(db, case_id, "pe.finalized")
     if final and (final.payload or {}).get("verdict") in ("ready", "reject"):
         raise HTTPException(409, {"code": "ALREADY_FINALIZED"})
@@ -447,6 +451,31 @@ def _revision(db, case_id, docs):
                         "measurement_id": row.measurement_id, "document_id": row.document_id}
                        for key, row in sorted(_edition_measurements(db, case_id, docs).items())]}
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def _review_revision(db, case_id, docs):
+    """Semantic review inputs, excluding housekeeping writes and dedupe choice."""
+    ignored = {"_verify", "_autofill", "_upload_id", "_duplicate_document_ids"}
+    rows = sorted([[d.document_id, d.file_hash, d.doc_type,
+                    {k: v for k, v in (d.fields or {}).items() if k not in ignored},
+                    _m._problem_document_reasons(d), _document_data(d, "ko")["status"],
+                    hashlib.sha256((d.text_full or d.text_excerpt or "").encode()).hexdigest()]
+                   for d in docs], key=lambda row: row[0])
+    materials = sorted([[m.material_id, m.name, m.screen_result, m.screen_status,
+                         m.evidence_provided, m.source_known, m.source, m.cert, m.cert_no]
+                        for m in _m.sm.materials(db, case_id)])
+    quant = sorted([[r.measurement_id, r.document_id, r.param_key, r.value, r.note]
+                    for r in db.query(_m.models.MaterialMeasurement).filter_by(case_id=case_id)])
+    return hashlib.sha256(json.dumps([rows, materials, quant], sort_keys=True, ensure_ascii=False,
+                                    default=str).encode()).hexdigest()
+
+
+def _review_outdated(db, c, draft, docs):
+    if not draft:
+        return False
+    data = draft.payload or {}
+    return (data["review_revision"] != _review_revision(db, c.case_id, docs) if data.get("review_revision") else
+            data.get("source_revision") != _revision(db, c.case_id, docs))
 
 
 def _intake_sources(db, c, docs):
@@ -948,6 +977,13 @@ def _notice_claimable(payload, now):
 
 
 def _deliver_intake_notice(case_id):
+    # One post-commit task preserves the existing intake lifecycle. Reviewer
+    # reports have their own journal and are independently recoverable.
+    _send_intake_notice(case_id)
+    preassess_reviewer_mail.deliver_pending(case_id)
+
+
+def _send_intake_notice(case_id):
     """Claim the latest draft, send outside the lock, then finish only that attempt."""
     if not enabled():
         return
@@ -1094,6 +1130,7 @@ _notice_reaper_thread = None
 def _intake_notice_reaper_loop():
     while True:
         _reap_intake_notices()
+        preassess_reviewer_mail.reap()
         time.sleep(60)
 
 
@@ -1136,11 +1173,13 @@ def _current_result(db, case_id, draft):
 def _case_data(db, c, user, *, detail=False, lang=None):
     draft = _latest(db, c.case_id, "pe.draft")
     final = _current_result(db, c.case_id, draft)
-    status = (final.payload or {})["verdict"] if final else "in_review" if draft else "draft_pending"
+    closed = _m.sm.is_terminal(c.status)
+    status = "closed" if closed else (final.payload or {})["verdict"] if final else "in_review" if draft else "draft_pending"
     asg = _assignment(db, c.case_id)
     pending_name = company_name_pending(c.company_name)
     data = {"case_id": c.case_id, "company_name": None if pending_name else c.company_name,
             "company_name_pending": pending_name,
+            "nib": c.nib, "active": not closed and (not final or (final.payload or {}).get("verdict") == "supplement"),
             "created_at": c.created_at.isoformat(), "status": status,
             "reviewer": asg.get("auditor_name"), "result": _event_data(final)}
     if detail:
@@ -1160,11 +1199,20 @@ def _case_data(db, c, user, *, detail=False, lang=None):
                     documents=document_rows,
                     submit_requested=bool(_pending_submit_request(db, c.case_id)),
                     analysis_pending=_busy(docs), doc_request_history=_m._preassess_doc_requests(db, c.case_id),
-                    draft_outdated=bool(draft and not final and
-                        (draft.payload or {}).get("source_revision") != _revision(db, c.case_id, docs)))
+                    draft_outdated=bool(draft and not final and preassess_cases.documents_changed(db, c, draft, docs)))
+        data["supplement_items"] = preassess_cases.supplement_items(db, c, draft, final, docs, lang)
+        data["stage"] = ("closed" if closed else "final" if final else "analysis" if data["analysis_pending"] else
+                         "documents" if not draft or data["draft_outdated"] else
+                         "intake" if any(i["active"] for i in data["supplement_items"]) else "review")
         if user["role"] in ("auditor", "admin"):
             data["draft"] = _event_data(draft)
-            data["can_finalize"] = user["role"] == "admin" or asg.get("auditor_id") == user["uid"]
+            data["review_outdated"] = bool(draft and not final and _review_outdated(db, c, draft, docs))
+            data["can_finalize"] = not closed and (user["role"] == "admin" or asg.get("auditor_id") == user["uid"])
+            all_cases = db.query(_m.models.CaseApplication).all()
+            assignments = _m._ops_latest_assignment(db, [row.case_id for row in all_cases])
+            data["duplicate_cases"] = preassess_cases.duplicate_map(db, all_cases, assignments, user).get(c.case_id, [])
+            data["closure"] = _event_data(_latest(db, c.case_id, "pe.closed_duplicate"))
+            data["reviewer_report"] = preassess_reviewer_mail.status(db, c.case_id, draft)
     return data
 
 
@@ -1197,6 +1245,15 @@ def reprocess_document(case_id: str, document_id: str,
 @router.post("/cases")
 def create_case(body: _m.schemas.CaseCreate, user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
     _role(user, "applicant")
+    if not user.get("org_id"):
+        raise HTTPException(403, {"code": "NOT_AUTHORIZED"})
+    # Serialize the empty-set check as well as creation, across server workers.
+    _m.database.lock_chain_tail(db, "pe-org:" + user["org_id"])
+    cases = db.query(_m.models.CaseApplication).filter_by(org_id=user["org_id"]).all()
+    events = preassess_cases.event_groups(db, [c.case_id for c in cases])
+    active = next((c for c in cases if preassess_cases.active(c, events[c.case_id])), None)
+    if active:
+        raise HTTPException(409, {"code": "ACTIVE_CASE_EXISTS", "case_id": active.case_id})
     created = _m.create_case(body, user, db)
     return _case_data(db, _m._get_case(db, created["case_id"]), user, detail=True)
 
@@ -1210,15 +1267,62 @@ def list_cases(user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
             return {"items": []}
         query = query.filter_by(org_id=user["org_id"])
     cases = query.order_by(_m.models.CaseApplication.created_at.desc()).all()
-    if user["role"] == "auditor":
-        assignments = _m._ops_latest_assignment(db, [c.case_id for c in cases])
-        cases = [c for c in cases if assignments.get(c.case_id, {}).get("auditor_id") == user["uid"]]
-    return {"items": [_case_data(db, c, user) for c in cases]}
+    return {"items": preassess_cases.list_items(db, cases, user)}
 
 
 @router.get("/cases/{case_id}")
 def get_case(case_id: str, lang: str | None = None, user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
     return _case_data(db, _case(db, case_id, user), user, detail=True, lang=lang)
+
+
+class CloseDuplicateRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+@router.post("/cases/{case_id}/close-duplicate")
+def close_duplicate(case_id: str, body: CloseDuplicateRequest,
+                    user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
+    _role(user, "admin", "auditor")
+    _case(db, case_id, user)
+    c = _m._lock_case(db, case_id)
+    _case(db, case_id, user)
+    _m._assert_case_open(c)
+    if not body.reason.strip():
+        raise HTTPException(422, {"code": "REASON_REQUIRED"})
+    cases = db.query(_m.models.CaseApplication).all()
+    duplicates = preassess_cases.duplicate_map(db, cases).get(case_id, [])
+    if not duplicates:
+        raise HTTPException(409, {"code": "NO_DUPLICATE_CASE"})
+    # Edition has no billing or certification transitions. Preserve every
+    # document and event, while the common terminal guard blocks all writes.
+    before = c.status
+    _m.sm.record_event(db, c, before, "cancelled", "pe.closed_duplicate", user["role"], user["uid"],
+                       {"reason": body.reason.strip(), "duplicate_case_ids": [d["case_id"] for d in duplicates]})
+    db.info.setdefault("case_closures", set()).add(case_id)
+    c.status = "cancelled"
+    _m._notify(db, c, "pe.closed", _dictionary()[_intake_lang()]["closed_notice"], role="applicant")
+    db.commit()
+    return {"ok": True, "case_id": case_id, "status": "closed"}
+
+
+def supplement_upload_hint(db, c, body):
+    item_id = body.get("supplement_item_id")
+    if not item_id:
+        return None
+    draft = _latest(db, c.case_id, "pe.draft")
+    items = preassess_cases.supplement_items(db, c, draft, _current_result(db, c.case_id, draft),
+                                           _documents(db, c.case_id), _intake_lang())
+    item = next((row for row in items if row["item_id"] == item_id), None)
+    if not item:
+        raise HTTPException(422, {"code": "INVALID_SUPPLEMENT_ITEM"})
+    return item
+
+
+def record_supplement_upload(db, c, doc, item, user):
+    if item:
+        snapshot = {k: v for k, v in item.items() if k not in ("document_ids", "status", "active")}
+        _m.sm.record_event(db, c, c.status, c.status, "pe.supplement_upload", user["role"], user["uid"],
+                           {"item_id": item["item_id"], "document_id": doc.document_id, "item": snapshot})
 
 
 class SubmitRequest(BaseModel):
@@ -1299,12 +1403,18 @@ def _complete_submission(db, c, request, background_tasks=None):
     draft["intake_checks"] = {lang: _intake_check(db, c, lang, sources=sources) for lang in ("ko", "en", "id")}
     draft["reviewer"] = reviewer.username
     draft["draft_sequence"] = len(_drafts(db, case_id)) + 1
+    draft["submitted_document_ids"] = [d.document_id for d in docs]
+    draft["upload_revision"] = preassess_cases.document_revision(docs)
+    draft["review_revision"] = _review_revision(db, case_id, docs)
+    draft["list_summary"] = preassess_cases.draft_summary(draft)
+    draft["report_company_name"] = c.company_name
     org = db.get(_m.models.Org, c.org_id)
     recipient = ((org.profile_ext or {}).get("company_email") or "").strip() if org else ""
     check = draft["intake_checks"][_intake_lang((request.payload or {}).get("lang"))]
     draft["intake_delivery"] = {"to": recipient, "lang": check["lang"]}
     draft_event = _m.sm.record_event(db, c, c.status, c.status, "pe.draft", user["role"], user["uid"], draft)
     _queue_intake_notice(db, c, draft_event, check, user["uid"])
+    preassess_reviewer_mail.queue(db, c, draft_event, reviewer, user["uid"])
     notice = _m._notify(db, c, "pe.draft", "Pre-assessment review requested", role=reviewer.role)
     notice.payload = {"recipient_user_id": reviewer.user_id}
     _m.sm.record_event(db, c, c.status, c.status, "pe.submit_completed", "system", "auto",
@@ -1370,6 +1480,23 @@ def resend_intake_notice(case_id: str, background_tasks: BackgroundTasks,
     return {"ok": True, "case_id": case_id}
 
 
+@router.post("/cases/{case_id}/reviewer-report/resend")
+def resend_reviewer_report(case_id: str, background_tasks: BackgroundTasks,
+                           user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
+    _role(user, "admin", "auditor")
+    _case(db, case_id, user)
+    c = _m._lock_case(db, case_id)
+    _case(db, case_id, user)
+    _m._assert_case_open(c)
+    draft = _latest(db, case_id, "pe.draft")
+    if not draft:
+        raise HTTPException(409, {"code": "DRAFT_REQUIRED"})
+    preassess_reviewer_mail.resend(db, c, draft, user)
+    db.commit()
+    background_tasks.add_task(preassess_reviewer_mail.deliver_pending, case_id)
+    return {"ok": True, "case_id": case_id}
+
+
 class FinalizeRequest(_m.schemas.PreassessReviewReq):
     doc_request_items: list[dict] = Field(default_factory=list, max_length=50)
     pe_draft_id: str | None = None
@@ -1391,7 +1518,7 @@ def validate_finalization(db, c, actor, body):
     if not draft or body.get("pe_draft_id") != draft.event_id:
         raise HTTPException(409, {"code": "DRAFT_OUTDATED"})
     docs = _documents(db, c.case_id)
-    if _busy(docs) or (draft.payload or {}).get("source_revision") != _revision(db, c.case_id, docs):
+    if _busy(docs) or preassess_cases.documents_changed(db, c, draft, docs) or _review_outdated(db, c, draft, docs):
         raise HTTPException(409, {"code": "DRAFT_OUTDATED"})
     if _current_result(db, c.case_id, draft):
         raise HTTPException(409, {"code": "ALREADY_FINALIZED"})
@@ -1525,6 +1652,20 @@ def report(case_id: str, lang: str = "ko", user=Depends(_m.auth.get_current_user
         raise HTTPException(409, {"code": "REVIEW_NOT_FINALIZED"})
     if not final and not draft:
         raise HTTPException(409, {"code": "DRAFT_REQUIRED"})
+    # Pass the authorized snapshot. A concurrent resubmission must never turn
+    # an applicant's final-result download into a staff-only draft download.
+    pdf, _ = build_report_pdf(db, c, lang, draft=draft, result=final)
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": 'inline; filename="preassess_%s.pdf"' % case_id,
+        "Cache-Control": "no-store"})
+
+
+def build_report_pdf(db, c, lang, *, draft=None, draft_only=False, result=...):
+    """Identical PDF bytes for downloads and attachments of the same report."""
+    draft = draft or _latest(db, c.case_id, "pe.draft")
+    final = None if draft_only else _current_result(db, c.case_id, draft) if result is ... else result
+    if not draft and not final:
+        raise HTTPException(409, {"code": "DRAFT_REQUIRED"})
     settings = _settings(db)
     data = _event_data(final or draft)
     # Use the same dictionary as the SPA, including all three report languages.
@@ -1541,7 +1682,8 @@ def report(case_id: str, lang: str = "ko", user=Depends(_m.auth.get_current_user
         blocks.append({"type": "image", "data": logo_data, "width": 90})
     verdict = data.get("verdict") or data.get("recommendation")
     blocks += [{"type": "heading", "text": tr["report"]},
-               {"type": "para", "text": tr["company_pending"] if company_name_pending(c.company_name) else c.company_name},
+               {"type": "para", "text": tr["company_pending"] if company_name_pending(
+                   company := data.get("report_company_name", c.company_name)) else company},
                {"type": "kv", "label": tr["result"], "value": tr[verdict]},
                {"type": "kv", "label": tr["finalized_by"], "value": data.get("finalized_by") or tr["ai_draft"]},
                {"type": "kv", "label": tr["date"], "value": formatted_time}]
@@ -1595,7 +1737,7 @@ def report(case_id: str, lang: str = "ko", user=Depends(_m.auth.get_current_user
                 page.insert_text((95, page.rect.height / 2), "초안 / DRAFT", fontname="pe-korea",
                                  fontsize=48, color=(.7, .2, .2), fill_opacity=.18,
                                  morph=(fitz.Point(95, page.rect.height / 2), fitz.Matrix(30)))
-        pdf = document.tobytes(garbage=4, deflate=True)
-    return Response(pdf, media_type="application/pdf", headers={
-        "Content-Disposition": 'inline; filename="preassess_%s.pdf"' % case_id,
-        "Cache-Control": "no-store"})
+        # PyMuPDF otherwise assigns a fresh random trailer ID on each render.
+        document.xref_set_key(-1, "ID", f"[<{digest[:32]}> <{digest[:32]}>]")
+        pdf = document.tobytes(garbage=4, deflate=True, no_new_id=True)
+    return pdf, document_no
