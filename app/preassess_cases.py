@@ -39,7 +39,7 @@ def current_result(events, draft):
 def active(c, events):
     if _pe()._m.sm.is_terminal(c.status):
         return False
-    final = current_result(events, latest(events, "pe.draft"))
+    final = latest(events, "pe.finalized")
     # A request for supplements remains the same application and round history.
     return not final or (final.payload or {}).get("verdict") not in ("ready", "reject")
 
@@ -75,6 +75,7 @@ def duplicate_map(db, cases, assignments=None, user=None):
     """Match accepted identities and server-recorded ownership conflicts in bulk."""
     pe = _pe()
     model = pe._m.models
+    cases = [c for c in cases if not pe._m.sm.is_terminal(c.status)]
     by_id = {c.case_id: c for c in cases}
     numbers, links = defaultdict(list), defaultdict(set)
     for c in cases:
@@ -146,7 +147,7 @@ def list_items(db, cases, user):
                 "recommendation": None, "missing_required_count": len(set(pe._required_doc_types(c)) -
                     {d.doc_type for d in documents[c.case_id]}), "applicant_action_count": 0, "priority_count": 0}
             summary = dict(summary)
-            request = latest(events, "preassess.doc_request")
+            request = pending_doc_request(events, draft)
             if item["active"] and request:
                 summary["applicant_action_count"] += len((request.payload or {}).get("items", []))
             elif not item["active"]:
@@ -167,23 +168,66 @@ def report_status(event):
 
 
 def document_revision(docs):
-    # A parse, verification, autofill, duplicate representative, or screening
-    # write never changes this fingerprint. Original uploads do.
+    # Compatibility fingerprint for drafts written before applicant_revision.
     raw = sorted((d.document_id, d.file_hash or "", d.filename) for d in docs)
     return hashlib.sha256(json.dumps(raw, ensure_ascii=False).encode()).hexdigest()
+
+
+def content_revision(doc):
+    """Extracted content only; verification and automatic bookkeeping are not edits."""
+    ignored = {"_verify", "_autofill", "_upload_id", "_duplicate_document_ids",
+               "_analysis", "_ai_budget", "_sources", "_field_meta"}
+    value = [doc.doc_type, doc.text_full or doc.text_excerpt or "",
+             {k: v for k, v in (doc.fields or {}).items() if k not in ignored}]
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
+
+def applicant_revision(docs, events):
+    revisions = {}
+    for event in events:
+        payload = event.payload or {}
+        if event.action == "documents.reprocess" and event.actor_type == "applicant" and payload.get("content_changed"):
+            revisions[payload["document_id"]] = (event.event_id, payload["content_revision"])
+    value = sorted((d.document_id, d.file_hash or "", revisions.get(d.document_id)) for d in docs)
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode()).hexdigest()
 
 
 def documents_changed(db, c, draft, docs):
     if not draft:
         return False
     payload = draft.payload or {}
+    events = event_groups(db, [c.case_id])[c.case_id]
+    if payload.get("applicant_document_revision"):
+        return payload["applicant_document_revision"] != applicant_revision(docs, events)
     if payload.get("upload_revision"):
         changed = payload["upload_revision"] != document_revision(docs)
     else:
         # Legacy drafts have no original-upload fingerprint. Do not compare the
         # unstable parse revision or representative IDs to manufacture a warning.
         changed = any(d.created_at > draft.created_at for d in docs)
+    # Legacy snapshots still recognize new applicant reanalyses, without
+    # treating an internal parser/verification write as an applicant edit.
+    after_draft = False
+    for event in events:
+        if event.event_id == draft.event_id:
+            after_draft = True
+        if after_draft and event.action == "documents.reprocess" and event.actor_type == "applicant":
+            changed = changed or bool((event.payload or {}).get("content_changed"))
     return changed
+
+
+def pending_doc_request(events, draft):
+    requests = [e for e in events if e.action == "preassess.doc_request"]
+    request = max(requests, key=lambda e: (e.payload or {}).get("round", 0), default=None)
+    if not request or not draft:
+        return request
+    submitted = (draft.payload or {}).get("submitted_request_round")
+    if submitted is not None:
+        return request if (request.payload or {}).get("round", 0) > submitted else None
+    # Old drafts predate the explicit round marker. Journal order also handles
+    # a request and a resubmission with the same timestamp.
+    positions = {e.event_id: i for i, e in enumerate(events)}
+    return request if positions[request.event_id] > positions[draft.event_id] else None
 
 
 def action_id(action):
@@ -200,7 +244,9 @@ def supplement_items(db, c, draft, final, docs, lang):
     checks = (draft.payload or {}).get("intake_checks", {}) if draft else {}
     check = checks.get(lang, {})
     by_doc = {d.document_id: d for d in docs}
-    items = {}
+    events = event_groups(db, [c.case_id])[c.case_id]
+    submitted = {row["item_id"]: row for row in (draft.payload or {}).get("supplement_submissions", [])} if draft else {}
+    items = {key: {**row, "active": False} for key, row in submitted.items()}
     for action in check.get("actions", []):
         item_id = action_id(action)
         doc = by_doc.get(action.get("document_id"))
@@ -213,18 +259,20 @@ def supplement_items(db, c, draft, final, docs, lang):
             "text_by_lang": {lng: next((a.get("text", "") for a in ch.get("actions", []) if action_id(a) == item_id), "")
                              for lng, ch in checks.items()},
             "issue_count": max(1, len(action.get("documents", [])))}
-    history = pe._m._preassess_doc_requests(db, c.case_id)
-    if history:
-        request = history[-1]
-        for i, row in enumerate(request["items"]):
-            item_id = f"request-{request['round']}-{i}"
+    pending = pending_doc_request(events, draft)
+    request_baselines = {}
+    for request in (e for e in events if e.action == "preassess.doc_request"):
+        payload = request.payload or {}
+        for i, row in enumerate(payload.get("items", [])):
+            item_id = f"request-{payload['round']}-{i}"
             kind = row.get("doc_type", "other")
             items[item_id] = {"item_id": item_id, "code": "doc_request", "doc_type": kind if kind in pe._request_doc_types(c) else "other",
-                "label": pe._doc_label(kind, lang), "text": row.get("note") or request.get("message") or tr["supplement_staff_reason"],
-                "active": not final or (final.payload or {}).get("verdict") == "supplement", "issue_count": 1,
-                "requested_at": request["at"]}
+                "label": pe._doc_label(kind, lang), "text": row.get("note") or payload.get("message") or tr["supplement_staff_reason"],
+                "active": bool(pending and pending.event_id == request.event_id), "issue_count": 1,
+                "requested_at": request.created_at.isoformat()}
+            request_baselines[item_id] = set(payload["document_ids"]) if "document_ids" in payload else None
     uploads = defaultdict(list)
-    for event in event_groups(db, [c.case_id])[c.case_id]:
+    for event in events:
         if event.action != "pe.supplement_upload":
             continue
         payload = event.payload or {}
@@ -234,27 +282,30 @@ def supplement_items(db, c, draft, final, docs, lang):
         uploads[item_id].append(by_doc[payload["document_id"]])
         if item_id not in items and payload.get("item"):
             items[item_id] = {**payload["item"], "active": False}
+    assigned_ids = {doc.document_id for linked in uploads.values() for doc in linked}
     baseline = set((draft.payload or {}).get("submitted_document_ids", (draft.payload or {}).get("document_ids", []))) if draft else set()
     terminal_result = final and (final.payload or {}).get("verdict") in ("ready", "reject")
     for key, item in items.items():
-        linked = uploads[key]
-        if not linked:
-            linked = [d for d in docs if d.document_id not in baseline and d.doc_type == item["doc_type"] and
-                      (not item.get("requested_at") or d.created_at.isoformat() > item["requested_at"])]
+        frozen = not item["active"] and key in submitted
+        linked = ([by_doc[did] for did in submitted[key].get("document_ids", []) if did in by_doc]
+                  if frozen else uploads[key])
+        if not linked and not frozen:
+            item_baseline = request_baselines.get(key, baseline)
+            linked = [d for d in docs if d.document_id not in assigned_ids and d.doc_type == item["doc_type"] and
+                      (d.document_id not in item_baseline if item_baseline is not None else
+                       d.created_at.isoformat() > item["requested_at"])]
         item["document_ids"] = list(dict.fromkeys(d.document_id for d in linked))
         status = "missing"
         if linked:
-            latest_doc = max(linked, key=lambda d: (d.created_at, d.document_id))
-            reading_row = pe._document_data(latest_doc, lang)
-            reading = reading_row["status"]
-            renewal_needed = any(reason["code"] in ("CERT_EXPIRED", "CERT_NOT_VALID")
-                                 for reason in pe._m._problem_document_reasons(latest_doc))
-            if reading == "pending":
+            readings = [(d, pe._document_data(d, lang)) for d in linked]
+            if any(row["status"] == "pending" for _, row in readings):
                 status = "analyzing"
-            elif (reading in ("failed", "unreadable", "unsupported", "unrecognized") or renewal_needed or
-                    reading_row.get("identity_check") or latest_doc.review_status in ("rejected", "rework")):
+            elif any(row["status"] in ("failed", "unreadable", "unsupported", "unrecognized") or
+                     row.get("identity_check") or d.review_status in ("rejected", "rework") or
+                     any(r["code"] in ("CERT_EXPIRED", "CERT_NOT_VALID") for r in pe._m._problem_document_reasons(d))
+                     for d, row in readings):
                 status = "recheck"
-            elif latest_doc.review_status == "approved" or final and (final.payload or {}).get("verdict") == "ready":
+            elif all(d.review_status == "approved" for d in linked):
                 status = "confirmed"
             else:
                 status = "submitted"

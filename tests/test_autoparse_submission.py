@@ -136,7 +136,8 @@ def test_nib_conflict_preserves_analysis_and_completes_draft(intake_case, same_c
     assert pe.resume_requested_submissions(case.cid) == 0
 
 
-def test_worker_exception_is_terminal_then_reviewer_button_recovers(intake_case, monkeypatch):
+@pytest.mark.parametrize("who", ["applicant", "reviewer"])
+def test_worker_exception_is_terminal_then_authorized_retry_recovers(intake_case, monkeypatch, who):
     case = intake_case
     did = upload(case)
     request_submission(case)
@@ -157,9 +158,8 @@ def test_worker_exception_is_terminal_then_reviewer_button_recovers(intake_case,
     assert public.json()["documents"][0]["status_label"] == "분석 실패 — 담당자 확인"
     assert not public.json()["analysis_pending"]
     endpoint = f"/pe/cases/{case.cid}/documents/{did}/reprocess"
-    assert case.client.post(endpoint, headers=case.applicant).status_code == 403
     monkeypatch.setattr(m.intake, "classify", real)
-    assert case.client.post(endpoint, headers=case.reviewer).status_code == 200
+    assert case.client.post(endpoint, headers=getattr(case, who)).status_code == 200
     assert case.client.get(f"/pe/cases/{case.cid}", headers=case.reviewer).json()["analysis_pending"]
     drain()
     with m.SessionLocal() as db:

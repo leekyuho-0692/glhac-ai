@@ -389,7 +389,18 @@
     "reviewer_problem_documents": "확인할 서류",
     "reviewer_risk_context": "위험 키워드·문맥 참고",
     "reviewer_portal": "담당자 화면 열기",
-    "reviewer_risk_signals": "위험 신호 수"
+    "reviewer_risk_signals": "위험 신호 수",
+    "reopen_duplicate": "중복 종료 되돌리기",
+    "duplicate_reopen_reason": "종료를 되돌리는 사유",
+    "reviewer_fields_more": "외 {count}개",
+    "reviewer_ownership": "회사 정보 {count}개 항목 소유권 확인 필요",
+    "reviewer_source_check": "회사 정보 {count}개 항목의 원문 근거 확인 필요",
+    "reviewer_identity_check": "회사 정보 {count}개 항목 일치 여부 확인 필요",
+    "reviewer_verify_check": "서류 내용과 추출 정보의 일치 여부 확인 필요",
+    "reviewer_verify_failed": "추출 정보와 원문이 달라 담당자 확인 필요",
+    "reviewer_fields_missing": "서류에서 확인되지 않은 필수 정보 점검 필요",
+    "reviewer_nib_used": "사업자번호가 다른 신청 건({cases})에서 사용 중",
+    "reviewer_other_case": "신청 건 확인 필요"
   },
   "en": {
     "title": "Pre-assessment",
@@ -781,7 +792,18 @@
     "reviewer_problem_documents": "Documents to check",
     "reviewer_risk_context": "Risk keywords and context",
     "reviewer_portal": "Open reviewer workspace",
-    "reviewer_risk_signals": "Risk signals"
+    "reviewer_risk_signals": "Risk signals",
+    "reopen_duplicate": "Reopen duplicate application",
+    "duplicate_reopen_reason": "Reason for reopening",
+    "reviewer_fields_more": "and {count} more",
+    "reviewer_ownership": "Ownership confirmation needed for {count} company fields",
+    "reviewer_source_check": "Source evidence needed for {count} company fields",
+    "reviewer_identity_check": "Check consistency of {count} company fields",
+    "reviewer_verify_check": "Check the extracted information against the document",
+    "reviewer_verify_failed": "Extracted information differs from the document; reviewer check needed",
+    "reviewer_fields_missing": "Check required information missing from the document",
+    "reviewer_nib_used": "Business registration number is used by another application ({cases})",
+    "reviewer_other_case": "Application to be identified"
   },
   "id": {
     "title": "Pra-penilaian",
@@ -1173,6 +1195,17 @@
     "reviewer_problem_documents": "Dokumen yang perlu diperiksa",
     "reviewer_risk_context": "Kata kunci risiko dan konteks",
     "reviewer_portal": "Buka halaman peninjau",
-    "reviewer_risk_signals": "Sinyal risiko"
+    "reviewer_risk_signals": "Sinyal risiko",
+    "reopen_duplicate": "Buka kembali permohonan duplikat",
+    "duplicate_reopen_reason": "Alasan membuka kembali",
+    "reviewer_fields_more": "dan {count} lainnya",
+    "reviewer_ownership": "Konfirmasi kepemilikan diperlukan untuk {count} kolom perusahaan",
+    "reviewer_source_check": "Periksa bukti sumber untuk {count} kolom perusahaan",
+    "reviewer_identity_check": "Periksa kesesuaian {count} kolom perusahaan",
+    "reviewer_verify_check": "Periksa informasi hasil ekstraksi dengan dokumen",
+    "reviewer_verify_failed": "Informasi hasil ekstraksi berbeda dari dokumen; perlu pemeriksaan petugas",
+    "reviewer_fields_missing": "Periksa informasi wajib yang belum ditemukan dalam dokumen",
+    "reviewer_nib_used": "Nomor induk berusaha digunakan oleh permohonan lain ({cases})",
+    "reviewer_other_case": "Permohonan perlu diperiksa"
   }
 }

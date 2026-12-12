@@ -109,7 +109,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
         grounds: [{text: '<script>alert(1)</script>'}], confirmation_needed: [{value: 'Korea'}]}]))};
   }
   const calls = [], xhrs = [], timers = [], intervals = [], retryTimers = [];
-  const responses = new Map();
+  const responses = new Map(options.responses || []);
   let docs = [];
   const fetch = async (url, options = {}) => {
     calls.push({url, method: options.method, body: options.body ? JSON.parse(options.body) : null});
@@ -141,6 +141,10 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     else if (url === '/pe/cases/case1/close-duplicate') {
       model.status = model.stage = 'closed'; model.active = false;
       model.closure = JSON.parse(options.body); model.can_finalize = false; data = {ok: true};
+    }
+    else if (url === '/pe/cases/case1/reopen-duplicate') {
+      model.status = 'in_review'; model.stage = 'review'; model.active = true;
+      model.closure = null; model.can_reopen_duplicate = false; model.can_finalize = true; data = {ok: true};
     }
     else if (url === '/pe/cases/case1/finalize') {
       const body = JSON.parse(options.body); model.status = body.verdict;
@@ -182,7 +186,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     FileReader: Reader, XMLHttpRequest: XHR, crypto: require('node:crypto').webcrypto,
     setInterval(callback) {intervals.push(callback);}, setTimeout(callback, ms) {
       if (ms === 2500) timers.push(callback); else retryTimers.push({callback, ms});
-    }, clearTimeout() {}, URL};
+    }, clearTimeout() {}, URL, URLSearchParams, location: {search: options.search || ''}};
   const configOptions = options;
   await vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context);
   const click = text => {const node = all().find(n => n.tagName === 'button' && n.textContent === text); assert.ok(node, text); return node.fire('click');};
@@ -193,7 +197,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 for (const lang of ['ko', 'en', 'id']) {
-  test(`real ${lang} failed analysis is terminal and retry is reviewer-only`, async () => {
+  test(`real ${lang} failed analysis can be retried by the applicant and reviewer`, async () => {
     for (const role of ['applicant', 'auditor']) {
       const app = await appHarness(role, lang);
       app.model.documents = [{document_id: 'failed-doc', filename: 'registration.pdf',
@@ -201,7 +205,7 @@ for (const lang of ['ko', 'en', 'id']) {
       await app.click(app.company);
       assert.ok(app.get('main').textContent.includes(dict[lang].intake_doc_failed));
       const retry = app.all().find(n => n.tagName === 'button' && n.textContent === dict[lang].reprocess);
-      assert.equal(!!retry, role === 'auditor');
+      assert.equal(!!retry, true);
       if (retry) {
         await app.click(dict[lang].reprocess); await tick();
         assert.ok(app.calls.some(c => c.url.endsWith('/documents/failed-doc/reprocess') && c.method === 'POST'));
@@ -1382,4 +1386,59 @@ test('duplicate closure requires an internal reason and posts to the staff endpo
   await app.click(dict.en.close_duplicate); await tick();
   assert.deepEqual(app.calls.find(c => c.url.endsWith('/close-duplicate')).body, {reason: 'Checked duplicate'});
   assert.ok(app.get('main').textContent.includes(dict.en.closed));
+});
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} final and history cases never show duplicate closure`, async () => {
+    for (const status of ['ready', 'reject', 'closed']) {
+      const app = await appHarness('admin', lang);
+      Object.assign(app.model, {status, active: false, duplicate_cases: [{case_id: 'peer', href: '/pre/?case=peer'}]});
+      await app.click(app.company);
+      assert.ok(!app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].close_duplicate));
+    }
+  });
+
+  test(`real ${lang} only admin can reopen a duplicate closure with a reason`, async () => {
+    for (const role of ['admin', 'auditor']) {
+      const app = await appHarness(role, lang);
+      Object.assign(app.model, {status: 'closed', active: false, can_reopen_duplicate: true, closure: {reason: 'Closed'}});
+      await app.click(app.company);
+      const button = app.all().find(n => n.tagName === 'button' && n.textContent === dict[lang].reopen_duplicate);
+      assert.equal(!!button, role === 'admin');
+      if (role === 'admin') {
+        await app.click(dict[lang].reopen_duplicate);
+        assert.equal(app.get('message').textContent, dict[lang].reason_required);
+        app.all().find(n => n.name === 'duplicate_reopen_reason').value = 'Verified ownership';
+        await app.click(dict[lang].reopen_duplicate); await tick();
+        assert.deepEqual(app.calls.find(c => c.url.endsWith('/reopen-duplicate')).body, {reason: 'Verified ownership'});
+        assert.equal(app.model.status, 'in_review');
+      }
+    }
+  });
+
+  test(`real ${lang} submitted request history closes upload and supplement controls`, async () => {
+    const app = await appHarness('applicant', lang);
+    Object.assign(app.model, {status: 'in_review', stage: 'review', draft_outdated: false,
+      intake_check: {ok: true, documents: [], actions: [], missing: [], company: {filled: [], empty: []},
+        materials: {registered: [], confirmation_needed: []}},
+      supplement_items: [{item_id: 'request-1-0', code: 'doc_request', doc_type: 'halal_certificate',
+        label: 'Certificate', text: 'Submitted evidence', active: false, status: 'submitted'}]});
+    await app.click(app.company);
+    assert.ok(app.get('main').textContent.includes(dict[lang].waiting));
+    assert.ok(app.get('main').textContent.includes(dict[lang].supplement_submitted));
+    assert.ok(!app.all().some(n => n.tagName === 'button' && [dict[lang].supplement_upload, dict[lang].submit_supplement].includes(n.textContent)));
+    assert.equal(PE.supplementTypes(app.model).size, 0);
+  });
+}
+
+test('unassigned duplicate is plain text, and forbidden deep links keep polling initialized', async () => {
+  const app = await appHarness('auditor');
+  app.model.duplicate_cases = [{case_id: 'peer', company_name: 'Other company', href: '/pre/?case=peer', can_open: false}];
+  await app.click(app.company);
+  assert.ok(app.get('main').textContent.includes('Other company'));
+  assert.ok(!app.all().some(n => n.tagName === 'a' && n.href === '/pre/?case=peer'));
+  const denied = await appHarness('auditor', 'en', 20, {search: '?case=denied',
+    responses: [['/pe/cases/denied?lang=en', {status: 403, body: JSON.stringify({detail: {code: 'NOT_ASSIGNED'}})}]]});
+  assert.equal(denied.intervals.length, 1);
+  assert.ok(denied.get('message').textContent);
 });

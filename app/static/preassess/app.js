@@ -304,7 +304,7 @@
       input.setAttribute('aria-label', t('supplement_upload') + ': ' + item.label);
       input.addEventListener('change', () => {startUploads(Array.from(input.files), item); input.value = '';});
       row.append(description, status);
-      if (canUpload) row.append(input, button('supplement_upload', () => input.click(), '', locked()));
+      if (canUpload && item.active) row.append(input, button('supplement_upload', () => input.click(), '', locked()));
       card.append(row);
     }
     if (canUpload) uploadView(card, true);
@@ -312,13 +312,27 @@
   }
   function duplicateView(c, parent) {
     if (c.closure) parent.append(notice(t('closed') + ' · ' + c.closure.reason));
+    if (state.user.role === 'admin' && c.can_reopen_duplicate) {
+      const restore = el('section', null, 'card');
+      const reason = field(restore, 'duplicate_reopen_reason', '', 'textarea'); reason.maxLength = 1000;
+      restore.append(button('reopen_duplicate', async () => {
+        if (!reason.value.trim()) throw codeError('REASON_REQUIRED');
+        state.loading = true;
+        try {
+          await json('/pe/cases/' + encodeURIComponent(c.case_id) + '/reopen-duplicate', 'POST', {reason: reason.value.trim()});
+          await reloadCase();
+        } finally {state.loading = false; render();}
+      }, '', locked()));
+      parent.append(restore);
+    }
     if (!c.duplicate_cases?.length) return;
     const card = el('section', null, 'card duplicate-warning'); card.append(el('h2', t('duplicate_warning')));
     for (const other of c.duplicate_cases) {
-      const link = el('a', (other.company_name || t('company_pending_short')) + ' · ' + other.case_id);
-      link.href = other.href; card.append(link);
+      const link = el(other.can_open === false ? 'span' : 'a', (other.company_name || t('company_pending_short')) + ' · ' + other.case_id);
+      if (other.can_open !== false) link.href = other.href;
+      card.append(link);
     }
-    if (c.status !== 'closed') {
+    if (PE.activeCase(c) && c.can_close_duplicate !== false) {
       const reason = field(card, 'duplicate_close_reason', '', 'textarea'); reason.maxLength = 1000;
       card.append(button('close_duplicate', async () => {
         if (!reason.value.trim()) throw codeError('REASON_REQUIRED');
@@ -481,8 +495,8 @@
           preview.setAttribute('aria-label', preview.title + ': ' + filename);
           row.append(extension, name, documentChip(doc), preview);
           if (doc.identity_check) row.append(el('span', t('nib_check_required'), 'muted file-note'));
-          if (documentState(doc) === 'failed' && ['auditor', 'admin'].includes(state.user.role) &&
-              !['ready', 'reject'].includes(c.status)) {
+          if (documentState(doc) === 'failed' && ['applicant', 'auditor', 'admin'].includes(state.user.role) &&
+              PE.activeCase(c)) {
             row.append(button('reprocess', async () => {
               await api('/pe/cases/' + c.case_id + '/documents/' + doc.document_id + '/reprocess', 'POST');
               await reloadCase();
@@ -717,7 +731,6 @@
       finally {state.loading = false; render();}
     }, '', locked() || ['queued', 'sending'].includes(report?.status)));
     card.append(mailStatus);
-    if (c.review_outdated && !c.draft_outdated) card.append(notice(t('review_inputs_changed'), true));
     const grid = el('div', null, 'grid assessment-grid');
     for (const key of PE.sections) {
       const section = draft.sections[key], part = el('section', null, 'card');
@@ -879,7 +892,7 @@
     if (state.user && ['applicant', 'auditor', 'admin'].includes(state.user.role)) {
       await loadList();
       const target = typeof location !== 'undefined' ? new URLSearchParams(location.search).get('case') : null;
-      if (target) await openCase(target);
+      if (target) await openCase(target).catch(showError);
     } else render();
     setInterval(async () => {
       if (!state.user || !state.selected || locked()) return;

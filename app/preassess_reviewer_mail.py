@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -14,6 +15,127 @@ from . import preassess_cases, preassess_mail as mail
 def _pe():
     from .routers import preassess_edition
     return preassess_edition
+
+
+CELL_LIMIT = 320
+FIELD_LIMIT = 5
+_FIELD_LABELS = {
+    "city": ("도시", "City", "Kota"), "country": ("국가", "Country", "Negara"),
+    "zip": ("우편번호", "Postal code", "Kode pos"), "province": ("지역", "Province", "Provinsi"),
+    "business_type": ("업종", "Business type", "Jenis usaha"),
+    "corporate_reg_no": ("법인등록번호", "Corporate registration", "Nomor badan usaha"),
+    "establishment_date": ("설립일", "Established date", "Tanggal pendirian"),
+    "total_employee": ("직원 수", "Employees", "Jumlah karyawan"),
+    "application_type": ("신청 유형", "Application type", "Jenis permohonan"),
+    "marketing_type": ("판매 유형", "Marketing type", "Jenis pemasaran"),
+    "product_type": ("제품 유형", "Product type", "Jenis produk"),
+    "production_capacity": ("생산 능력", "Production capacity", "Kapasitas produksi"),
+    "registration_status": ("등록 상태", "Registration status", "Status pendaftaran"),
+    "registration_type": ("등록 유형", "Registration type", "Jenis pendaftaran"),
+    "si_halal": ("할랄 등록 정보", "Halal registration", "Pendaftaran halal"),
+    "cp_name": ("연락 담당자", "Contact name", "Nama kontak"),
+    "cp_title": ("연락 담당자 직책", "Contact title", "Jabatan kontak"),
+    "cp_email": ("연락 담당자 이메일", "Contact email", "Email kontak"),
+    "cp_phone": ("연락 담당자 전화번호", "Contact phone", "Telepon kontak"),
+    "pic_name": ("업무 담당자", "Person in charge", "Penanggung jawab"),
+    "pic_title": ("업무 담당자 직책", "Person in charge title", "Jabatan penanggung jawab"),
+    "pic_email": ("업무 담당자 이메일", "Person in charge email", "Email penanggung jawab"),
+    "pic_phone": ("업무 담당자 전화번호", "Person in charge phone", "Telepon penanggung jawab"),
+    "process_steps": ("제조 공정", "Process steps", "Tahapan proses"),
+    "cert_no": ("인증서 번호", "Certificate number", "Nomor sertifikat"),
+    "expiry_date": ("유효기간", "Expiry date", "Masa berlaku"),
+    "issuer": ("발급기관", "Issuer", "Penerbit"), "scope": ("인증 범위", "Scope", "Ruang lingkup"),
+    "material_names": ("원재료명", "Material names", "Nama bahan"),
+    "product_names": ("제품명", "Product names", "Nama produk"),
+    "manufacturer": ("제조사", "Manufacturer", "Produsen"), "supplier": ("공급사", "Supplier", "Pemasok"),
+    "document": ("서류 내용", "Document contents", "Isi dokumen"),
+    "doc_type": ("서류 유형", "Document type", "Jenis dokumen"),
+    "lot_no": ("제조번호", "Lot number", "Nomor lot"),
+    "measurements": ("측정값", "Measurements", "Hasil pengukuran"),
+    "ethanol_pct": ("에탄올 함량", "Ethanol content", "Kadar etanol"),
+    "lead_ppm": ("납 함량", "Lead content", "Kadar timbal"),
+    "arsenic_ppm": ("비소 함량", "Arsenic content", "Kadar arsenik"),
+    "cadmium_ppm": ("카드뮴 함량", "Cadmium content", "Kadar kadmium"),
+    "pork_dna": ("돼지 DNA", "Porcine DNA", "DNA babi"),
+}
+
+
+def _cell(value):
+    value = str(value)
+    return value if len(value) <= CELL_LIMIT else value[:CELL_LIMIT - 1] + "…"
+
+
+def _field_label(key, lang, tr):
+    key = key.removeprefix("measurements.")
+    key = {"company_name_ko": "company_name", "company_name_en": "company_name",
+           "responsible_person_en": "responsible_person", "address_en": "address",
+           "factory_city": "city", "factory_province": "province", "business_reg_no": "nib",
+           "certificate_no": "cert_no", "ingredients": "material_names"}.get(key, key)
+    return tr.get("intake_field_" + key) or _FIELD_LABELS.get(key, ("기타 항목", "Other field", "Kolom lainnya"))[
+        ("ko", "en", "id").index(lang)]
+
+
+def _fields_text(fields, lang, tr):
+    labels = [_field_label(key, lang, tr) for key in fields]
+    value = ", ".join(labels[:FIELD_LIMIT])
+    if len(labels) > FIELD_LIMIT:
+        value += " " + tr["reviewer_fields_more"].format(count=len(labels) - FIELD_LIMIT)
+    return value
+
+
+def priority_table(draft, lang, tr):
+    """Group by file and reason; translate stored fields without exposing codes."""
+    groups = {}
+    for row in preassess_cases.priority_rows(draft):
+        code = row.get("code", "")
+        text = (row.get("text_by_lang") or {}).get(lang) or row.get("text", "")
+        conflicts = row.get("conflicts", []) if code == "OWNERSHIP_MISMATCH" else []
+        if code == "OWNERSHIP_MISMATCH" and not conflicts:
+            # Older snapshots may contain only the rendered field/reason pairs.
+            conflicts = [{"field": field, "reason": reason} for field, reason in
+                         re.findall(r"([a-z][a-z0-9_.]*)\s*:\s*([A-Za-z][A-Za-z0-9_]*)", row.get("text", ""))]
+        entries = [(c.get("code") or c.get("reason") or code, c) for c in conflicts] or [(code, None)]
+        for reason, conflict in entries:
+            key = (row.get("document_id") or row.get("filename"), reason)
+            group = groups.setdefault(key, {"filename": row.get("filename") or "—", "reason": reason,
+                "ownership": code == "OWNERSHIP_MISMATCH", "fields": {}, "owners": {}, "texts": []})
+            if conflict:
+                field = conflict.get("field") or "document"
+                group["fields"][(conflict.get("scope"), conflict.get("facility_id"), field)] = field
+                owner = conflict.get("used_by") or conflict.get("used_case_id")
+                if owner:
+                    group["owners"][conflict.get("used_case_id") or owner] = str(owner)
+            elif code in ("VERIFY_WARN", "VERIFY_FAILED", "FIELDS_MISSING"):
+                raw = (row.get("params") or {}).get("fields")
+                if not raw:
+                    raw = " ".join(re.findall(r"\(([^()]*)\)", row.get("text", "")))
+                for part in re.split(r"[,;/]", raw or ""):
+                    field = part.split(":", 1)[0].strip()
+                    if re.fullmatch(r"[a-z][a-z0-9_.]*", field):
+                        group["fields"][field] = field
+            if text and text not in group["texts"]:
+                group["texts"].append(text)
+    rows = []
+    for group in groups.values():
+        fields = list(group["fields"].values())
+        reason = group["reason"]
+        key = {"ownership_unconfirmed": "reviewer_ownership", "value_not_in_text": "reviewer_source_check",
+               "VERIFY_WARN": "reviewer_verify_check", "VERIFY_FAILED": "reviewer_verify_failed",
+               "FIELDS_MISSING": "reviewer_fields_missing"}.get(reason)
+        if reason == "NIB_ALREADY_USED":
+            owners = list(group["owners"].values())
+            owner = ", ".join(_cell(value)[:80] for value in owners[:3]) or tr["reviewer_other_case"]
+            if len(owners) > 3:
+                owner += " " + tr["intake_mail_more"].format(count=len(owners) - 3)
+            summary = tr["reviewer_nib_used"].format(cases=owner)
+        elif key or group["ownership"]:
+            summary = tr[key or "reviewer_identity_check"].format(count=len(fields))
+        else:
+            summary = " / ".join(group["texts"]) or tr["reviewer_verify_check"]
+        if fields:
+            summary += " (" + _fields_text(fields, lang, tr) + ")"
+        rows.append((_cell(group["filename"]), _cell(summary)))
+    return rows
 
 
 def render(case_id, company, draft, lang, *, at):
@@ -31,15 +153,15 @@ def render(case_id, company, draft, lang, *, at):
     section = draft.get("sections", {}).get("materials", {})
     materials = section.get("materials", []) + section.get("confirmation_needed", [])
     priorities = preassess_cases.priority_rows(draft)
+    priority_rows = priority_table(draft, lang, tr)
     metrics = view["metrics"] + [(tr["reviewer_material_rows"], len(materials)),
         (tr["needs_confirmation"], sum(bool(r.get("needs_confirmation")) for r in materials) + len(section.get("suspect_candidates", []))),
-        (tr["reviewer_priority"], len(priorities)),
+        (tr["reviewer_priority"], len(priority_rows)),
         (tr["reviewer_risk_signals"], len(section.get("risk_keywords", [])) + sum(bool(r.get("blocked")) for r in materials) +
          sum(r.get("code") == "HALAL_MEASUREMENT_SUSPECTED_FAIL" for r in priorities))]
     tables = []
     tables.append((tr["reviewer_priority"], [tr["intake_mail_filename"], tr["reason"]],
-        [(r.get("filename") or "—", ((r.get("text_by_lang") or {}).get(lang) or r.get("text") or r.get("code", ""))[:2000])
-         for r in priorities]))
+                   priority_rows))
     actions = []
     for action in view["actions"]:
         description = action["description"]
@@ -79,7 +201,7 @@ def render(case_id, company, draft, lang, *, at):
                mail._table([tr["item"], tr["reviewer_count"]], metrics))
     sections = [mail._section(tr["intake_mail_summary"], summary)]
     for title, headers, rows in tables:
-        shown = rows[:mail.ROW_LIMIT]
+        shown = [tuple(_cell(value) for value in row) for row in rows[:mail.ROW_LIMIT]]
         more = mail._more(len(rows) - len(shown), tr)
         lines += ["", title, " | ".join(headers), *[" | ".join(str(x) for x in row) for row in shown]]
         if not rows:

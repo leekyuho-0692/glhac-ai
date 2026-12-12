@@ -50,6 +50,7 @@ from .ontology_seed import seed
 # 종결 케이스의 예외는 메서드·라우트 단위로만 허용한다. 정지/재개는 종결이
 # 아닌 발급 케이스에서만 가능하며, 철회는 이미 종결된 신청의 인증서도 무효화한다.
 CLOSED_CASE_WRITE_EXCEPTIONS = {
+    ("POST", "/pe/cases/{case_id}/reopen-duplicate"): "관리자 사유·감사 기반 중복 종료 복원",
     ("POST", "/cases/{case_id}/fatwa/document"): "결정문 조회(조회 감사로그만 기록)",
     ("POST", "/cases/{case_id}/certificate/revoke"): "남아 있는 인증서의 철회 요청",
 }
@@ -8369,7 +8370,8 @@ _autoparse_lock = threading.Lock()
 def _autoparse_worker():
     while True:
         item = _autoparse_q.get()
-        doc_id, keep_dt = item if isinstance(item, tuple) else (item, False)
+        doc_id, keep_dt = item[:2] if isinstance(item, tuple) else (item, False)
+        actor = item[2] if isinstance(item, tuple) and len(item) > 2 else {}
         _autoparse_state["running"] = doc_id
         db = SessionLocal()
         case_id = None
@@ -8379,7 +8381,7 @@ def _autoparse_worker():
                 case_id = d.case_id
                 c = db.get(models.CaseApplication, d.case_id)
                 if c is not None:
-                    _reprocess_doc(db, d, c, keep_doc_type=keep_dt)
+                    _reprocess_doc(db, d, c, keep_doc_type=keep_dt, **actor)
                     _autoparse_state["done"] += 1
         except Exception as e:  # noqa: BLE001
             # 자동 파싱이 실패해도 업로드는 유효하다 — 사람이 재처리를 누르면 된다.
@@ -8421,7 +8423,7 @@ def _autoparse_mark_failed(db, document_id, case_id):
     db.commit()
 
 
-def autoparse_enqueue(document_id, keep_doc_type=False):
+def autoparse_enqueue(document_id, keep_doc_type=False, *, actor_role=None, actor_id=None):
     """업로드 직후 호출 — 큐가 없으면(비활성) 조용히 넘어간다.
 
     put_nowait: 큐가 가득 차도 업로드 요청을 붙잡지 않는다. 못 넣은 문서는 confidence 를 NULL 로
@@ -8435,7 +8437,10 @@ def autoparse_enqueue(document_id, keep_doc_type=False):
             return False
         _autoparse_inflight.add(document_id)
     try:
-        _autoparse_q.put_nowait((document_id, keep_doc_type))
+        item = (document_id, keep_doc_type)
+        if actor_role:
+            item += ({"actor_role": actor_role, "actor_id": actor_id},)
+        _autoparse_q.put_nowait(item)
     except queue.Full:
         with _autoparse_lock:
             _autoparse_inflight.discard(document_id)
@@ -8713,6 +8718,11 @@ def _reprocess_doc(db, d, c, dpi=None, apply=True, actor_role="system", actor_id
     if d is None:
         db.rollback()
         return {"document_id": doc_id, "skipped": "document_missing"}
+    from .routers import preassess_edition as edition
+    from . import preassess_cases
+    if edition.enabled():
+        edition.guard_submission(db, case_id, locked=True)
+    before_content = preassess_cases.content_revision(d) if edition.enabled() and actor_role == "applicant" else None
     prev = d.doc_type
     d.filename, d.doc_type = filename, doc_type
     d.confidence = float(r.get("confidence") or 0)
@@ -8723,6 +8733,12 @@ def _reprocess_doc(db, d, c, dpi=None, apply=True, actor_role="system", actor_id
     d.text_excerpt = (text or "")[:300]
     d.text_full = text or ""
     d.translations = None  # 원문 재추출 → 기존 번역 캐시 무효화
+    # Capture the applicant's extraction change before automatic application
+    # adds decision/deferral metadata to the document below.
+    content_change = {}
+    if before_content is not None:
+        after_content = preassess_cases.content_revision(d)
+        content_change = {"content_changed": before_content != after_content, "content_revision": after_content}
     # 병합에서 삭제·교체된 후보를 되살리지 않는다. 잠금 중 재집계는 외부 조회 없이 한다.
     agg = aggregate_document_fields([d], lookup_result=agg,
         lang=_problem_documents_language(db, c, "applicant")) if apply else None
@@ -8737,7 +8753,7 @@ def _reprocess_doc(db, d, c, dpi=None, apply=True, actor_role="system", actor_id
             applied["measurements"] = count
     sm.record_event(db, c, c.status, c.status, "documents.reprocess", actor_role, actor_id,
                     {"document_id": d.document_id, "from": prev, "to": d.doc_type,
-                     "text_len": len(text or ""), "applied": applied})
+                     "text_len": len(text or ""), "applied": applied, **content_change})
     db.flush()
     # 업로드 후 자동 추출·수동 재처리 모두 여기를 지난다 — 판독 결과가 나온 뒤에 패키지 점검.
     # 같은 케이스에 아직 판독 전 서류가 남아 있으면(일괄 재처리 중) 마지막 건에서 한 번만 한다.
@@ -15997,7 +16013,7 @@ def preassess_doc_request(case_id: str, body: schemas.PreassessDocRequestReq,
     return _do_preassess_doc_request(db, c, user, body)
 
 
-def _do_preassess_doc_request(db, c, user, body, *, commit=True):
+def _do_preassess_doc_request(db, c, user, body, *, commit=True, request_context=None):
     """기존 요청과 전용판 확정이 같은 회차·알림 로직을 사용한다."""
     case_id = c.case_id
     items = body.items or []
@@ -16010,7 +16026,7 @@ def _do_preassess_doc_request(db, c, user, body, *, commit=True):
     rnd = prior + 1
     msg = (body.message or "").strip()
     sm.record_event(db, c, c.status, c.status, "preassess.doc_request", user["role"], user["uid"],
-                    {"items": items, "message": msg, "round": rnd})
+                    {"items": items, "message": msg, "round": rnd, **(request_context or {})})
     _notify(db, c, "preassess.doc_request", body=msg, role="applicant",
             msg=("preassess.doc_request", {}))
     if commit:

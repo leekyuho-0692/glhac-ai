@@ -223,7 +223,7 @@ def test_material_and_packaging_evidence_use_their_canonical_upload_types(client
         assert current["document_ids"] == [response.json()["document_id"]]
 
 
-@pytest.mark.parametrize("kind", ["verification", "autofill", "version", "material", "duplicate_marker"])
+@pytest.mark.parametrize("kind", ["verification", "autofill", "version", "material", "duplicate_marker", "filename_normalization"])
 def test_internal_writes_do_not_show_applicant_document_changed(client, actors, kind):
     cid = create(client, actors); did = documents(cid); submit(client, actors, cid)
     with SessionLocal() as db:
@@ -232,16 +232,16 @@ def test_internal_writes_do_not_show_applicant_document_changed(client, actors, 
             doc.row_version = (doc.row_version or 0) + 1
         elif kind == "material":
             db.query(models.Material).filter_by(case_id=cid).first().screen_status = "needs_review"
+        elif kind == "filename_normalization":
+            import unicodedata
+            doc.filename = unicodedata.normalize("NFD", doc.filename)
         else:
             key = {"verification": "_verify", "autofill": "_autofill", "duplicate_marker": "_duplicate_document_ids"}[kind]
             doc.fields = {**doc.fields, key: {"revision": "internal"} if kind != "duplicate_marker" else [did]}
         db.commit()
     assert detail(client, actors, cid)["draft_outdated"] is False
-    if kind != "material":
-        assert detail(client, actors, cid, "reviewer")["review_outdated"] is False
-        assert client.post(f"/pe/cases/{cid}/finalize", headers=actors["reviewer"]["headers"], json=finalize_body()).status_code == 200
-    else:
-        assert detail(client, actors, cid, "reviewer")["review_outdated"] is True
+    assert detail(client, actors, cid, "reviewer")["review_outdated"] is False
+    assert client.post(f"/pe/cases/{cid}/finalize", headers=actors["reviewer"]["headers"], json=finalize_body()).status_code == 200
 
 
 @pytest.fixture
@@ -363,14 +363,16 @@ def test_reviewer_renderer_escapes_caps_lists_and_rejects_unsafe_links(monkeypat
     from test_preassess_mail import receipt, MailHTML
     check = receipt(lang)
     name = '<script>alert("name")</script>'
-    grounds = [{"code": "HALAL_MEASUREMENT_SUSPECTED_FAIL", "filename": name, "text": name}] * 18
+    grounds = [{"code": "HALAL_MEASUREMENT_SUSPECTED_FAIL", "document_id": str(i), "filename": name, "text": name}
+               for i in range(18)]
     draft = {"recommendation": "supplement", "grounds": grounds, "intake_checks": {lang: check},
              "sections": {"materials": {"materials": [{"name": name, "manufacturer": name, "supplier": name,
                  "needs_confirmation": True, "risk_reasons": []}]}}}
     monkeypatch.setenv("GLHAC_PE_PUBLIC_URL", "javascript:alert(1)")
     subject, text, markup = reports.render(name, name, draft, lang, at="2026-12-12T01:00:00Z")
     assert name in text and escape(name) in markup and "<script>" not in markup
-    assert pe._dictionary()[lang]["intake_mail_more"].format(count=3) in text
+    # The Korean receipt also contributes one certificate-renewal priority.
+    assert pe._dictionary()[lang]["intake_mail_more"].format(count=4 if lang == "ko" else 3) in text
     assert "javascript:" not in markup and "<img" not in markup and "<style" not in markup
     assert all("src" not in attrs and not any(k.startswith("on") for k in attrs) for _, attrs in MailHTML(markup).tags)
     assert pe._dictionary()[lang]["reviewer_mail_title"] in text
@@ -401,9 +403,9 @@ def test_changed_review_inputs_do_not_become_an_applicant_upload_warning(client,
         doc.fields = {**doc.fields, '_verify': {'verdict': 'fail', 'field_issues': [{'field': 'document', 'code': 'document_type_mismatch'}]}}
         db.commit()
     assert detail(client, actors, cid)['draft_outdated'] is False
-    assert detail(client, actors, cid, 'reviewer')['review_outdated'] is True
+    assert detail(client, actors, cid, 'reviewer')['review_outdated'] is False
     response = client.post(f'/pe/cases/{cid}/finalize', headers=actors['reviewer']['headers'], json=finalize_body())
-    assert response.status_code == 409 and response.json()['detail']['code'] == 'DRAFT_OUTDATED'
+    assert response.status_code == 200
 
 
 def test_legacy_draft_housekeeping_never_causes_false_public_staleness(client, actors):
