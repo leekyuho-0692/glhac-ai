@@ -4,6 +4,8 @@ import json
 import os
 import re
 from datetime import datetime, timedelta, timezone
+from html import escape
+from html.parser import HTMLParser
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import HTTPException
@@ -235,6 +237,104 @@ def render(case_id, company, draft, lang, *, at):
     return subject, "\n".join(lines), markup
 
 
+class _PDFHTML(HTMLParser):
+    """Flatten only the email's layout table so sections can cross PDF pages."""
+
+    def __init__(self, markup):
+        super().__init__()
+        self.parts, self.tables, self.wrapped = [], [], []
+        self.text_depth = 0
+        self.lang = "ko"
+        self.feed(markup)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        source_tag = tag
+        if tag in ("td", "th", "p"):
+            self.text_depth += 1
+        attrs = dict(attrs)
+        if tag == "html":
+            self.lang = attrs.get("lang", "ko")
+        if tag == "body":
+            attrs["style"] = "margin:0;padding:0;color:#1f2937;font-family:sans-serif;font-size:10pt;line-height:1.5;"
+        if tag == "table":
+            self.tables.append(attrs.get("role") == "presentation")
+            if self.tables[-1]:
+                attrs = {"style": "background-color:#fff;"}
+        if self.tables and self.tables[-1] and tag in ("table", "thead", "tbody", "tr", "td"):
+            tag = "div"
+        if "style" in attrs:
+            # Story treats CSS pixels as points; preserve the email's 96-dpi scale.
+            attrs["style"] = re.sub(r"([\d.]+)px\b", lambda m: f"{float(m[1]) * .75:g}pt", attrs["style"])
+        padding = None
+        if "background-color" in attrs.get("style", ""):
+            padding = re.search(r"\bpadding:([^;]+)", attrs["style"])
+            if padding:
+                # MuPDF repeats coloured padding on later pages (PyMuPDF #5110).
+                # An uncoloured inner block keeps the spacing without the artefact.
+                attrs["style"] = re.sub(r"\bpadding:[^;]+", "padding:0", attrs["style"])
+        self.parts.append("<" + tag + "".join(
+            f' {key}="{escape(value, quote=True)}"' for key, value in attrs.items() if value is not None) + ">")
+        if source_tag not in ("meta", "br", "hr", "img", "link", "input"):
+            self.wrapped.append(bool(padding))
+        if padding:
+            self.parts.append(f'<div style="padding:{escape(padding[1], quote=True)};">')
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th", "p"):
+            self.text_depth -= 1
+        if self.wrapped.pop():
+            self.parts.append("</div>")
+        output = "div" if self.tables and self.tables[-1] and tag in ("table", "thead", "tbody", "tr", "td") else tag
+        if tag == "table":
+            self.tables.pop()
+        self.parts.append(f"</{output}>")
+
+    def handle_data(self, data):
+        text = escape(data)
+        if self.text_depth:
+            # Story collapses newlines even with the email's white-space:pre-line.
+            text = text.replace("\n", "<br>")
+        self.parts.append(text)
+
+
+def render_pdf(markup, *, title, document_no, digest, draft=True):
+    """Render the mail body as paginated, searchable and deterministic A4 PDF."""
+    import fitz
+
+    html = _PDFHTML(markup)
+    tr = _pe()._dictionary()[_pe()._intake_lang(html.lang)]
+    page_rect = fitz.paper_rect("a4")
+    content_rect = page_rect + (36, 36, -36, -36)
+    # Story supports only a subset of email CSS. Explicit cell borders and
+    # spacing preserve the report tables without keeping an unsplittable shell.
+    css = """
+        table { width:100%; border-collapse:collapse; border-spacing:0; }
+        th, td { border:0.5pt solid #dce3eb; padding:7.5pt 6pt; vertical-align:top; }
+        th { background-color:#edf2f7; text-align:left; }
+        h2, thead, thead tr { page-break-after:avoid; }
+    """
+    story = fitz.Story("".join(html.parts), user_css=css)
+    with story.write_with_links(lambda *_: (page_rect, content_rect, None)) as document:
+        fontbuffer = fitz.Font("korea").buffer
+        for number, page in enumerate(document, 1):
+            page.insert_font(fontname="pe-korea", fontbuffer=fontbuffer)
+            page.insert_text((36, page.rect.height - 19), tr["document_no"] + ": " + document_no,
+                             fontname="pe-korea", fontsize=8, color=(.38, .43, .48))
+            page.insert_textbox(fitz.Rect(page.rect.width - 110, page.rect.height - 28,
+                                         page.rect.width - 36, page.rect.height - 12),
+                                f"{number} / {len(document)}", fontsize=8, align=fitz.TEXT_ALIGN_RIGHT,
+                                color=(.38, .43, .48))
+            if draft:
+                point = fitz.Point(95, page.rect.height / 2)
+                page.insert_text(point, "초안 / DRAFT", fontname="pe-korea", fontsize=48,
+                                 color=(.7, .2, .2), fill_opacity=.18, morph=(point, fitz.Matrix(30)))
+        document.set_metadata({"title": title, "subject": document_no, "keywords": "sha256:" + digest,
+                               "creationDate": "", "modDate": ""})
+        document.xref_set_key(-1, "ID", f"[<{digest[:32]}> <{digest[:32]}>]")
+        return document.tobytes(garbage=4, deflate=True, no_new_id=True)
+
+
 def _events(db, case_id):
     model = _pe()._m.models.WorkflowEvent
     query = db.query(model).filter_by(case_id=case_id, action="pe.reviewer_report")
@@ -332,9 +432,13 @@ def deliver(case_id, draft_id):
             with pe._m.SessionLocal() as db:
                 c = db.get(pe._m.models.CaseApplication, case_id)
                 draft = db.get(pe._m.models.WorkflowEvent, draft_id)
-                pdf, document_no = pe.build_report_pdf(db, c, payload["lang"], draft=draft, draft_only=True)
+                data = pe._event_data(draft)
+                digest = draft.row_hash or hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                document_no = "PE-" + pe._report_time(data["at"])[0].strftime("%Y%m%d") + "-" + digest[:8]
                 subject, text, markup = render(case_id, (draft.payload or {}).get("report_company_name", c.company_name),
                                                draft.payload or {}, payload["lang"], at=draft.created_at.isoformat())
+            pdf = render_pdf(markup, title=pe._dictionary()[payload["lang"]]["reviewer_mail_title"],
+                             document_no=document_no, digest=digest)
             payload["content_hash"] = hashlib.sha256(json.dumps([draft_id, recipient, payload["lang"], subject, text, markup,
                 hashlib.sha256(pdf).hexdigest()], ensure_ascii=False).encode()).hexdigest()
             with pe._m.SessionLocal() as db:

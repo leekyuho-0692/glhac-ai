@@ -1318,12 +1318,64 @@ for (const lang of ['ko', 'en', 'id']) {
     const table = app.all().find(n => n.tagName === 'table');
     for (const value of [dict[lang].company_pending_short, 'applicant-01', '123-45-67890',
       dict[lang].reviewer_report_sent, dict[lang].duplicate_warning]) assert.ok(table.textContent.includes(value));
-    assert.equal(table.children[0].children[0].children.length, 10);
+    const headings = table.children[0].children[0].children;
+    assert.deepEqual(headings.map(n => n.textContent), ['company', 'intake_field_nib', 'status', 'recommendation',
+      'list_missing', 'list_actions', 'reviewer_priority', 'reviewer_report', 'updated_at'].map(key => dict[lang][key]));
+    const cells = table.children[1].children[0].children;
+    assert.equal(cells.length, 9);
+    assert.equal(cells[0].children[1].textContent, 'applicant-01');
+    assert.equal(cells[0].children[2].className, 'badge supplement');
+    assert.equal(cells[0].children[2].textContent, dict[lang].duplicate_warning);
+    assert.ok(!cells.slice(1).some(n => n.textContent.includes(dict[lang].duplicate_warning)));
     const search = app.all().find(n => n.type === 'search');
     search.value = 'absent'; await search.fire('input');
     assert.ok(app.get('main').textContent.includes(dict[lang].empty));
     search.value = 'applicant-01'; await search.fire('input');
     assert.ok(app.get('main').textContent.includes('123-45-67890'));
+    app.model.duplicate_cases = [];
+    await app.click(dict[lang].refresh);
+    assert.ok(!app.all().find(n => n.tagName === 'table').textContent.includes(dict[lang].duplicate_warning));
+  });
+
+  test(`real ${lang} applicant supplement section replaces the old intake card with a mail status line`, async () => {
+    const app = await appHarness('applicant', lang);
+    Object.assign(app.model, {status: 'in_review', intake_check: intakeFixture(lang),
+      supplement_items: [{item_id: 'missing-1', label: 'Certificate', text: 'Upload evidence', active: true, status: 'missing'}]});
+    await app.click(app.company);
+    for (const status of [undefined, 'queued', 'sending', 'sent', 'failed', 'skipped_no_smtp', 'skipped_no_email', 'skipped_finalized']) {
+      app.model.intake_notice = {status};
+      await app.click(dict[lang].refresh);
+      const card = app.all().find(n => hasClass(n, 'supplements'));
+      const line = card.children.at(-1);
+      const key = [undefined, 'queued', 'sending'].includes(status) ? 'pending' : status;
+      assert.equal(line.textContent, dict[lang]['intake_notice_' + key]);
+      assert.ok(hasClass(line, 'muted') && hasClass(line, 'supplement-notice'));
+      assert.ok(!app.all().some(n => hasClass(n, 'intake-check') || hasClass(n, 'intake-details')));
+      assert.ok(!app.get('main').textContent.includes(dict[lang].intake_resubmit));
+      assert.equal(app.all().filter(n => hasClass(n, 'supplement-notice')).length, 1);
+    }
+    // A supplement verdict still shows the region when it has no item rows.
+    app.model.status = 'supplement'; app.model.supplement_items = [];
+    await app.click(dict[lang].refresh);
+    assert.ok(app.all().some(n => hasClass(n, 'supplement-notice')));
+    assert.ok(!app.all().some(n => hasClass(n, 'intake-check')));
+    // With no supplement region, retain the full legacy receipt.
+    app.model.status = 'in_review';
+    await app.click(dict[lang].refresh);
+    assert.ok(app.all().some(n => hasClass(n, 'intake-check')));
+    assert.ok(!app.all().some(n => hasClass(n, 'supplement-notice')));
+  });
+
+  test(`real ${lang} staff intake cards remain visible with supplement items`, async () => {
+    for (const role of ['admin', 'auditor']) {
+      const app = await appHarness(role, lang);
+      Object.assign(app.model, {intake_check: intakeFixture(lang), intake_notice: {status: 'failed'},
+        supplement_items: [{item_id: 'missing-1', label: 'Certificate', active: true, status: 'missing'}]});
+      await app.click(app.company);
+      assert.ok(app.all().some(n => hasClass(n, 'intake-check')));
+      assert.ok(!app.all().some(n => hasClass(n, 'supplement-notice')));
+      assert.ok(app.all().some(n => n.tagName === 'button' && n.textContent === dict[lang].intake_notice_resend));
+    }
   });
 
   test(`real ${lang} supplements are open, uploads carry item/type and submit waits for analysis`, async () => {

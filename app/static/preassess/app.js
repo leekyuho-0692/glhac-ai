@@ -191,7 +191,7 @@
     const wrap = el('div', null, 'table-scroll'), table = el('table', null, 'case-table');
     const head = el('thead'), headings = el('tr');
     for (const key of ['company', 'intake_field_nib', 'status', 'recommendation', 'list_missing', 'list_actions',
-      'reviewer_priority', 'reviewer_report', 'updated_at', 'duplicate_warning']) {
+      'reviewer_priority', 'reviewer_report', 'updated_at']) {
       const th = el('th', t(key)); th.setAttribute('scope', 'col'); headings.append(th);
     }
     head.append(headings); table.append(head);
@@ -201,14 +201,13 @@
       const company = el('td'), link = button('company', () => openCase(c.case_id)); link.textContent = companyName(c);
       link.addEventListener('click', event => event.stopPropagation?.());
       company.append(link, el('small', (c.applicant_accounts || []).join(', '), 'account-id'));
+      if (c.duplicate_cases?.length) company.append(el('span', t('duplicate_warning'), 'badge supplement'));
       const status = el('td'); status.append(badge(c.status));
       row.append(company, el('td', c.nib || '—'), status, el('td', t(c.recommendation || 'no_draft')),
         el('td', c.missing_required_count ?? '—'), el('td', c.applicant_action_count ?? '—'),
         el('td', c.priority_count ?? '—'), el('td', t('reviewer_report_' + (c.reviewer_report?.status || 'none'))),
         el('td', PE.formatDate(c.updated_at || c.created_at, state.config.timezone)));
-      const duplicate = el('td');
-      if (c.duplicate_cases?.length) duplicate.append(el('span', t('duplicate_warning'), 'badge supplement'));
-      row.append(duplicate); body.append(row);
+      body.append(row);
     }
     table.append(body); wrap.append(table); parent.append(wrap);
   }
@@ -261,7 +260,7 @@
     else duplicateView(c, main);
     const supplements = state.user.role === 'applicant' && ((c.supplement_items || []).length || c.status === 'supplement');
     if (supplements) supplementView(c, main, view.canUpload);
-    if (c.intake_check) intakeCheckView(c, main);
+    if (c.intake_check && !supplements) intakeCheckView(c, main);
     checklistView(main);
     if (view.canUpload && !supplements) uploadView(main);
     if (c.result) resultView(c.result, main);
@@ -308,6 +307,7 @@
       card.append(row);
     }
     if (canUpload) uploadView(card, true);
+    card.append(el('p', t('intake_notice_' + intakeNoticeStatus(c)), 'muted supplement-notice'));
     parent.append(card);
   }
   function duplicateView(c, parent) {
@@ -345,6 +345,11 @@
     }
     parent.append(card);
   }
+  function intakeNoticeStatus(c) {
+    const status = c.intake_notice?.status;
+    return ['sent', 'failed', 'skipped_no_smtp', 'skipped_no_email', 'skipped_finalized'].includes(status)
+      ? status : 'pending';
+  }
   function intakeCheckView(c, parent) {
     const check = c.intake_check, card = el('section', null, 'card intake-check');
     const details = el('details', null, 'intake-details');
@@ -353,11 +358,8 @@
     details.append(el('summary', t('intake_details')));
     card.append(el('h2', t('intake_title')), notice(t(check.ok ? 'intake_received' : 'intake_supplement'), !check.ok));
     const status = c.intake_notice?.status;
-    const statusKey = ['sent', 'failed', 'skipped_no_smtp', 'skipped_no_email', 'skipped_finalized'].includes(status)
-      ? status : 'pending';
-    const finalizedReason = {ko: '이메일 미발송(심사 확정)', en: 'Email not sent (review finalized)',
-      id: 'Email tidak terkirim (penilaian sudah final)'};
-    card.append(notice(statusKey === 'skipped_finalized' ? finalizedReason[state.lang] : t('intake_notice_' + statusKey),
+    const statusKey = intakeNoticeStatus(c);
+    card.append(notice(t('intake_notice_' + statusKey),
       statusKey !== 'sent' && statusKey !== 'pending'));
     if (status === 'sent' && state.user.role !== 'applicant') {
       card.append(el('p', t('intake_reviewer_sent').replace('{count}', c.intake_notice.action_count)));

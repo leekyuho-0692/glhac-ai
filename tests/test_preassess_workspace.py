@@ -1,6 +1,7 @@
 """Case lifecycle, staff projections, supplements and reviewer report delivery."""
 import base64
 import copy
+import hashlib
 import json
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -266,7 +267,7 @@ def smtp(monkeypatch, actors):
 
 
 @pytest.mark.parametrize("lang", ["ko", "en", "id"])
-def test_draft_sends_html_and_identical_report_pdf(client, actors, smtp, monkeypatch, lang):
+def test_draft_sends_pdf_rendered_from_mail_html(client, actors, smtp, monkeypatch, lang):
     monkeypatch.setenv("GLHAC_PE_DEFAULT_LANG", lang)
     cid = create(client, actors); documents(cid); assert submit(client, actors, cid).status_code == 200
     assert len(smtp) == 1
@@ -278,10 +279,27 @@ def test_draft_sends_html_and_identical_report_pdf(client, actors, smtp, monkeyp
     assert "<table" in markup and f"case={cid}" in markup and "<script>" not in markup
     attachment, = message.iter_attachments()
     endpoint = client.get(f"/pe/cases/{cid}/report.pdf?lang={lang}", headers=actors["reviewer"]["headers"])
-    assert endpoint.status_code == 200 and attachment.get_payload(decode=True) == endpoint.content
+    assert endpoint.status_code == 200
+    attached_pdf = attachment.get_payload(decode=True)
+    with SessionLocal() as db:
+        draft = pe._latest(db, cid, "pe.draft")
+        company = db.get(models.CaseApplication, cid).company_name
+        subject, plain, html = reports.render(cid, draft.payload.get("report_company_name", company),
+                                              draft.payload, lang, at=draft.created_at.isoformat())
+        with fitz.open(stream=endpoint.content, filetype="pdf") as download:
+            document_no = download.metadata["subject"]
+        assert markup.rstrip() == html
+        assert attached_pdf == reports.render_pdf(html, title=pe._dictionary()[lang]["reviewer_mail_title"],
+                                                  document_no=document_no, digest=draft.row_hash)
+        expected_hash = hashlib.sha256(json.dumps([draft.event_id, "reviewer@example.test", lang,
+            subject, plain, html, hashlib.sha256(attached_pdf).hexdigest()], ensure_ascii=False).encode()).hexdigest()
+        assert reports._current(db, cid, draft.event_id).payload["content_hash"] == expected_hash
+    assert attached_pdf != endpoint.content
     assert attachment.get_filename().startswith("PE-") and attachment.get_filename().endswith(f"_{cid}.pdf")
-    with fitz.open(stream=endpoint.content, filetype="pdf") as pdf:
-        assert "DRAFT" in "".join(p.get_text() for p in pdf)
+    with fitz.open(stream=attached_pdf, filetype="pdf") as pdf:
+        extracted = " ".join(" ".join(p.get_text() for p in pdf).split())
+        assert "초안 / DRAFT" in extracted
+        assert pe._dictionary()[lang]["reviewer_mail_title"] in extracted
     assert detail(client, actors, cid, "reviewer")["reviewer_report"]["status"] == "sent"
     assert "reviewer_report" not in detail(client, actors, cid)
     assert client.get(f"/pe/cases/{cid}/report.pdf", headers=actors["applicant"]["headers"]).status_code == 409
@@ -499,16 +517,16 @@ def test_report_crashes_exhaust_three_claims(client, actors, smtp, monkeypatch):
 
 def test_reviewer_assignment_change_during_render_does_not_send_to_previous_staff(client, actors, smtp, monkeypatch):
     cid = create(client, actors); documents(cid)
-    original = pe.build_report_pdf
-    def render(db, c, lang, **kwargs):
-        result = original(db, c, lang, **kwargs)
+    original = reports.render_pdf
+    def render(markup, **kwargs):
+        result = original(markup, **kwargs)
         with SessionLocal() as other:
             current = m._lock_case(other, cid)
             m.sm.record_event(other, current, current.status, current.status, 'ops.auditor_assigned', payload={
                 'auditor_id': actors['auditor']['uid'], 'auditor_name': actors['auditor']['username']})
             other.commit()
         return result
-    monkeypatch.setattr(pe, 'build_report_pdf', render)
+    monkeypatch.setattr(reports, 'render_pdf', render)
     assert submit(client, actors, cid).status_code == 200
     assert not smtp and events(cid, 'pe.reviewer_report')[-1]['status'] == 'queued'
 
