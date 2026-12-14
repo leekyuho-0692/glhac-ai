@@ -29,7 +29,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import get_route_path
 
 from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
-from .. import preassess_mail, preassess_cases, preassess_reviewer_mail
+from .. import preassess_mail, preassess_cases, preassess_reviewer_mail, preassess_facility
 
 
 def enabled():
@@ -228,8 +228,9 @@ def _settings(db):
 
 
 def _doc_labels(lang):
-    # The same domain-backed labels used by the operational intake screens.
-    return _m._intake_doc_names(lang)
+    # Copy before overriding: shared domain labels must keep their original meaning.
+    return {**_m._intake_doc_names(lang),
+            "factory_registration": _dictionary()[lang]["production_facility_evidence"]}
 
 
 def _doc_label(value, lang):
@@ -255,6 +256,17 @@ def _required_doc_types(c):
         c.scheme or "product", c.logistics_scope, profile.get("sector"))["required"]
     # GLHAC prepares SJPH after pre-assessment; all other pathway requirements stay intact.
     return list(dict.fromkeys(key for key in ["nib_business_license", *required] if key != "sjph_manual"))
+
+
+def _facility_evidence(c, document_rows, lang):
+    if "factory_registration" not in _required_doc_types(c):
+        return None
+    tr = _dictionary()[_intake_lang(lang)]
+    status = preassess_facility.status(c, document_rows)
+    return {"doc_type": "factory_registration", "status": status,
+            "label": tr["production_facility_evidence"],
+            "status_label": tr["checklist_" + status],
+            "description": tr["production_facility_requirement"]}
 
 
 def startup_warning():
@@ -616,6 +628,10 @@ def _build_draft(db, c, docs, *, sources=None):
     registration_missing = not any(d.doc_type == "nib_business_license" for d in docs)
     if registration_missing:
         reasons.append(_ground("documents", "BUSINESS_REGISTRATION_MISSING", "business_registration_missing"))
+    if (preassess_facility.status(c, [_document_data(d, "ko") for d in docs]) == "alternative"
+            and "factory_registration" in _required_doc_types(c)):
+        reasons.append({**_ground("documents", "PRODUCTION_FACILITY_ADDRESS_REVIEW", "production_facility_review"),
+                        "doc_type": "factory_registration", "priority": "high", "blocking": False})
     reasons.append(_ground("documents", "DOCUMENTS_ANALYZED", "documents_analyzed", count=len(docs)))
     blocked = any(row.get("blocked") for row in material_rows)
     measurements = _edition_measurements(db, c.case_id, docs)
@@ -878,16 +894,21 @@ def _intake_check(db, c, lang, *, sources=None):
             "text": tr["intake_action_packaging_origin"].format(names=", ".join(dict.fromkeys(packaging_needed)))})
     uploaded = {d.doc_type for d in docs}
     uploaded.update(kind for d in docs for kind in _document_data(d, lang, company_name=c.company_name)["auxiliary_doc_types"])
+    facility = _facility_evidence(c, [_document_data(d, lang) for d in docs], lang)
+    if facility:
+        uploaded = preassess_facility.satisfied_types(uploaded, facility["status"])
     missing = [{"doc_type": kind, "label": _doc_label(kind, lang)}
                for kind in _required_doc_types(c) if kind not in uploaded]
     actions = [{"code": "missing_document", "doc_type": row["doc_type"],
-                "text": tr["intake_action_missing"].format(label=row["label"])} for row in missing] + actions
+                "text": (tr["intake_action_facility_missing"] if row["doc_type"] == "factory_registration"
+                         else tr["intake_action_missing"].format(label=row["label"]))} for row in missing] + actions
     return {"lang": lang, "documents": document_rows, "company": company,
             "materials": {"registered": registered, "needs_confirmation": confirmation,
                           "groups": [{"key": group, "count": sum(r["group"] == group for r in registered + confirmation)}
                                      for group in preassess_materials.GROUPS],
                           "reviewer_confirmation_count": len(reviewer_values)},
-            "missing": missing, "actions": actions, "ok": not actions}
+            "missing": missing, "actions": actions, "ok": not actions,
+            **({"facility_evidence": facility} if facility else {})}
 
 
 def _intake_mail_view(case_id, check, *, checked_at=None):
@@ -1181,6 +1202,8 @@ def _case_data(db, c, user, *, detail=False, lang=None):
                     submit_requested=bool(_pending_submit_request(db, c.case_id)),
                     analysis_pending=_busy(docs), doc_request_history=_m._preassess_doc_requests(db, c.case_id),
                     draft_outdated=bool(draft and not final and preassess_cases.documents_changed(db, c, draft, docs)))
+        # The checklist follows current documents; intake_check remains the draft/mail snapshot.
+        data["facility_evidence"] = _facility_evidence(c, document_rows, lang)
         data["supplement_items"] = preassess_cases.supplement_items(db, c, draft, final, docs, lang)
         data["stage"] = ("closed" if closed else "final" if final else "analysis" if data["analysis_pending"] else
                          "documents" if not draft or data["draft_outdated"] else
@@ -1665,6 +1688,14 @@ def _report_time(value):
     return local, local.strftime("%Y-%m-%d %H:%M") + f" (UTC{offset})"
 
 
+def _report_digest(row_hash, data):
+    """Strip signing-key prefixes while preserving valid legacy report hashes."""
+    digest = (row_hash or "").rsplit(":", 1)[-1]
+    if re.fullmatch(r"[0-9a-fA-F]{32,}", digest):
+        return digest
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 @router.get("/cases/{case_id}/report.pdf")
 def report(case_id: str, lang: str = "ko", user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
     c = _case(db, case_id, user)
@@ -1696,7 +1727,7 @@ def build_report_pdf(db, c, lang, *, draft=None, draft_only=False, result=...):
     tr = dictionary[lang]
     local, formatted_time = _report_time(data["at"])
     event = final or draft
-    digest = event.row_hash or hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    digest = _report_digest(event.row_hash, data)
     document_no = "PE-" + local.strftime("%Y%m%d") + "-" + digest[:8]
     blocks = []
     logo_data = _logo(settings["logo_url"])

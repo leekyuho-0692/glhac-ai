@@ -302,6 +302,9 @@ def render_pdf(markup, *, title, document_no, digest, draft=True):
     """Render the mail body as paginated, searchable and deterministic A4 PDF."""
     import fitz
 
+    # Direct callers must also supply hexadecimal metadata and trailer IDs.
+    if not re.fullmatch(r"[0-9a-fA-F]{32,}", digest):
+        digest = hashlib.sha256(digest.encode()).hexdigest()
     html = _PDFHTML(markup)
     tr = _pe()._dictionary()[_pe()._intake_lang(html.lang)]
     page_rect = fitz.paper_rect("a4")
@@ -433,7 +436,7 @@ def deliver(case_id, draft_id):
                 c = db.get(pe._m.models.CaseApplication, case_id)
                 draft = db.get(pe._m.models.WorkflowEvent, draft_id)
                 data = pe._event_data(draft)
-                digest = draft.row_hash or hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                digest = pe._report_digest(draft.row_hash, data)
                 document_no = "PE-" + pe._report_time(data["at"])[0].strftime("%Y%m%d") + "-" + digest[:8]
                 subject, text, markup = render(case_id, (draft.payload or {}).get("report_company_name", c.company_name),
                                                draft.payload or {}, payload["lang"], at=draft.created_at.isoformat())

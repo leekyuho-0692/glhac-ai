@@ -15,13 +15,142 @@ from app import main as m, models, preassess_cases as cases, preassess_reviewer_
 from app.db import SessionLocal
 from app.routers import preassess_edition as pe
 from test_preassess_edition import (actors, client, create, documents, events, submit,
-                                   finalize_body, fixed_notice_clock)
+                                   finalize_body, fixed_notice_clock, complete_intake, intake_fallback, upload_and_parse)
 
 
 def detail(client, actors, cid, who="applicant", lang="ko"):
     response = client.get(f"/pe/cases/{cid}?lang={lang}", headers=actors[who]["headers"])
     assert response.status_code == 200, response.text
     return response.json()
+
+
+@pytest.mark.parametrize("address_field", ["address", "factory_address"])
+def test_facility_alternative_fulfillment_receipt_priority_recommendation_and_list(client, actors, address_field):
+    cid = create(client, actors); complete_intake(cid)
+    with SessionLocal() as db:
+        c = db.get(models.CaseApplication, cid)
+        original = pe._build_draft(db, c, pe._documents(db, cid))
+        db.query(models.DocumentAsset).filter_by(case_id=cid, doc_type="factory_registration").delete()
+        c.address = c.factory_address = None
+        setattr(c, address_field, "서울시 생산 시설 주소")
+        db.commit()
+    # The list before the first draft uses the same evidence rule.
+    row = next(r for r in client.get("/pe/cases", headers=actors["admin"]["headers"]).json()["items"] if r["case_id"] == cid)
+    assert row["missing_required_count"] == 0
+    assert submit(client, actors, cid).status_code == 200
+    draft = events(cid, "pe.draft")[-1]
+    assert draft["recommendation"] == original["recommendation"]
+    assert draft["sections"]["documents"]["verdict"] == original["sections"]["documents"]["verdict"]
+    assert draft["list_summary"]["missing_required_count"] == 0
+    priority = [r for r in cases.priority_rows(draft) if r["code"] == "PRODUCTION_FACILITY_ADDRESS_REVIEW"]
+    assert len(priority) == 1 and priority[0]["blocking"] is False
+    for lang in ("ko", "en", "id"):
+        tr = pe._dictionary()[lang]
+        check = draft["intake_checks"][lang]
+        assert check["facility_evidence"]["status"] == "alternative"
+        assert check["facility_evidence"]["status_label"] == tr["checklist_alternative"]
+        assert check["ok"] and not check["missing"] and not check["actions"]
+        public = detail(client, actors, cid, lang=lang)
+        assert public["facility_evidence"] == check["facility_evidence"]
+        assert not public["supplement_items"] and public["result"] is None and "draft" not in public
+        assert priority[0]["text_by_lang"][lang] == tr["production_facility_review"]
+        for content in pe._intake_mail(cid, check)[1:]:
+            assert tr["intake_action_facility_missing"] not in content
+            assert tr["production_facility_review"] not in content
+        for content in reports.render(cid, "Example", draft, lang, at="2026-12-14T01:00:00Z")[1:]:
+            assert content.count(tr["production_facility_review"]) == 1
+            assert tr["intake_action_facility_missing"] not in content
+    row = next(r for r in client.get("/pe/cases", headers=actors["admin"]["headers"]).json()["items"] if r["case_id"] == cid)
+    assert row["missing_required_count"] == 0 and row["priority_count"] >= 1
+    assert not events(cid, "pe.finalized")
+
+
+@pytest.mark.parametrize("scenario", ["nothing", "address_only", "registration_only", "blank_address", "unreadable_registration", "facility"])
+def test_facility_evidence_missing_and_direct_evidence(client, actors, scenario):
+    cid = create(client, actors)
+    with SessionLocal() as db:
+        c = db.get(models.CaseApplication, cid)
+        c.address = "Seoul" if scenario in ("address_only", "unreadable_registration") else " \t " if scenario == "blank_address" else None
+        if scenario not in ("nothing", "address_only"):
+            db.add(models.DocumentAsset(case_id=cid, filename="evidence.pdf", confidence=.99, fields={},
+                doc_type="factory_registration" if scenario == "facility" else "nib_business_license",
+                text_full="" if scenario == "unreadable_registration" else "Readable registration"))
+        db.commit()
+        for lang in ("ko", "en", "id"):
+            tr = pe._dictionary()[lang]
+            check = pe._intake_check(db, c, lang)
+            missing = scenario != "facility"
+            assert check["facility_evidence"]["status"] == ("missing" if missing else "submitted")
+            actions = [a for a in check["actions"] if a.get("doc_type") == "factory_registration"]
+            assert len(actions) == int(missing)
+            if missing:
+                assert actions[0]["text"] == tr["intake_action_facility_missing"]
+                for content in pe._intake_mail(cid, check)[1:]:
+                    assert tr["intake_action_facility_missing"] in content
+                    assert tr["production_facility_evidence"] in content
+
+
+def test_existing_facility_draft_is_unchanged_until_resubmission(client, actors):
+    cid = create(client, actors); complete_intake(cid)
+    with SessionLocal() as db:
+        c = db.get(models.CaseApplication, cid); c.address = c.factory_address = None
+        db.query(models.DocumentAsset).filter_by(case_id=cid, doc_type="factory_registration").delete()
+        db.commit()
+    assert submit(client, actors, cid).status_code == 200
+    with SessionLocal() as db:
+        draft = pe._latest(db, cid, "pe.draft")
+        legacy = copy.deepcopy(draft.payload)
+        for check in legacy["intake_checks"].values():
+            check.pop("facility_evidence")
+            next(r for r in check["missing"] if r["doc_type"] == "factory_registration")["label"] = "공장등록증"
+        draft.payload = legacy
+        db.get(models.CaseApplication, cid).address = "Seoul"
+        db.commit(); draft_id = draft.event_id
+    public = detail(client, actors, cid)
+    assert public["facility_evidence"]["status"] == "alternative"
+    assert public["intake_check"] == legacy["intake_checks"]["ko"]
+    assert public["supplement_items"][0]["label"] == "생산 시설 증빙"
+    assert client.get("/pe/config").json()["doc_types"]["ko"]["factory_registration"] == "생산 시설 증빙"
+    assert submit(client, actors, cid).status_code == 200
+    assert events(cid, "pe.draft")[-1]["intake_checks"]["ko"]["facility_evidence"]["status"] == "alternative"
+    with SessionLocal() as db:
+        assert db.get(models.WorkflowEvent, draft_id).payload == legacy
+
+
+@pytest.mark.parametrize("initial_status", ["missing", "alternative", "submitted"])
+def test_facility_checklist_tracks_upload_and_deletion_without_rewriting_draft(client, actors, intake_fallback, initial_status):
+    cid = create(client, actors); documents(cid)
+    with SessionLocal() as db:
+        if initial_status != "missing":
+            db.add(models.DocumentAsset(case_id=cid, filename="evidence.pdf", confidence=.99, fields={},
+                doc_type="factory_registration" if initial_status == "submitted" else "nib_business_license",
+                text_full="Readable registration"))
+        db.get(models.CaseApplication, cid).address = "서울시"
+        db.commit()
+    assert submit(client, actors, cid).status_code == 200
+    snapshot = copy.deepcopy(events(cid, "pe.draft")[-1])
+    assert snapshot["intake_checks"]["ko"]["facility_evidence"]["status"] == initial_status
+    if initial_status != "submitted":
+        with fitz.open() as pdf:
+            pdf.new_page().insert_text((40, 60), "공장등록증\n업체명: 아미라\n소재지: 서울시", fontname="korea")
+            raw = pdf.tobytes()
+        upload_and_parse(client, actors, cid, raw, filename="공장등록증_아미라.pdf")
+    for lang in ("ko", "en", "id"):
+        public = detail(client, actors, cid, lang=lang)
+        assert public["facility_evidence"]["status"] == "submitted"
+        assert public["intake_check"] == snapshot["intake_checks"][lang]
+    with SessionLocal() as db:
+        db.query(models.DocumentAsset).filter_by(case_id=cid, doc_type="factory_registration").delete()
+        db.commit()
+    assert detail(client, actors, cid)["facility_evidence"]["status"] == ("alternative" if initial_status == "alternative" else "missing")
+    with SessionLocal() as db:
+        db.query(models.DocumentAsset).filter_by(case_id=cid, doc_type="nib_business_license").delete()
+        db.commit()
+    for lang in ("ko", "en", "id"):
+        public = detail(client, actors, cid, lang=lang)
+        assert public["facility_evidence"]["status"] == "missing"
+        assert public["intake_check"] == snapshot["intake_checks"][lang]
+    assert events(cid, "pe.draft") == [snapshot]
 
 
 def upload(client, actors, cid, item=None, **extra):
@@ -303,6 +432,60 @@ def test_draft_sends_pdf_rendered_from_mail_html(client, actors, smtp, monkeypat
     assert detail(client, actors, cid, "reviewer")["reviewer_report"]["status"] == "sent"
     assert "reviewer_report" not in detail(client, actors, cid)
     assert client.get(f"/pe/cases/{cid}/report.pdf", headers=actors["applicant"]["headers"]).status_code == 409
+
+
+@pytest.mark.parametrize("row_hash,expected", [
+    ("0123456789ABCDEF" * 2, "0123456789ABCDEF" * 2),
+    ("old:k2:" + "0123456789abcdef" * 4, "0123456789abcdef" * 4),
+    (None, None), ("", None), ("k2:", None), ("k2:" + "a" * 31, None),
+    ("k2:" + "a" * 63 + "g", None), ("a" * 64 + "\n", None),
+])
+def test_report_digest_validates_hash_and_preserves_json_fallback(row_hash, expected):
+    data = {"company": "한빛식품", "at": "2026-12-12T01:00:00", "sections": {}}
+    if expected is None:
+        expected = hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    assert pe._report_digest(row_hash, data) == expected
+
+
+@pytest.mark.parametrize("row_hash", ["k2:" + "0123456789abcdef" * 4, "0123456789abcdef" * 4, "k2:invalid"])
+def test_report_hash_is_normalized_for_download_and_attachment(client, actors, smtp, monkeypatch, row_hash):
+    monkeypatch.setattr(pe.BackgroundTasks, "add_task", lambda *a, **kw: None)
+    cid = create(client, actors); documents(cid)
+    assert submit(client, actors, cid).status_code == 200
+    assert not smtp
+    with SessionLocal() as db:
+        draft = pe._latest(db, cid, "pe.draft")
+        draft.row_hash = row_hash
+        db.commit()
+        draft_id = draft.event_id
+        data = pe._event_data(draft)
+        digest = (hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                  if row_hash == "k2:invalid" else "0123456789abcdef" * 4)
+        expected_no = "PE-" + pe._report_time(data["at"])[0].strftime("%Y%m%d") + "-" + digest[:8]
+        downloaded, document_no = pe.build_report_pdf(db, db.get(models.CaseApplication, cid), "ko", draft=draft)
+    reports.deliver(cid, draft_id)
+    assert len(smtp) == 1
+    attachment, = smtp[0].iter_attachments()
+    assert document_no == expected_no and ":" not in document_no
+    assert attachment.get_filename() == f"{expected_no}_{cid}.pdf"
+    assert ":" not in attachment.get_filename()
+    for raw in (downloaded, attachment.get_payload(decode=True)):
+        with fitz.open(stream=raw, filetype="pdf") as pdf:
+            assert pdf.metadata["subject"] == expected_no
+            assert pdf.metadata["keywords"] == "sha256:" + digest
+            assert pdf.xref_get_key(-1, "ID")[1].lower() == f"[<{digest[:32]}><{digest[:32]}>]"
+    assert events(cid, "pe.reviewer_report")[-1]["status"] == "sent"
+
+
+@pytest.mark.parametrize("digest", ["k2:" + "0123456789abcdef" * 4, "a" * 63 + "g", "a" * 31, ""])
+def test_pdf_renderer_hashes_invalid_digest_before_metadata_and_trailer(digest):
+    expected = hashlib.sha256(digest.encode()).hexdigest()
+    kwargs = dict(title="Report", document_no="PE-20261212-01234567", digest=digest)
+    raw = reports.render_pdf("<html><body><p>Report</p></body></html>", **kwargs)
+    assert raw == reports.render_pdf("<html><body><p>Report</p></body></html>", **kwargs)
+    with fitz.open(stream=raw, filetype="pdf") as pdf:
+        assert pdf.metadata["keywords"] == "sha256:" + expected
+        assert pdf.xref_get_key(-1, "ID")[1].lower() == f"[<{expected[:32]}><{expected[:32]}>]"
 
 
 def test_each_draft_once_even_when_tasks_reverse_and_replay(client, actors, smtp, monkeypatch):

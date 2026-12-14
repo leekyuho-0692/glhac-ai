@@ -32,6 +32,28 @@ def render_report(lang="ko", draft=None):
 
 
 @pytest.mark.parametrize("lang", ["ko", "en", "id"])
+def test_facility_review_and_missing_request_labels_survive_pdf(lang):
+    import unicodedata
+    tr = pe._dictionary()[lang]
+    draft = report_fixture(lang)
+    draft["grounds"] = [{**pe._ground("documents", "PRODUCTION_FACILITY_ADDRESS_REVIEW", "production_facility_review"),
+                         "blocking": False, "priority": "high"}]
+    draft["intake_checks"][lang]["actions"] = []
+    assert reports.priority_table(draft, lang, tr) == [("—", tr["production_facility_review"])]
+    for alternative in (True, False):
+        if not alternative:
+            draft["grounds"] = []
+            draft["intake_checks"][lang]["actions"] = [{"code": "missing_document", "doc_type": "factory_registration"}]
+        markup = render_report(lang, draft)
+        raw = reports.render_pdf(markup, title="Report", document_no=DOCUMENT_NO, digest=DIGEST)
+        with fitz.open(stream=raw, filetype="pdf") as pdf:
+            text = "".join(unicodedata.normalize("NFKC", "".join(page.get_text() for page in pdf)).split())
+        expected = ["production_facility_review"] if alternative else ["production_facility_evidence", "intake_action_facility_missing"]
+        for key in expected:
+            assert "".join(tr[key].split()) in text
+
+
+@pytest.mark.parametrize("lang", ["ko", "en", "id"])
 @pytest.mark.parametrize("draft", [True, False])
 def test_html_pdf_is_searchable_paginated_and_deterministic(monkeypatch, lang, draft):
     monkeypatch.setenv("GLHAC_PE_PUBLIC_URL", "https://example.test/pre/")

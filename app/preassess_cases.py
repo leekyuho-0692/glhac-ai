@@ -3,7 +3,7 @@ import hashlib
 import json
 from collections import defaultdict
 
-from sqlalchemy import literal_column
+from sqlalchemy import case as sql_case, func, literal_column
 from sqlalchemy.orm import load_only
 
 
@@ -123,8 +123,13 @@ def list_items(db, cases, user):
             m.models.User.role == "applicant", m.models.User.org_id.in_({c.org_id for c in cases})).order_by(m.models.User.username):
         accounts[org_id].append(username)
     documents = defaultdict(list)
-    for row in db.query(m.models.DocumentAsset.case_id, m.models.DocumentAsset.doc_type, m.models.DocumentAsset.created_at).filter(
-            m.models.DocumentAsset.case_id.in_([c.case_id for c in cases])):
+    asset = m.models.DocumentAsset
+    # Reading state without loading file blobs or full extracted text into the list.
+    readable = sql_case((func.length(func.trim(func.coalesce(asset.text_full, asset.text_excerpt, ""))) > 0,
+                         "readable"), else_="").label("text_full")
+    for row in db.query(asset.case_id, asset.doc_type, asset.created_at, asset.document_id,
+                        asset.filename, asset.file_hash, asset.confidence, asset.fields, readable).filter(
+            asset.case_id.in_([c.case_id for c in cases])):
         documents[row.case_id].append(row)
     items = []
     for c in cases:
@@ -143,9 +148,14 @@ def list_items(db, cases, user):
                 "updated_at": max([c.created_at, *[e.created_at for e in events],
                                    *[d.created_at for d in documents[c.case_id]]]).isoformat()}
         if staff:
+            uploaded = {d.doc_type for d in documents[c.case_id]}
+            if not draft:
+                readings = [pe._document_data(d, "ko") for d in documents[c.case_id]
+                            if d.doc_type in ("nib_business_license", "factory_registration")]
+                uploaded = pe.preassess_facility.satisfied_types(uploaded, pe.preassess_facility.status(c, readings))
             summary = ((draft.payload or {}).get("list_summary") or draft_summary(draft.payload or {})) if draft else {
-                "recommendation": None, "missing_required_count": len(set(pe._required_doc_types(c)) -
-                    {d.doc_type for d in documents[c.case_id]}), "applicant_action_count": 0, "priority_count": 0}
+                "recommendation": None, "missing_required_count": len(set(pe._required_doc_types(c)) - uploaded),
+                "applicant_action_count": 0, "priority_count": 0}
             summary = dict(summary)
             request = pending_doc_request(events, draft)
             if item["active"] and request:
@@ -313,6 +323,7 @@ def supplement_items(db, c, draft, final, docs, lang):
             item["active"] = False
         if final and (final.payload or {}).get("verdict") == "ready":
             status = "confirmed"
-        item.update(status=status, label=item.get("label") or pe._doc_label(item["doc_type"], lang),
+        item.update(status=status, label=(pe._doc_label(item["doc_type"], lang) if item["doc_type"] == "factory_registration"
+                                         else item.get("label") or pe._doc_label(item["doc_type"], lang)),
                     text=(item.get("text_by_lang") or {}).get(lang) or item.get("text", ""))
     return list(items.values())

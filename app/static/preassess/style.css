@@ -35,6 +35,8 @@
 .checklist-statuses{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .submission-chip,.file-status{display:inline-flex;align-items:center;gap:6px;width:fit-content;max-width:100%;border-radius:6px;padding:4px 8px;font-size:12px;line-height:1.5;font-weight:500}
 .submission-chip.submitted{color:var(--brand);background:#edf5ef}
+.submission-chip.alternative{color:#31547a;background:#edf2fa}
+.document-checklist .facility-requirement{grid-column:1/-1;margin:0;font-size:12px}
 .submission-chip.missing,.file-status.unrecognized,.file-status.unreadable{color:var(--warn);background:#fff1dd}
 .file-status.recognized{color:var(--brand);background:#e4f3e9}
 .file-status.pending{color:#56665f;background:#eef1ef}

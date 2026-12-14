@@ -119,7 +119,8 @@ def test_whitelist_blocks_unrelated_paths(client, actors, path):
 def test_config_static_auth_personal_and_redirects(client, actors, monkeypatch):
     cfg = client.get("/pe/config").json()
     assert cfg.pop("timezone") == "Asia/Seoul"
-    assert cfg.pop("doc_types") == {lang: m._intake_doc_names(lang) for lang in ("ko", "en", "id")}
+    assert cfg.pop("doc_types") == {lang: {**m._intake_doc_names(lang),
+        "factory_registration": pe._dictionary()[lang]["production_facility_evidence"]} for lang in ("ko", "en", "id")}
     assert cfg == {"edition": "preassess", "org_name": "Halal Pre-Assessment", "logo_url": None,
                    "default_lang": "ko", "reviewer_configured": True, "upload_max_mb": 20}
     monkeypatch.setenv("GLHAC_PE_ORG_NAME", "Agency")
@@ -742,8 +743,10 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
         assert {row["name"] for row in registered if not row["certificate_linked"]} == {"Gelatin"}
         assert check["materials"]["needs_confirmation"] == []
         assert check["materials"]["reviewer_confirmation_count"] > 0
-        assert len(check["missing"]) == 3 and len(check["actions"]) == 4
-        assert [row["code"] for row in check["actions"]] == ["missing_document"] * 3 + ["material_evidence"]
+        assert check["facility_evidence"]["status"] == "alternative"
+        assert "factory_registration" not in {row["doc_type"] for row in check["missing"]}
+        assert len(check["missing"]) == 2 and len(check["actions"]) == 3
+        assert [row["code"] for row in check["actions"]] == ["missing_document"] * 2 + ["material_evidence"]
         assert check["actions"][-1]["text"] == pe._dictionary()[lang]["intake_action_certificates"].format(names="Gelatin")
         assert all("document_id" not in row for row in registered)
         assert_receipt_only(check)
@@ -755,9 +758,9 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
     assert any(row["status"] == "duplicate" for row in check["documents"])
     assert len(intake_mail) == 1
     mail = intake_mail[0]
-    assert "4. 다음 원재료의 공급사 할랄인증서를 올려 주세요" in mail["text"]
+    assert "3. 다음 원재료의 공급사 할랄인증서를 올려 주세요" in mail["text"]
     assert "   - Gelatin |" in mail["text"] and "Gelatin" in mail["markup"]
-    assert "5. " not in mail["text"]
+    assert "4. " not in mail["text"]
     actions_text = mail["text"].split("[해야 할 일]", 1)[1].split("[제출 서류 현황]", 1)[0]
     assert all(value not in actions_text for value in ("Germany", "ID00110012345", "Gula Pasir", "원산지로 보임"))
     (tmp_path / "intake_mail_ko.txt").write_text(mail["subject"] + "\n\n" + mail["text"] + "\n", encoding="utf-8")
@@ -1745,6 +1748,9 @@ def test_main_required_documents_and_empty_intake_keep_origin_contract(monkeypat
     assert [row["doc_type"] for row in result["checklist"]] == expected
     assert result["missing"] == [m.intake.DOC_KO[key] for key in expected]
     assert result["complete"] is False
+    for lang, label in (("ko", "공장등록증"), ("en", "Factory registration"), ("id", "Registrasi pabrik")):
+        assert pe._doc_label("factory_registration", lang) == pe._dictionary()[lang]["production_facility_evidence"]
+        assert m._intake_doc_names(lang)["factory_registration"] == label
 
 
 @pytest.mark.parametrize("owner", ["matched", "alias", "other", "pending"])

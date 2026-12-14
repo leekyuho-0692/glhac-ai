@@ -14,6 +14,8 @@
     const text = (state.dictionary[state.lang] || {})[key] || key;
     return text.includes('{mb}') ? text.replace(/\{mb\}/g, () => String(mb ?? uploadMaxMb())) : text;
   };
+  const intakeActionText = row => row.code === 'missing_document' && row.doc_type === 'factory_registration'
+    ? t('intake_action_facility_missing') : row.text;
   const companyPending = c => c.company_name_pending || !String(c.company_name || '').trim();
   const companyName = c => companyPending(c) ? t('company_pending_short') : c.company_name;
   const detailPath = id => '/pe/cases/' + encodeURIComponent(id) + '?lang=' + state.lang;
@@ -296,7 +298,7 @@
     const card = el('section', null, 'card supplements'); card.append(el('h2', t('supplement_title')));
     for (const item of c.supplement_items || []) {
       const row = el('div', null, 'supplement-item');
-      const description = el('div'); description.append(el('h3', item.label), el('p', item.text));
+      const description = el('div'); description.append(el('h3', item.label), el('p', intakeActionText(item)));
       const status = el('span', t('supplement_' + item.status), 'file-status ' + item.status);
       const input = el('input'); input.type = 'file'; input.multiple = true; input.hidden = true;
       input.accept = '.pdf,.png,.jpg,.jpeg,.webp,.docx,.xlsx,.csv,.txt,.hwp,.mp4,.mov,.webm,.m4v';
@@ -382,7 +384,8 @@
       if (!values.length) list.append(el('li', t('intake_none')));
       details.append(list);
     }
-    rows('files', check.documents.map(d => d.filename + ' · ' + d.label + ' · ' + d.status_label));
+    const documentLabel = row => row.doc_type === 'factory_registration' ? t('production_facility_evidence') : row.label;
+    rows('files', check.documents.map(d => d.filename + ' · ' + documentLabel(d) + ' · ' + d.status_label));
     rows('intake_company', [
       ...check.company.filled.map(row => row.label + ': ' + row.value + ' · ' + t('intake_filled')),
       ...check.company.empty.map(row => row.label + ' · ' + t('intake_empty'))]);
@@ -403,8 +406,8 @@
     if (check.materials.reviewer_confirmation_count) {
       details.append(el('p', t('intake_reviewer_values').replace('{count}', check.materials.reviewer_confirmation_count)));
     }
-    rows('intake_missing', check.missing.map(row => row.label));
-    if (state.user.role !== 'applicant' || !c.supplement_items?.length) rows('intake_actions', check.actions.map(row => row.text), true);
+    rows('intake_missing', check.missing.map(documentLabel));
+    if (state.user.role !== 'applicant' || !c.supplement_items?.length) rows('intake_actions', check.actions.map(intakeActionText), true);
     card.append(details);
     if (!check.ok) card.append(notice(t('intake_resubmit')));
     parent.append(card);
@@ -514,10 +517,13 @@
   }
   function checklistView(parent) {
     const c = state.selected, card = el('section', null, 'card document-checklist');
+    const facility = c.facility_evidence;
+    const alternative = type => type === 'factory_registration' && facility?.status === 'alternative';
+    const submittedType = type => type === 'factory_registration' && facility ? facility.status === 'submitted'
+      : c.documents.some(doc => doc.doc_type === type || (doc.auxiliary_doc_types || []).includes(type));
     const needs = PE.supplementTypes(c);
     const types = [...new Set([...(c.required_doc_types || []), ...needs.keys()])];
-    const submitted = types.filter(type => c.documents.some(doc => doc.doc_type === type ||
-      (doc.auxiliary_doc_types || []).includes(type))).length;
+    const submitted = types.filter(type => alternative(type) || submittedType(type)).length;
     const heading = el('div', null, 'checklist-heading');
     const progressText = t('checklist_progress').replace('{count}', submitted).replace('{total}', types.length);
     heading.append(el('h2', t('document_checklist')), el('span', progressText, 'checklist-count'));
@@ -528,8 +534,9 @@
       const docs = c.documents.filter(d => d.doc_type === type || (d.auxiliary_doc_types || []).includes(type));
       const row = el('li');
       const statuses = el('span', null, 'checklist-statuses');
-      statuses.append(el('span', docs.length ? '✓ ' + t('checklist_submitted') : t('checklist_missing'),
-        'submission-chip ' + (docs.length ? 'submitted' : 'missing')));
+      statuses.append(el('span', alternative(type) ? t('checklist_alternative')
+        : submittedType(type) ? '✓ ' + t('checklist_submitted') : t('checklist_missing'),
+        'submission-chip ' + (alternative(type) ? 'alternative' : submittedType(type) ? 'submitted' : 'missing')));
       if (needs.has(type)) statuses.append(el('span', t('checklist_supplement').replace('{count}', needs.get(type)), 'submission-chip missing'));
       const seen = new Set();
       for (const doc of docs) {
@@ -537,6 +544,7 @@
         if (!seen.has(status)) {statuses.append(documentChip(doc)); seen.add(status);}
       }
       row.append(el('strong', PE.docLabel(type, labels, t('other'))), statuses);
+      if (type === 'factory_registration') row.append(el('p', t('production_facility_requirement'), 'muted facility-requirement'));
       list.append(row);
     }
     card.append(list); parent.append(card);

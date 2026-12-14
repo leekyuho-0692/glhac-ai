@@ -62,7 +62,10 @@ def _action(action, materials, documents, tr, doc_labels):
     label = tr.get("intake_mail_action_" + _value(code), tr["intake_mail_staff"])
     description, headers, rows = label, [], []
     if code == "missing_document":
-        description = tr["intake_action_missing"].format(label=doc_labels.get(action.get("doc_type"), tr["other"]))
+        if action.get("doc_type") == "factory_registration":
+            label = doc_labels.get("factory_registration", tr["production_facility_evidence"])
+        description = (tr["intake_action_facility_missing"] if action.get("doc_type") == "factory_registration"
+                       else tr["intake_action_missing"].format(label=doc_labels.get(action.get("doc_type"), tr["other"])))
     elif code in ("document_unreadable", "document_failed", "document_unsupported"):
         doc = documents.get(action.get("document_id"), {})
         description = tr["intake_action_" + code.removeprefix("document_")].format(filename=_value(doc.get("filename")) or "—")

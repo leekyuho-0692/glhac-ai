@@ -118,7 +118,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
       return new Response(response.body, {status: response.status});
     }
     let data;
-    if (url === '/pe/config') data = {upload_max_mb: uploadMaxMb, org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', factory_registration: '공장등록증', material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', factory_registration: 'Factory registration', material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', factory_registration: 'Registrasi pabrik', material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
+    if (url === '/pe/config') data = {upload_max_mb: uploadMaxMb, org_name: company, default_lang: 'en', reviewer_configured: true, timezone: 'Asia/Seoul', doc_types: {ko: {nib_business_license: '사업자등록증', factory_registration: dict.ko.production_facility_evidence, material_list: '원재료 목록', halal_certificate: '할랄 인증서'}, en: {nib_business_license: 'Business registration', factory_registration: dict.en.production_facility_evidence, material_list: 'Material list', halal_certificate: 'Halal certificate'}, id: {nib_business_license: 'NIB', factory_registration: dict.id.production_facility_evidence, material_list: 'Daftar bahan', halal_certificate: 'Sertifikat halal'}}};
     else if (url === '/pre/i18n.json') data = dict;
     else if (url === '/auth/me') data = {role, username: 'test'};
     else if (url === '/auth/register') data = {role: 'applicant', username: 'new-company', token: 'new-token'};
@@ -748,16 +748,79 @@ test('checklist follows the server scheme requirements without adding product-on
   assert.ok(!list.textContent.includes('Halal certificate'));
 });
 
-test('pre-assessment checklist keeps factory registration and omits the later SJPH manual', async () => {
+test('pre-assessment checklist shows production facility evidence and omits the later SJPH manual', async () => {
   const app = await appHarness();
   app.model.required_doc_types = ['nib_business_license', 'factory_registration', 'material_list'];
   await app.click(app.company);
   const list = app.all().find(n => n.className === 'card document-checklist').children.find(n => n.tagName === 'ul');
   assert.equal(list.children.length, 3);
-  assert.ok(list.children[1].textContent.includes('Factory registration'));
+  assert.ok(list.children[1].textContent.includes(dict.en.production_facility_evidence));
   assert.ok(list.children[1].textContent.includes(dict.en.checklist_missing));
   assert.doesNotMatch(list.textContent, /SJPH|sjph_manual/);
 });
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`facility checklist uses live upload and deletion status instead of draft snapshots in ${lang}`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.required_doc_types = ['factory_registration'];
+    app.model.intake_check = {facility_evidence: {status: 'missing'}, documents: [], company: {filled: [], empty: []},
+      materials: {registered: [], needs_confirmation: []}, missing: [], actions: []};
+    app.model.facility_evidence = {status: 'missing'};
+    await app.click(app.company);
+    const checklist = () => app.all().find(n => n.className === 'card document-checklist');
+    assert.ok(checklist().textContent.includes(dict[lang].checklist_missing));
+    app.model.documents = [fileFixture('factory_registration', 1)];
+    app.model.facility_evidence = {status: 'submitted'};
+    await app.click(dict[lang].refresh);
+    assert.ok(checklist().textContent.includes('✓ ' + dict[lang].checklist_submitted));
+    assert.ok(!checklist().textContent.includes(dict[lang].checklist_missing));
+    assert.equal(checklist().children.find(n => n.tagName === 'progress').value, 1);
+    for (const stale of ['submitted', 'alternative']) {
+      app.model.intake_check.facility_evidence = {status: stale};
+      app.model.documents = [];
+      app.model.facility_evidence = {status: 'missing'};
+      await app.click(dict[lang].refresh);
+      assert.ok(checklist().textContent.includes(dict[lang].checklist_missing));
+      assert.ok(!checklist().textContent.includes('✓ ' + dict[lang].checklist_submitted));
+      assert.ok(!checklist().textContent.includes(dict[lang].checklist_alternative));
+      assert.equal(checklist().children.find(n => n.tagName === 'progress').value, 0);
+    }
+    delete app.model.facility_evidence;
+    await app.click(dict[lang].refresh);
+    assert.ok(checklist().textContent.includes(dict[lang].checklist_missing));
+    assert.ok(!checklist().textContent.includes(dict[lang].checklist_alternative));
+  });
+
+  test(`facility alternative is a separate checklist state in ${lang}`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.required_doc_types = ['nib_business_license', 'factory_registration'];
+    app.model.documents = [fileFixture('nib_business_license', 1)];
+    app.model.facility_evidence = {status: 'alternative'};
+    await app.click(app.company);
+    const checklist = app.all().find(n => n.className === 'card document-checklist');
+    const rows = checklist.children.find(n => n.tagName === 'ul').children;
+    assert.ok(rows[1].textContent.includes(dict[lang].production_facility_evidence));
+    assert.ok(rows[1].textContent.includes(dict[lang].production_facility_requirement));
+    assert.ok(rows[1].textContent.includes(dict[lang].checklist_alternative));
+    assert.ok(!rows[1].textContent.includes(dict[lang].checklist_missing));
+    assert.ok(!rows[1].textContent.includes('✓ ' + dict[lang].checklist_submitted));
+    assert.equal(checklist.children.find(n => n.tagName === 'progress').value, 2);
+  });
+
+  test(`legacy receipt labels use the current facility name in ${lang}`, async () => {
+    const app = await appHarness('applicant', lang);
+    app.model.intake_check = {ok: false, documents: [{filename: 'facility.pdf', doc_type: 'factory_registration',
+      label: 'OLD FACTORY LABEL', status_label: 'Recognized'}], company: {filled: [], empty: []},
+      materials: {registered: [], needs_confirmation: []}, missing: [{doc_type: 'factory_registration', label: 'OLD FACTORY LABEL'}],
+      actions: [{code: 'missing_document', doc_type: 'factory_registration', text: 'Upload OLD FACTORY LABEL'}]};
+    await app.click(app.company);
+    const receipt = app.all().find(n => n.className === 'card intake-check');
+    assert.ok(receipt.textContent.includes(dict[lang].production_facility_evidence));
+    assert.ok(receipt.textContent.includes(dict[lang].intake_action_facility_missing));
+    assert.ok(!receipt.textContent.includes('OLD FACTORY LABEL'));
+    assert.equal(app.model.intake_check.missing[0].label, 'OLD FACTORY LABEL');
+  });
+}
 
 test('multiple mixed archives and files use supported endpoints and allow later single uploads and drops', async () => {
   const app = await appHarness(); await app.click(app.company);
