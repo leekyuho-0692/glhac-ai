@@ -1182,6 +1182,9 @@ def _assigned_case_ids(db, uid):
         for k in ("auditor_id", "consultant_id", "user_id", "uid"):
             if p.get(k) and str(p[k]) == str(uid):
                 out.add(e.case_id)
+    # 서브(동반) 오디터 배정분 — _assigned_staff 와 같은 규칙. 빠져 있으면 서브 오디터가 케이스는
+    # 열어도 그 업체의 시설·할랄감독자 조회(_org_access_ok)와 업무 큐·알림에서 빠진다.
+    out.update(r.case_id for r in db.query(models.CaseAuditor).filter_by(user_id=uid))
     return out
 
 

@@ -117,6 +117,21 @@ def test_co_auditor_assignment_opens_the_case(tmp_path):
     assert not _can(db, u, "c_other")
 
 
+def test_co_auditor_sees_the_assigned_company_org(tmp_path):
+    """서브 오디터는 케이스뿐 아니라 그 업체의 시설·할랄감독자도 봐야 한다(_org_access_ok).
+    배정 케이스 목록(_assigned_case_ids)이 CaseAuditor 를 안 봐서 조직 자원은 403 이었다."""
+    db = _db(tmp_path)
+    u = _user("auditor", "aud2")
+    assert not m._org_access_ok(db, u, OTHER)
+    db.add(models.CaseAuditor(case_id="c_new", user_id="aud2", role="co", assigned_by="op1"))
+    db.commit()
+    assert m._assigned_case_ids(db, "aud2") == {"c_new"}
+    assert m._org_access_ok(db, u, OTHER)
+    # 서브 배정은 사람 단위 — 다른 오디터나 다른 업체로 번지지 않는다.
+    assert not m._org_access_ok(db, _user("auditor", "aud3"), OTHER)
+    assert not m._org_access_ok(db, u, "org_third")
+
+
 def test_consultant_needs_assignment(tmp_path):
     """컨설턴트도 마찬가지 — 배정 개념이 없어 신규 업체를 아예 못 받던 문제."""
     db = _db(tmp_path)
