@@ -231,7 +231,9 @@ def test_repeated_file_timeouts_release_slots_and_process_later_files(monkeypatc
 
 
 def test_file_timeout_while_waiting_for_global_ai_slot(monkeypatch):
-    monkeypatch.setenv("GLHAC_INTAKE_FILE_TIMEOUT", "0.06")
+    # AI 슬롯을 전부 막아 분류는 어차피 기한을 넘긴다. 기한을 0.06초로 두면 느린 CI 러너에선
+    # 추출부터 넘겨 _ocr_error 로 기록돼(_llm_error 없음) 간헐 실패했다(12/14 CI).
+    monkeypatch.setenv("GLHAC_INTAKE_FILE_TIMEOUT", "0.5")
     called = []
     monkeypatch.setattr(intake, "classify", lambda *a: called.append(a) or classification(*a))
     for _ in range(extraction.AI_CONCURRENCY):
