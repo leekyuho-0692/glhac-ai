@@ -107,7 +107,7 @@ ONTOLOGY = [
     # ── 가공보조제·캡슐 ──
     _e("ing.l_cysteine", "L-Cysteine", "processing_aid", "mushbooh", "high", ["animal", "synthetic"],
        {"ko": ["시스테인", "엘시스테인"], "en": ["l-cysteine", "cysteine"]}, e_number="E920",
-       evidence=["source_declaration"], alts=["합성 cysteine"]),
+       evidence=["source_declaration", "halal_cert"], alts=["합성 cysteine"]),
     _e("ing.gelatin_capsule", "Gelatin capsule", "processing_aid", "mushbooh", "high", ["animal"],
        {"id": ["kapsul gelatin"], "ko": ["젤라틴캡슐"], "en": ["gelatin capsule"]},
        evidence=["halal_cert"], alts=["HPMC 식물성 캡슐"]),
@@ -509,6 +509,13 @@ _BULK_MUSHBOOH_E = [
 _BULK_HARAM_E = [
     ("E1000", "Cholic Acid (bovine bile)", ["animal"]),
 ]
+# 2026-12-15: reviewed animal/plant or animal/microbial additives use source
+# documents. Keep the allowlist explicit: E921 (hair-derived risk) and E1105
+# (animal only), and any unreviewed additives, retain their cert requirement.
+_SOURCE_DOCUMENT_E_UIDS = frozenset("ing." + uid for uid in (
+    "e304", "e306", "e430", "e431", "e432", "e433", "e434", "e435", "e436", "e442", "e445",
+    "e472a", "e472b", "e472c", "e472e", "e473", "e474", "e475", "e476", "e477", "e482",
+    "e483", "e492", "e570b", "e572", "e627", "e628", "e630", "e632", "e633", "e634"))
 _seen_uids = {r["ingredient_uid"] for r in ONTOLOGY}
 for _en, _nm in _BULK_HALAL_E:
     _u = f"ing.{_en.lower()}"
@@ -524,7 +531,8 @@ for _en, _nm, _src, _sev in _BULK_MUSHBOOH_E:
     _seen_uids.add(_u)
     ONTOLOGY.append(_e(_u, _nm, "additive", "mushbooh", _sev, _src,
                        {"en": [_nm.lower().split(" (")[0]]}, e_number=_en,
-                       evidence=["source_declaration", "halal_cert"]))
+                       evidence=["source_declaration"] if _u in _SOURCE_DOCUMENT_E_UIDS
+                       else ["source_declaration", "halal_cert"]))
 for _en, _nm, _src in _BULK_HARAM_E:
     _u = f"ing.{_en.lower()}"
     if _u in _seen_uids:
@@ -560,7 +568,7 @@ for _uid, _al in _ID_ALIASES.items():
 # Apply over the JSON catalogue as well, without changing its other fields.
 _SOURCE_DOCUMENT_UIDS = frozenset("ing." + uid for uid in (
     "taurine", "l_carnitine", "vitamin_premix", "vitamin_fatsoluble", "processed_oil",
-    "milk_protein", "compound_premix", "polishing_agent", "e473", "calcium_lactate_brand"))
+    "milk_protein", "compound_premix", "polishing_agent", "e473", "calcium_lactate_brand")) | _SOURCE_DOCUMENT_E_UIDS
 
 
 def _source_document_evidence(uid, required):
@@ -613,6 +621,10 @@ def seed(db):
             required = _source_document_evidence(uid, it.required_evidence)
             if required != (it.required_evidence or []):
                 it.required_evidence = required
+        # L-cysteine may be hair-derived: add its cert without replacing local evidence.
+        cysteine = by_uid.get("ing.l_cysteine")
+        if cysteine is not None and "halal_cert" not in (cysteine.required_evidence or []):
+            cysteine.required_evidence = [*(cysteine.required_evidence or []), "halal_cert"]
         for row in _load_ontology():
             it = by_uid.get(row.get("ingredient_uid"))
             src = row.get("aliases") or {}

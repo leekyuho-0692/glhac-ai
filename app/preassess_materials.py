@@ -236,7 +236,7 @@ def _packaging_low(name):
 
 
 def _classify_status(row):
-    names = row["original_names"]
+    names = list(dict.fromkeys([row["name"], *row["original_names"]]))
     if row.get("blocked"):
         return "needs_confirmation", ["blocked"]
     if row.get('usage_review_required'):
@@ -245,30 +245,45 @@ def _classify_status(row):
            for a in row.get("registered_assessments", [])):
         return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
     canonical = row["name"]
-    if (row.get("animal_source") or any((_SOURCE_CHECK.search(n) and not _safe_exempt(n)) or _PLANTS.fullmatch(n)
+    if (row.get("animal_source") or any(_certificate_name_risk(n)
+            or (_SOURCE_CHECK.search(n) and not _safe_exempt(n)) or _PLANTS.fullmatch(n)
             or re.search(r"추출물|\bextract\b", n, re.I) or identity(n)[1] == "Butylene Glycol"
-            for n in [canonical, *names])):
+            for n in names)):
         return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
     try:
-        screens = [screening.screen_merged(n) for n in dict.fromkeys([canonical, *names])]
+        screens = [screening.screen_merged(n) for n in names]
     except Exception:
         return "needs_confirmation", ["source_check"]
     if not all(intake._material_screening_valid(s) for s in screens):
         return "needs_confirmation", ["source_check"]
-    if any((s.get("status") in ("haram", "mushbooh") and s.get("decision_by") != "unmatched_default") or s.get("result") == "BLOCK"
-           or s.get("severity") == "high" for s in screens):
+    if any(s.get("status") == "haram"
+           or (s.get("status") == "mushbooh" and s.get("decision_by") != "unmatched_default")
+           or s.get("result") == "BLOCK" or s.get("severity") in ("high", "medium")
+           or s.get("v1_risk") in ("high", "medium") for s in screens):
         return "needs_confirmation", ["source_check"]
     if row.get("certificates"):
         # Receipt linkage is not a validity decision. The label deliberately says linked.
         return "certificate_linked", ["certificate_document_linked"]
-    if row.get("group") == "packaging" and all(_packaging_low(n)
-                                               for n in dict.fromkeys([canonical, *names])):
+    if row.get("kma1360_only") or any(s.get("kma1360_only") for s in screens):
+        return "needs_confirmation", ["source_check"]
+    if row.get("group") == "packaging" and all(_packaging_low(n) for n in names):
         return "low_risk", ["synthetic_or_mineral_packaging"]
+    try:
+        # One 301 identity covers untranslated aliases on the same row. Only a
+        # plain unmatched result may accompany it; actual risk still wins.
+        if (all(intake._material_screening_safe(s)
+                or (s.get("decision_by") == "unmatched_default" and not s.get("matched_uid"))
+                for s in screens)
+                and any(s.get("decision_by") == "kepkaban301"
+                        or any(m.get("source") == "Kepkaban 301/2026" for m in screening.exempt_matches(n))
+                        for n, s in zip(names, screens))):
+            return "low_risk", ["synthetic_or_plant" if _key(canonical) in _SYNTHETIC else "low_risk_identity"]
+    except Exception:
+        pass
     if row.get("group") == "packaging":
         return "needs_confirmation", ["source_check"]
     try:
-        if names and all(intake._material_screening_safe(screening.screen_merged(n))
-                         for n in dict.fromkeys([canonical, *names])):
+        if names and all(intake._material_screening_safe(s) for s in screens):
             return "low_risk", ["synthetic_or_plant" if _key(canonical) in _SYNTHETIC else "low_risk_identity"]
     except Exception:
         pass
@@ -283,9 +298,9 @@ def classify_row(row):
         screens = [screening.screen_merged(name) for name in names]
     except Exception:
         screens = []
-    if any(isinstance(s, dict) and s.get("kma1360_only") for s in screens):
+    if row.get("kma1360_only") or any(isinstance(s, dict) and s.get("kma1360_only") for s in screens):
         reasons.append("kma1360_only")
-    if status in ("low_risk", "certificate_linked"):
+    if status == "certificate_linked":
         return status, reasons, "none"
     assessments = [row, *row.get("registered_assessments", [])]
     certificate = (row.get("blocked") or row.get("animal_source")
@@ -309,6 +324,11 @@ def classify_row(row):
         except Exception:
             # Unavailable screening is an origin check, like an unmatched name.
             pass
+    if status == "low_risk":
+        if not certificate:
+            return status, reasons, "none"
+        # A 301 alias cannot bypass certificate requirements on another name.
+        status, reasons = "needs_confirmation", ["source_check"]
     return status, reasons, "certificate" if certificate else "source_documents"
 
 

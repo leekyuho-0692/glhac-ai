@@ -56,7 +56,7 @@ def _material(row, tr):
     elif row.get("evidence_tier") == "source_documents" or "source_documents_missing" in row.get("reason_codes", []):
         status = tr["intake_reason_source_documents_missing"]
     elif row.get("evidence_tier") == "none":
-        status = tr["material_evidence_none"]
+        status = tr["intake_mail_staff"]
     else:
         status = tr["intake_reason_certificate_missing"]
     return (_value(row.get("name")), group_label, status)

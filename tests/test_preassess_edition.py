@@ -2220,7 +2220,7 @@ def test_intake_supplement_notice_lists_missing_unreadable_and_suspect_items(cli
     mail = intake_mail[0]["text"]
     assert "Korea" not in mail and tr["intake_reason_country"] not in mail
     # Low-risk Water has no evidence request; do not imply a missing certificate.
-    assert tr["material_evidence_none"] in mail
+    assert tr["intake_mail_staff"] in mail and tr["material_evidence_none"] not in mail
     assert tr["intake_reason_certificate_missing"] not in mail
     assert not any(a["code"] == "material_evidence" for a in check["actions"])
     assert tr["intake_resubmit"] in mail and "https://example.test/pre/" in mail

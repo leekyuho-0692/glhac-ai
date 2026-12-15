@@ -212,7 +212,7 @@ def test_06_synonyms_are_one_row_with_every_original_name_and_source(case, names
     assert len(receipt["materials"]["needs_confirmation"]) == 1
 
 
-@pytest.mark.parametrize("name", ["정제수", "Titanium dioxide"])
+@pytest.mark.parametrize("name", ["정제수", "Titanium dioxide", "소듐클로라이드", "CaCO3"])
 def test_07_known_low_risk_materials_remain_visible_without_blanket_certificate_request(case, name):
     document(case, "Form 3-10.xlsx", [name], kind="material_list")
     row, = projection(case)["rows"]
@@ -221,7 +221,7 @@ def test_07_known_low_risk_materials_remain_visible_without_blanket_certificate_
 
 
 @pytest.mark.parametrize("name", ["Collagen", "Calcium stearate", "Glycerin", "Peptone", "유산균 배양액", "Ethanol", "Unknown synthetic blend",
-    "소듐클로라이드", "CaCO3", "병풀추출물", "Butylene Glycol", "PET", "알로에베라잎추출물", "은행나무잎추출물",
+    "병풀추출물", "Butylene Glycol", "PET", "알로에베라잎추출물", "은행나무잎추출물",
     "참당귀뿌리추출물", "코치닐선인장추출물", "티트리잎추출물", "페퍼민트잎추출물"])
 def test_07_animal_fermentation_alcohol_and_unknowns_require_confirmation(case, name):
     document(case, "Form 3-10.xlsx", [name], kind="material_list")
