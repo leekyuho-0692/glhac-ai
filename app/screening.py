@@ -2,7 +2,9 @@
 import json
 import logging
 import os
+from contextvars import ContextVar
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 import re
 import unicodedata
@@ -554,12 +556,13 @@ def _load_kma1360(path=None):
     return _load_exempt_catalogue(path, "kma1360.json", {"c.1", "c.2"})
 
 
-def _load_kepkaban301(path=None, aliases_path=None):
+def _load_kepkaban301(path=None, aliases_path=None, *, ko_aliases_path=None):
     """화학표(e-g)에 별명을 추가한다. 천연수(d.1)는 수기 별명만 허용한다."""
     return _load_exempt_catalogue(path, "kepkaban301.json", {"e", "f", "g"},
                                   blank_names=True, reject_context=True,
                                   aliases_path=Path(aliases_path) if aliases_path is not None else
-                                  Path(__file__).with_name("data") / "kepkaban301_aliases.json")
+                                  Path(__file__).with_name("data") / "kepkaban301_aliases.json",
+                                  ko_aliases_path=ko_aliases_path)
 
 
 def _kepkaban301_colour_name(text):
@@ -580,6 +583,68 @@ def _kepkaban301_alias_valid(alias, *, manual=False):
             and not re.fullmatch(r"[A-Z]{1,4}", alias.strip())
             and not _KEPKABAN301_ALIAS_CONTEXT.search(alias)))
             and not name_exclusion_reasons(alias) and not _EXEMPT_CONTEXT.search(alias))
+
+
+@lru_cache(maxsize=1)
+def _kepkaban301_ko_ontology_aliases():
+    """Always include seed aliases, even when the JSON or DB replaces the seed."""
+    from .ontology_seed import ONTOLOGY, _load_ontology
+    aliases = []
+    for entry in [*ONTOLOGY, *_load_ontology()]:
+        item = IngredientOntology(**entry)
+        values = [item.canonical_name, item.e_number]
+        for lang in ("ko", "en"):
+            names = (item.aliases or {}).get(lang, [])
+            values.extend(names if isinstance(names, list) else [names])
+        aliases.extend((_norm_key(name), item) for name in values if name)
+    return tuple(aliases)
+
+
+# Literal stems are deliberately conservative for alias admission, including
+# compounds, negations and homonyms masked by normal screening.
+_KEPKABAN301_KO_SOURCE_RISK = re.compile(
+    r"돼지|돈피|돈지|돈육|젤라틴|콜라겐|알코올|알콜|에탄올|주정|우지|라드|혈액|혈장|"
+    r"동물|육류|스테아|글리세|레닛|카제인|유청|시스테인|케라틴|카민|코치닐|셸락|"
+    r"스쿠알|펩톤|효소|와인|맥주|술|(?:디)?스테어산")
+
+_KEPKABAN301_SCREENING_INDEXES = ContextVar("kepkaban301_screening_indexes", default=None)
+
+
+@lru_cache(maxsize=1)
+def _kepkaban301_without_ko_indexes():
+    return _load_kepkaban301(ko_aliases_path=False)
+
+
+def _kepkaban301_screening_indexes():
+    indexes = _KEPKABAN301_SCREENING_INDEXES.get()
+    return indexes if indexes is not None else (_KEPKABAN301_NAMES, _KEPKABAN301_CAS)
+
+
+def _kepkaban301_ko_alias_risk(alias):
+    """Admit only unknown, low-risk names without the Korean alias index."""
+    key = _norm_key(alias)
+    if _KEPKABAN301_KO_SOURCE_RISK.search(key):
+        return "source-dependent Korean name"
+    # No status/severity or word-length exceptions: even halal/low matches
+    # belong to the ontology, and short aliases must block compound names.
+    for known, item in (*_kepkaban301_ko_ontology_aliases(), *_CACHE["by_alias"].items()):
+        if known and known in key:
+            return f"ontology match: {item.ingredient_uid}"
+    risk = analyze_text_risk(alias, kma_name_only=False)
+    if risk != "low":
+        return f"text risk: {risk}"
+    # A context-local override avoids recursion and never temporarily clears
+    # the indexes used by other requests. Keep original/manual aliases and CAS.
+    token = _KEPKABAN301_SCREENING_INDEXES.set(_kepkaban301_without_ko_indexes())
+    try:
+        result = screen_merged(alias)
+    finally:
+        _KEPKABAN301_SCREENING_INDEXES.reset(token)
+    if (result.get("decision_by") != "unmatched_default"
+            or result.get("matched_uid") or result.get("v1_risk") != "low"):
+        return (f"screening decision: {result.get('decision_by')}; "
+                f"matched_uid: {result.get('matched_uid')}; v1_risk: {result.get('v1_risk')}")
+    return None
 
 
 def _kepkaban301_derived_aliases(row):
@@ -614,12 +679,13 @@ def _kepkaban301_derived_aliases(row):
                 yield alias, rules
 
 
-def _index_kepkaban301_aliases(names, rows, aliases_path):
+def _index_kepkaban301_aliases(names, rows, aliases_path, ko_aliases_path=None):
     candidates = {}
 
     def add(alias, row):
         candidates.setdefault(_kma_key(alias), {})[(row["section"], row["no"])] = row
 
+    aliases_available = True
     try:
         table = json.loads(aliases_path.read_text(encoding="utf-8"))
         if isinstance(table, list):
@@ -633,6 +699,7 @@ def _index_kepkaban301_aliases(names, rows, aliases_path):
     except (OSError, ValueError):
         logging.getLogger(__name__).warning("Kepkaban301 aliases unavailable or invalid; keeping original indexes")
         manual, deny = [], []
+        aliases_available = False
     denied = set()
     for entry in deny:
         if (not isinstance(entry, dict) or not isinstance(entry.get("alias"), str)
@@ -686,9 +753,70 @@ def _index_kepkaban301_aliases(names, rows, aliases_path):
         names.setdefault(key, []).extend(row for identity, row in matches.items()
                                         if identity not in original_ids)
 
+    # Validate Korean evidence against the completed original/manual index, not
+    # other Korean additions. False lets the file-only builder use that index.
+    if ko_aliases_path is False or not aliases_available:
+        return
+    ko_path = (Path(ko_aliases_path) if ko_aliases_path is not None else
+               aliases_path.with_name("kepkaban301_aliases_ko.json"))
+    try:
+        korean = json.loads(ko_path.read_text(encoding="utf-8"))
+        if not isinstance(korean, list):
+            raise ValueError("Expected a Korean alias list")
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning("Kepkaban301 Korean aliases unavailable or invalid; keeping original indexes")
+        return
+    ko_candidates = {}
+    for entry in korean:
+        if (not isinstance(entry, dict)
+                or any(not isinstance(entry.get(field), str) or not entry[field].strip()
+                       for field in ("alias", "section", "source"))
+                or not any(field in entry for field in ("en", "id"))
+                or any(not isinstance(entry[field], str) or not entry[field].strip()
+                       for field in ("en", "id") if field in entry)
+                or type(entry.get("no")) is not int):
+            logging.getLogger(__name__).warning("Ignoring malformed Kepkaban301 Korean alias: %r", entry)
+            continue
+        identity = (entry["section"], entry["no"])
+        row = rows.get(identity)
+        alias = _kepkaban301_colour_name(entry["alias"])
+        key = _kma_key(alias)
+        evidence_keys = [_kma_key(_kepkaban301_colour_name(entry[field]))
+                         for field in ("en", "id") if field in entry]
+        if (row is None or row["section"] not in {"e", "f", "g"}
+                or len(row["cas"]) > 1 or not re.search(r"[가-힣]", alias)
+                or not _kepkaban301_alias_valid(alias, manual=True)
+                or any((*identity, candidate) in denied for candidate in [key, *evidence_keys])):
+            continue
+        risk = _kepkaban301_ko_alias_risk(alias)
+        if risk:
+            logging.getLogger(__name__).warning(
+                "Ignoring risky Kepkaban301 Korean alias %r: %s", alias, risk)
+            continue
+        cas = None
+        if "cas" in entry:
+            cas = entry["cas"]
+            if not isinstance(cas, str) or not _valid_cas(cas) or cas not in row["cas"]:
+                continue
+        # The optional id field anchors a reviewed translation to the original
+        # Indonesian name when the source has no English name (e.31 Batu kapur).
+        if "id" in entry and _kma_key(entry["id"]) != _kma_key(row["name_id"]):
+            continue
+        if any({(r["section"], r["no"]) for r in names.get(evidence_key, [])
+                if cas is None or cas in r["cas"]} != {identity} for evidence_key in evidence_keys):
+            continue
+        ko_candidates.setdefault(key, {})[identity] = row
+    for key, matches in ko_candidates.items():
+        original_ids = {(r["section"], r["no"]) for r in names.get(key, [])}
+        # Even equal CAS sets cannot collapse two source rows for a Korean name.
+        if len(original_ids | matches.keys()) == 1 and not original_ids:
+            names[key] = list(matches.values())
+
 
 def _load_exempt_catalogue(path, filename, sections, *, blank_names=False, reject_context=False,
-                           aliases_path=None):
+                           aliases_path=None, ko_aliases_path=None):
     names, cas_numbers = {}, {}
     alias_rows = {}
     try:
@@ -732,12 +860,11 @@ def _load_exempt_catalogue(path, filename, sections, *, blank_names=False, rejec
         logging.getLogger(__name__).warning("%s catalogue unavailable or invalid; keeping candidates pending", filename)
         return {}, {}
     if aliases_path is not None:
-        _index_kepkaban301_aliases(names, alias_rows, aliases_path)
+        _index_kepkaban301_aliases(names, alias_rows, aliases_path, ko_aliases_path)
     return names, cas_numbers
 
 
 _KMA1360_NAMES, _KMA1360_CAS = _load_kma1360()
-_KEPKABAN301_NAMES, _KEPKABAN301_CAS = _load_kepkaban301()
 KEPKABAN301_EFFECTIVE = date(2026, 8, 31)
 
 
@@ -778,7 +905,8 @@ def _match_kma1360(text):
 def _match_kepkaban301(text):
     if _EXEMPT_CONTEXT.search(unicodedata.normalize("NFKC", text or "")):
         return []
-    return _match_exempt_catalogue(_kepkaban301_colour_name(text), _KEPKABAN301_NAMES, _KEPKABAN301_CAS)
+    names, cas_numbers = _kepkaban301_screening_indexes()
+    return _match_exempt_catalogue(_kepkaban301_colour_name(text), names, cas_numbers)
 
 
 def _match_exempt_catalogue(text, names, cas_numbers):
@@ -833,7 +961,7 @@ def _kma_related_rows(text):
         for cas in row["cas"]:
             # 이전 목록도 사전의 위험 별칭을 찾는 용도로만 유지한다. 이 경로는
             # 면제를 부여하지 않으므로 전환 후에도 위험 사전 연결을 잃지 않는다.
-            for source, index in (("Kepkaban 301/2026", _KEPKABAN301_CAS),
+            for source, index in (("Kepkaban 301/2026", _kepkaban301_screening_indexes()[1]),
                                   ("KMA 1360/2021", _KMA1360_CAS)):
                 for other in index.get(cas, ()):
                     related.setdefault((source, other["section"], other["no"]), other)
@@ -974,6 +1102,9 @@ def screen_merged(name, e_number=None, source=None, cert_no=None,
                 for row in retired]
     return out
 
+
+# Alias admission calls screen_merged, so initialize after its definition.
+_KEPKABAN301_NAMES, _KEPKABAN301_CAS = _load_kepkaban301()
 
 _CONTEXT_PHRASES = (
     (re.compile(r"개\s*업\s*(?:[연년]\s*월\s*)?일"), "business_registration_label"),

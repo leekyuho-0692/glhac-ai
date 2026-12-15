@@ -12,6 +12,7 @@ data/
 !/app/data/kma1360.json
 !/app/data/kepkaban301.json
 !/app/data/kepkaban301_aliases.json
+!/app/data/kepkaban301_aliases_ko.json
 !/app/data/kma1360_ocr_fixes.tsv
 demo_shots/
 *.log
