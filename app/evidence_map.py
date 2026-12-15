@@ -279,6 +279,10 @@ def check_document(evidence_code, doc, content_check="strict", subject=None):
             }
 
     reqs = entry.get("content_requirements") or {}
+    # A supplier halal certificate replaces origin documents without needing
+    # the declaration's origin/manufacturer wording as well.
+    if code == "source_declaration" and cdt == "halal_certificate":
+        reqs = evidence["halal_cert"].get("content_requirements") or {}
     keywords = reqs.get("keywords") or []
     fields_all = reqs.get("fields_all") or []
     fields_any = reqs.get("fields_any") or []
@@ -286,6 +290,7 @@ def check_document(evidence_code, doc, content_check="strict", subject=None):
     fields = doc.get("fields") or {}
     flat = []
     _flatten_values(doc.get("text") or "", flat)
+    _flatten_values(doc.get("text_full") or "", flat)
     for v in fields.values():
         _flatten_values(v, flat)
     haystack = " ".join(flat).lower()

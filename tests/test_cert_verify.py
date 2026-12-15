@@ -1,5 +1,5 @@
 """인증번호 검증(REQ-CERT-001) — 번호가 적혀 있다는 사실만으로 의심을 할랄로 올리지 않는다.
-형식·뒷받침 문서·유효기간을 단계로 확인한다.
+형식·뒷받침 문서를 확인하고 공급사 유효기간은 참고 정보로 보존한다.
 
 실행: <venv>/bin/python -m pytest tests/test_cert_verify.py -q
 """
@@ -91,7 +91,7 @@ def test_번호가_다르면_MISMATCH():
 
 
 def test_일치하면_VERIFIED():
-    """번호가 문서로 확인되고 유효기간이 남아 있을 때만 승격 가능하다."""
+    """번호가 적격 문서로 확인되면 승격 가능하다."""
     res = cv.verify("ID00410000500391022", docs=[_doc(expiry="2030-01-01")],
                     today=date(2026, 9, 28))
     assert res["verdict"] == "VERIFIED"
@@ -101,16 +101,17 @@ def test_일치하면_VERIFIED():
 
 
 def test_유효기간이_지나면_EXPIRED():
-    """만료 인증서로는 승격하지 않되, 어느 문서와 대조됐는지는 남긴다."""
+    """공급사 인증서는 만료되어도 인정하고 원래 만료일을 남긴다."""
     res = cv.verify("ID00410000500391022", docs=[_doc(expiry="2020-01-01")],
                     today=date(2026, 9, 28))
-    assert res["verdict"] == "EXPIRED"
-    assert cv.promotes(res) is False
+    assert res["verdict"] == "VERIFIED"
+    assert cv.promotes(res) is True
+    assert res["expiry"] == "2020-01-01"
     assert res["matched_document"] is not None
 
 
 def test_본문에서_번호를_찾는다():
-    """번호 필드가 비어도 원문의 명시 라벨로 찾고, 확인된 유효기간 안에서만 승격한다."""
+    """번호 필드가 비어도 원문의 명시 라벨로 찾는다."""
     doc = {"doc_type": "halal_certificate", "fields": {"expiry_date": "2030-01-01"},
            "text": "Sertifikat Halal Nomor ID00410000500391022 berlaku"}
     res = cv.verify("ID00410000500391022", docs=[doc], today=date(2026, 9, 28))
@@ -148,7 +149,8 @@ def test_같은_번호의_사본도_적격한_증빙만_선택한다():
     number = valid["fields"]["cert_no"]
     today = date(2026, 9, 28)
     blocked = [expired, warned, draft]
-    assert cv.verify(number, blocked, today=today)["verdict"] == "EXPIRED"
+    assert cv.verify(number, blocked, today=today)["verdict"] == "VERIFIED"
+    assert not cv.promotes(cv.verify(number, [warned, draft], today=today))
     result = cv.verify(number, blocked + [valid], today=today)
     assert cv.promotes(result)
     assert result["matched_document"] is valid

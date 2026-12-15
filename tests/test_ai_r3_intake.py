@@ -246,18 +246,24 @@ def test_actual_one_line_ocr_fields(text):
         assert result['confidence'] == .9
 
 
-@pytest.mark.parametrize('body,count', [('HALAL CERTIFICATE', 0), ('Certificate No: ID123', 1),
-    ('Certificate No: ID123\nIssuer: BPJPH', 2), ('Issuer: BPJPH\nValid until: 2027-01-01', 2)])
-def test_certificate_confidence_requires_two_evidence_fields(body, count):
+@pytest.mark.parametrize('body,count,missing_fields', [
+    ('HALAL CERTIFICATE', 0, ['cert_no', 'issuer']),
+    ('Certificate No: ID123', 1, ['issuer']),
+    ('Certificate No: ID123\nIssuer: BPJPH', 2, []),
+    ('Issuer: BPJPH\nValid until: 2027-01-01', 2, ['cert_no'])])
+def test_certificate_confidence_requires_two_evidence_fields(body, count, missing_fields):
     result = intake.classify('Halal Certificate.txt', body)
     assert (result['confidence'] == .9) == (count >= 2)
     if count < 2:
         assert result['confidence'] < .5
-    assert result['fields']['_missing_fields']
+    if missing_fields:
+        assert result['fields']['_missing_fields'] == missing_fields
+    else:
+        assert '_missing_fields' not in result['fields']
     doc = models.DocumentAsset(filename='Halal Certificate.txt', doc_type='halal_certificate', text_full=body,
                                fields=result['fields'], confidence=result['confidence'])
     reasons = m._problem_document_reasons(doc)
-    assert 'FIELDS_MISSING' in {r['code'] for r in reasons}
+    assert ('FIELDS_MISSING' in {r['code'] for r in reasons}) == bool(missing_fields)
     if count < 2:
         assert 'LOW_CONFIDENCE' in {r['code'] for r in reasons}
     for lang in ('ko', 'en', 'id'):

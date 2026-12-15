@@ -1372,7 +1372,7 @@ def _parsed_result(result, text):
         evidence = _deterministic_fields(doc_type, text or "")
         if "_field_meta" not in fields:
             fields.update(evidence)
-        required = ("cert_no", "expiry_date", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
+        required = ("cert_no", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
         missing = [key for key in required if not isinstance(fields.get(key), str) or not fields[key].strip()]
         if missing:
             fields["_missing_fields"] = missing

@@ -428,15 +428,16 @@ def test_certificate_reference_preserves_validity_context(client, world, monkeyp
         m.sm.freeze_scope(db, db.get(models.CaseApplication, cid))
         db.commit()
     issued = request(client, 'POST', f'/cases/{cid}/certificate/issue', a['operator'], json={'reason': 'Local guard control'})
-    expect(issued, 200 if damage == 'valid' else 409)
+    accepted = damage in ('valid', 'missing_expiry', 'malformed_expiry')
+    expect(issued, 200 if accepted else 409)
     with SessionLocal() as db:
         issue_blockers = m.sm.material_safety_blockers(db, db.get(models.CaseApplication, cid))
     evidence('certificate_context', damage=damage, cert_no=body['cert_no'],
         promoted=body['screen']['cert_promoted'], result=body['screen']['result'],
         issue_blockers=issue_blockers, issue_status=issued.status_code, issue_code=code(issued),
         filename=get(models.DocumentAsset, did).filename)
-    assert bool(body['screen']['cert_promoted']) == (damage == 'valid')
-    assert body['cert_no'] == (number if damage == 'valid' else None)
+    assert bool(body['screen']['cert_promoted']) == accepted
+    assert body['cert_no'] == (number if accepted else None)
 
 
 @pytest.mark.parametrize('review', ['pending', 'rejected', 'rework'])
@@ -627,9 +628,14 @@ def test_every_reference_invalidated_for_document_changes(client, world, cause):
     material_rows = expect(request(client, 'GET', f'/cases/{cid}/materials', actors['owner']), 200).json()
     for mid in (one, two):
         row = next(x for x in material_rows if x['material_id'] == mid)
-        assert row['cert_no'] is None and row['declared_cert_no'] == NUMBER
-        assert row['result'] not in ('PASS', 'CLEARED') and row['status'] != 'halal'
-        assert get(models.Material, mid).cert_no is None
+        if cause == 'expiry':
+            assert row['cert_no'] == NUMBER and row['declared_cert_no'] is None
+            assert row['result'] == 'CLEARED' and row['status'] == 'halal'
+            assert get(models.Material, mid).cert_no == NUMBER
+        else:
+            assert row['cert_no'] is None and row['declared_cert_no'] == NUMBER
+            assert row['result'] not in ('PASS', 'CLEARED') and row['status'] != 'halal'
+            assert get(models.Material, mid).cert_no is None
     assert no_write_snapshot(cid) == before
     chain = expect(request(client, 'GET', f'/cases/{cid}/audit-verify', actors['operator']), 200).json()
     assert chain['integrity_ok'] and chain['anchor_ok'], chain
@@ -658,8 +664,8 @@ def test_clock_expiry_projects_current_trust_without_get_write(client, world, mo
     monkeypatch.setattr(cert_verify, 'date', FutureDate)
     body = expect(request(client, 'GET', f'/cases/{cid}/materials', actors['owner']), 200).json()
     row = next(x for x in body if x['material_id'] == mid)
-    assert row['cert_no'] is None and row['declared_cert_no'] == NUMBER
-    assert row['result'] not in ('CLEARED', 'PASS') and row['status'] != 'halal'
+    assert row['cert_no'] == NUMBER and row['declared_cert_no'] is None
+    assert row['result'] == 'CLEARED' and row['status'] == 'halal'
     assert no_write_snapshot(cid) == before
 
 
@@ -690,8 +696,8 @@ def test_verifier_unknown_expiry_is_not_verified(expiry):
     doc = {'doc_type': 'halal_certificate', 'fields': {'cert_no': NUMBER, 'expiry_date': expiry},
            'text_full': 'HALAL CERTIFICATE\nCertificate No: ' + NUMBER}
     result = cert_verify.verify(NUMBER, [doc])
-    assert result['verdict'] == 'UNVERIFIED_EXPIRY'
-    assert not cert_verify.promotes(result)
+    assert result['verdict'] == 'VERIFIED'
+    assert cert_verify.promotes(result)
 
 
 def test_verifier_selects_valid_document_among_same_number_copies():

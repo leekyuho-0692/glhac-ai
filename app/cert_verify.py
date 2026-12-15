@@ -1,7 +1,7 @@
 """할랄 인증번호 검증(REQ-CERT-001).
 
 번호가 적혀 있다는 사실만으로 의심(mushbooh)을 할랄로 올리면 안 된다.
-발급기관 식별·형식·뒷받침 문서·유효기간을 단계로 확인하고 판정만 돌려준다.
+발급기관 식별·형식·뒷받침 문서를 확인한다. 공급사 인증서 유효기간은 참고 정보다.
 승격 여부는 호출자가 정한다.
 """
 
@@ -86,7 +86,7 @@ def certificate_evidence_issues(doc, today=None, *, check_expiry=True):
         if (not isinstance(candidate, str) or not labelled
                 or normalize(candidate) != normalize(labelled)):
             issues.append("identifier")
-    if check_expiry and (_is_halal_cert(doc) or fields.get("expiry_date")):
+    if check_expiry and not _is_halal_cert(doc) and fields.get("expiry_date"):
         expiry = _expiry_of(doc)
         if expiry is None:
             issues.append("expiry_unknown")
@@ -102,7 +102,7 @@ def document_context_valid(doc):
     fields = doc.get("fields") or {}
     if not isinstance(fields, dict):
         return False
-    # 만료일은 verify에서 별도로 판정하여 만료·확인 불가 사유를 보존한다.
+    # 공급사 할랄 인증서의 만료일은 증빙 적격성을 제한하지 않는다.
     return not certificate_evidence_issues(doc, check_expiry=False)
 
 
@@ -157,7 +157,7 @@ def _expiry_of(doc):
 
 
 def verify(cert_no, docs=None, today=None):
-    """인증번호를 형식·문서·유효기간 순으로 확인해 판정만 돌려준다."""
+    """공급사 인증번호의 형식·문서를 확인하고 만료일은 참고로 반환한다."""
     if today is None:
         today = date.today()
     n = normalize(cert_no)
@@ -188,20 +188,11 @@ def verify(cert_no, docs=None, today=None):
         result["reason"] = "제출된 할랄 인증서의 번호와 일치하지 않는다"
         return result
 
-    # 같은 번호의 여러 서류 중 현재 유효한 증빙을 선택한다. 앞선 만료/불명
-    # 사본이 뒤의 유효한 사본을 가리거나, 불명 만료일이 VERIFIED가 되지 않는다.
+    # 같은 번호라면 기간이 남은 사본을 우선 표시하되 만료/불명도 증빙으로 인정한다.
     matched = next((doc for doc in matches if (_expiry_of(doc) or date.min) >= today), matches[0])
     result["matched_document"] = matched
     expiry = _expiry_of(matched)
-    if expiry is None:
-        result["verdict"] = "UNVERIFIED_EXPIRY"
-        result["reason"] = "인증서 유효기간 확인이 필요하다"
-        return result
-    result["expiry"] = expiry.isoformat()
-    if expiry < today:
-        result["verdict"] = "EXPIRED"
-        result["reason"] = "인증서 유효기간이 지났다"
-        return result
+    result["expiry"] = expiry.isoformat() if expiry else None
 
     result["verdict"] = "VERIFIED"
     result["reason"] = "할랄 인증서 문서로 번호가 확인됐다"

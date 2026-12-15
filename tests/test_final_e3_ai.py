@@ -509,7 +509,8 @@ def test_r508_issue_revalidates_evidence(client, headers, mutation):
         response = client.patch(f"/documents/{new_id}/review", headers=headers["auditor"], json={"review_status": "approved"})
         assert response.status_code == 200, response.text
     response = client.post(f"/cases/{cid}/certificate/issue", headers=headers["operator"], json={})
-    if mutation in ("expiry_today", "future"):
+    accepted = mutation in ("expired", "expiry_today", "future", "missing_expiry", "invalid_expiry")
+    if accepted:
         assert response.status_code == 200, response.text
         approval = client.post(f"/approvals/{response.json()['approval_id']}/approve", headers=headers["admin"], json={})
         assert approval.status_code == 200, approval.text
@@ -517,7 +518,7 @@ def test_r508_issue_revalidates_evidence(client, headers, mutation):
         assert response.status_code == 409, response.text
         assert response.json()["detail"]["code"] == "CRITICAL_MATERIAL_NO_EVIDENCE"
     with m.SessionLocal() as db:
-        assert bool(db.query(models.HalalCertificate).filter_by(case_id=cid).count()) == (mutation in ("expiry_today", "future"))
+        assert bool(db.query(models.HalalCertificate).filter_by(case_id=cid).count()) == accepted
 
 
 def test_r508_second_approval_rechecks_expiry(client, headers):
@@ -531,9 +532,9 @@ def test_r508_second_approval_rechecks_expiry(client, headers):
         doc.fields = {**doc.fields, "expiry_date": "2000-01-01"}
         db.commit()
     response = client.post(f"/approvals/{response.json()['approval_id']}/approve", headers=headers["admin"], json={})
-    assert response.status_code == 409, response.text
+    assert response.status_code == 200, response.text
     with m.SessionLocal() as db:
-        assert not db.query(models.HalalCertificate).filter_by(case_id=cid).count()
+        assert db.query(models.HalalCertificate).filter_by(case_id=cid).count() == 1
 
 
 @pytest.mark.parametrize("kind", ["warn_expiry", "warn_issuer", "warn_materials", "quant_fail", "dna_fail"])
