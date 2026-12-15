@@ -1,0 +1,37 @@
+[
+  {
+    "alias": "소듐클로라이드",
+    "section": "e",
+    "no": 16,
+    "source": "업체 제출 서류 한·영 병기(사례)",
+    "en": "Sodium Chloride"
+  },
+  {
+    "alias": "염화나트륨",
+    "section": "e",
+    "no": 16,
+    "source": "사전심사판 한·영 별칭표(preassess_materials.py)",
+    "en": "Sodium chloride"
+  },
+  {
+    "alias": "석회석",
+    "section": "e",
+    "no": 31,
+    "source": "Kepkaban 301/2026 원문 p.34 Lampiran e No.31: Batu kapur (석회석/limestone), CAS 공란; app/data/kepkaban301.json#e.31",
+    "id": "Batu kapur"
+  },
+  {
+    "alias": "탄산칼슘",
+    "section": "f",
+    "no": 167,
+    "source": "사전심사판 한·영 별칭표(preassess_materials.py)",
+    "en": "Calcium carbonate"
+  },
+  {
+    "alias": "이산화티탄",
+    "section": "f",
+    "no": 3499,
+    "source": "사전심사판 한·영 별칭표(preassess_materials.py)",
+    "en": "Titanium dioxide"
+  }
+]
