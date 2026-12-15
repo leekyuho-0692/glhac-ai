@@ -39,6 +39,18 @@ ONTOLOGY = [
     _e("ing.tallow", "Tallow", "animal_protein", "mushbooh", "high", ["animal"],
        {"id": ["lemak hewani"], "ko": ["우지", "동물성지방"], "en": ["tallow", "animal fat"]},
        evidence=["halal_slaughter_cert"], alts=["식물성유"]),
+    _e("ing.meat_generic", "Meat (unspecified species)", "animal_protein", "mushbooh", "high", ["animal"],
+       {"ko": ["육류", "고기", "햄", "소시지", "육포", "미트볼", "햄버거"], "en": ["meat"],
+        "id": ["daging", "daging potong", "daging segar"]},
+       evidence=["halal_slaughter_cert", "animal_source_declaration"]),
+    _e("ing.beef", "Beef", "animal_protein", "mushbooh", "high", ["animal"],
+       {"ko": ["소고기", "쇠고기", "비프"], "en": ["beef", "cattle meat"],
+        "id": ["daging sapi", "sapi potong", "rasa sapi", "sapi", "buntut sapi", "iga sapi", "lidah sapi"]},
+       evidence=["halal_slaughter_cert"]),
+    _e("ing.chicken", "Chicken / poultry", "animal_protein", "mushbooh", "high", ["animal"],
+       {"ko": ["닭고기", "가금류", "치킨"], "en": ["chicken", "poultry"],
+        "id": ["ayam", "ayam potong", "daging ayam", "unggas", "rasa ayam"]},
+       evidence=["halal_slaughter_cert"]),
     _e("ing.whey", "Whey", "ferment", "mushbooh", "medium", ["animal", "ferment"],
        {"ko": ["유청"], "en": ["whey"]}, evidence=["rennet_source_declaration"], alts=["미생물 rennet whey"]),
     # ── 효소 ──
@@ -181,7 +193,7 @@ ONTOLOGY = [
     # ── 하람 보강 (웹 교차검증 2026-08: BPJPH Kepka 57/2021, MUI) ──
     # 돼지·혈액·사체·비할랄도축·사람유래·khamr는 출처 확인 대상이 아니라 '항상 하람'이다.
     _e("ing.pork", "Pork (swine)", "animal_protein", "haram", "high", ["animal"],
-       {"id": ["babi", "daging babi"], "ko": ["돼지고기", "돈육"],
+       {"id": ["babi", "daging babi"], "ko": ["돼지고기", "돼지", "돈육", "베이컨", "포크", "돈까스", "돈가스"],
         "en": ["pork", "swine", "pig meat", "bacon", "ham (pork)"]},
        najis=True, evidence=["reformulation"], alts=["beef (halal slaughtered)", "chicken (halal)"]),
     _e("ing.pork_derivative", "Pork-derived material", "animal_protein", "haram", "high", ["animal"],
@@ -597,7 +609,7 @@ _COLS = {"ingredient_uid", "canonical_name", "category", "e_number", "default_st
 
 
 def seed(db):
-    """규칙버전 + 성분 온톨로지 증분 시딩 — uid 미존재분만 추가(기존 DB 보존, 대량확장 반영)."""
+    """신규 uid 추가 + 기존 별칭·증빙 멱등 동기화(사용자 수정 보존)."""
     if not db.get(RuleVersion, RULE_VERSION):
         db.add(RuleVersion(code=RULE_VERSION, jurisdiction="ID",
                            effective_from="2026-01-01", status="draft"))
@@ -607,10 +619,10 @@ def seed(db):
         _legacy.status = "draft"
     existing = {u for (u,) in db.query(IngredientOntology.ingredient_uid).all()}
     added = 0
-    # 별칭은 '추가만' 동기화한다. uid 미존재분만 넣는 종전 방식으로는 데이터셋에 표기를
+    # 별칭은 원칙적으로 추가만 동기화한다. uid 미존재분만 넣는 종전 방식으로는 데이터셋에 표기를
     # 보강해도 이미 심긴 DB에 영원히 반영되지 않았다(실측: ing.water 에 'air pam'을 넣어도
-    # 라이브는 여전히 못 잡아 수돗물이 mushbooh로 남았다). 지우지는 않으므로 현장에서
-    # 손본 별칭은 그대로 살아 있는다.
+    # 라이브는 여전히 못 잡아 수돗물이 mushbooh로 남았다). 아래 '햄' 축종 정정 외에는
+    # 현장에서 손본 별칭을 그대로 보존한다.
     if existing:
         by_uid = {r.ingredient_uid: r for r in db.query(IngredientOntology).all()}
         # Startup already calls seed before screening.load_ontology. Idempotently
@@ -632,17 +644,28 @@ def seed(db):
                 continue
             cur = dict(it.aliases or {})
             changed = False
+            if it.ingredient_uid == "ing.pork" and "ko" in cur:
+                # 이전 시드의 '햄'은 축종을 특정하지 않는다. 추가 동기화만 하면
+                # 기존 DB에서 haram 우선순위가 육류 일반 별칭을 계속 덮어쓴다.
+                ko = cur["ko"] if isinstance(cur["ko"], list) else [cur["ko"]]
+                corrected = [alias for alias in ko if str(alias).strip() != "햄"]
+                if corrected != ko:
+                    cur["ko"] = corrected
+                    changed = True
             for lg, vals in src.items():
-                have = list(cur.get(lg) or [])
+                current = cur.get(lg) or []
+                # Legacy/local aliases may be a scalar, just as load_ontology allows.
+                have = list(current) if isinstance(current, list) else [current]
+                previous_count = len(have)
                 low = {str(x).strip().lower() for x in have}
                 for v in (vals if isinstance(vals, list) else [vals]):
                     v = str(v).strip()
                     if v and v.lower() not in low:
                         have.append(v)
                         low.add(v.lower())
-                        changed = True
-                if changed:
+                if len(have) != previous_count:
                     cur[lg] = have
+                    changed = True
             if changed:
                 it.aliases = cur
                 flag_modified(it, "aliases")   # JSON 컬럼 in-place 변경 감지

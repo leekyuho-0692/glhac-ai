@@ -31,7 +31,7 @@ from . import db as database
 from .case_write_service import case_snapshot, case_write_base, new_case, refresh_case, write_case
 from . import models, schemas, state_machine as sm, screening, ai_local, auth, rbac
 from . import nav8
-from . import intake
+from . import intake, material_tiers
 from .intake_write_service import (document_snapshot, document_snapshots,
                                    aggregate_document_fields, normalize_document_fields,
                                    reanalysis_document_fields, verification_inputs, write_document_fields)
@@ -1978,8 +1978,9 @@ _problem_doc_notify_lock = threading.Lock()
 
 
 def _problem_document_reasons(document, measurements=()):
-    """저장 문서·출처 측정값·현재 유효기간 → 안내 사유. DB/LLM 호출이나 입력 변경 없음."""
+    """저장 문서·출처 측정값 → 안내 사유. 공급사 인증서 만료일은 참고 정보다."""
     fields = document.fields or {}
+    supplier_certificate = getattr(document, "doc_type", None) == "halal_certificate"
     reasons = []
     error = fields.get("_ocr_error")
     primary = {"TIMEOUT": "OCR_FAILED", "ERROR": "OCR_FAILED",
@@ -1991,15 +1992,17 @@ def _problem_document_reasons(document, measurements=()):
         primary = "LOW_CONFIDENCE"
     if primary:
         reasons.append({"code": primary, "params": {}})
-    if fields.get("_missing_fields"):
-        reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(fields["_missing_fields"])}})
+    missing = [key for key in fields.get("_missing_fields") or []
+               if not (supplier_certificate and key == "expiry_date")]
+    if missing:
+        reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(missing)}})
     from .cert_verify import certificate_evidence_issues
     cert_issues = certificate_evidence_issues({"fields": fields, "text": text,
         "filename": getattr(document, "filename", ""), "doc_type": getattr(document, "doc_type", None)})
     if "invalid_status" in cert_issues:
         reasons.append({"code": "CERT_NOT_VALID", "params": {}})
     for issue, code in (("expired", "CERT_EXPIRED"), ("expiry_unknown", "CERT_EXPIRY_UNKNOWN")):
-        if issue in cert_issues:
+        if not supplier_certificate and issue in cert_issues:
             reasons.append({"code": code, "params": {}})
     if "identifier" in cert_issues:
         reasons.append({"code": "VERIFY_WARN", "params": {"fields": "cert_no"}})
@@ -2456,13 +2459,15 @@ def _register_from_judgment(db, c, res):
     from . import screening
     _assert_scope_open(c)
     created = []
+    certificates = material_tiers.case_certificates(db, c.case_id)
     # 온톨로지 매칭 성분 등록
     for ing in res["ingredients"]:
         m = models.Material(case_id=c.case_id, name=ing["name"], e_number=ing.get("e_number"),
                             screen_result=ing["result"], screen_status=ing["status"],
                             screen_severity=ing["severity"], matched_uid=ing.get("matched_uid"))
         m, _ = _upsert_material(db, m)
-        created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result})
+        created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result,
+                        "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates)})
 
     # 미등재 성분(llm_unmatched) 등록 — ontology 판정값으로
     for unmatched in res.get("llm_unmatched", []):
@@ -2474,7 +2479,8 @@ def _register_from_judgment(db, c, res):
                             screen_result=sc.get("result"), screen_status=sc.get("status"),
                             screen_severity=sc.get("severity"), matched_uid=sc.get("matched_uid"))
         m, _ = _upsert_material(db, m)
-        created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result})
+        created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result,
+                        "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates)})
 
     # §7.2 AI 근거저장 — 라벨 판정 원문/신뢰도 보존(Human-in-the-loop 추적)
     ext = _save_ai_extraction(db, c.case_id, "label_judgment",
@@ -6305,7 +6311,8 @@ def material_auditor_note(material_id: str, lang: str = Query("ko"),
     if not m:
         raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
     _get_case(db, m.case_id, user)     # 조직 격리
-    return screening.auditor_note(m, (lang or "ko").lower())
+    return {**screening.auditor_note(m, (lang or "ko").lower()),
+            "evidence_tier": material_tiers.evidence_tier(db, m)}
 
 
 # 원재료 유형(Jenis Bahan) — 서류에는 'BAHAN BAKU'·'CLEANING AGENT'처럼 제각각 적힌다.
@@ -6454,8 +6461,9 @@ def list_materials(case_id: str, lang: str = Query("ko"),
     _get_case(db, case_id, user)
     rows = db.query(models.Material).filter_by(case_id=case_id).all()
     declarations = _material_certificate_declarations(db, case_id)
-    # 시간 경과에 의한 만료는 DB 쓰기 이벤트가 없다. 조회는 사본에 현재 신뢰를
-    # 투영하여 종결 기록을 변경하지 않고도 낡은 CLEARED/검증 번호를 표시하지 않는다.
+    certificates = material_tiers.case_certificates(db, case_id)
+    ontology_index = material_tiers.ontology_index(db)
+    # 조회는 사본에 현재 문서 신뢰를 투영하여 종결 기록을 변경하지 않는다.
     from types import SimpleNamespace
     for index, material in enumerate(rows):
         if material.cert_no:
@@ -6485,6 +6493,8 @@ def list_materials(case_id: str, lang: str = Query("ko"),
              "declared_cert_no": declarations.get(m.material_id),
              "result": m.screen_result, "status": m.screen_status, "severity": m.screen_severity,
              "matched_uid": m.matched_uid,
+             "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates,
+                                                         ontology_index=ontology_index),
              "evidence_count": len(ev.get(m.material_id) or []),
              "evidence": ev.get(m.material_id) or []} for m in rows]
 
@@ -6553,7 +6563,8 @@ def add_material(case_id: str, body: schemas.MaterialCreate,
            {"name": m.name, "supplier": m.supplier, "origin": m.origin,
             "evidence_submitted": bool(body.evidence_provided)}, commit=False)
     db.commit()
-    return {"material_id": m.material_id, "screen": r, "cert_no": cert_no, "declared_cert_no": declared}
+    return {"material_id": m.material_id, "screen": r, "cert_no": cert_no, "declared_cert_no": declared,
+            "evidence_tier": material_tiers.evidence_tier(db, m)}
 
 
 @app.delete("/materials/{material_id}")
@@ -6623,6 +6634,7 @@ def patch_material(material_id: str, body: schemas.MaterialPatch,
             changed[f] = v
     if not changed:
         return {"material_id": material_id, "changed": {}, "screen": None,
+                "evidence_tier": material_tiers.evidence_tier(db, m),
                 "cert_no": cert_no, "declared_cert_no": declared}
     m.evidence_provided = sm.approved_material_evidence(db, m)
     r = screening.screen_merged(m.name, m.e_number, m.source, m.cert_no,
@@ -6640,6 +6652,7 @@ def patch_material(material_id: str, body: schemas.MaterialPatch,
             "cert_promoted": bool(r.get("cert_promoted"))}, commit=False)
     db.commit()
     return {"material_id": material_id, "changed": changed, "screen": r,
+            "evidence_tier": material_tiers.evidence_tier(db, m),
             "cert_no": cert_no, "declared_cert_no": declared}
 
 
@@ -6678,6 +6691,7 @@ def rename_material(material_id: str, body: schemas.MaterialRenameReq,
                     {"material_id": material_id, "from": prev, "to": nm, "result": sc["result"]})
     db.commit()
     return {"material_id": material_id, "name": nm, "screen_result": sc["result"],
+            "evidence_tier": material_tiers.evidence_tier(db, m),
             "matched_uid": sc.get("matched_uid")}
 
 
@@ -7052,11 +7066,14 @@ def org_material_catalog(q: str = Query("", max_length=80), limit: int = Query(5
                 1 if m.cert_no else 0)
         if not cur or rank > cur[0]:
             best[key] = (rank, m)
+    selected = [m for _, m in sorted(best.values(), key=lambda x: -x[0][0])][:limit]
+    tiers = material_tiers.evidence_tiers(db, selected)
     items = [{"name": m.name, "e_number": m.e_number, "mat_type": m.mat_type, "source": m.source,
               "supplier": m.supplier, "cert": m.cert, "cert_no": m.cert_no,
               "screen_result": m.screen_result, "screen_status": m.screen_status,
+              "evidence_tier": tiers[m.material_id],
               "evidence_provided": bool(m.evidence_provided), "source_case_id": m.case_id}
-             for _, m in sorted(best.values(), key=lambda x: -x[0][0])][:limit]
+             for m in selected]
     return {"items": items, "count": len(items)}
 
 
@@ -7183,6 +7200,7 @@ def get_product(case_id: str, product_id: str, user=Depends(auth.get_current_use
         raise HTTPException(404, {"code": "PRODUCT_NOT_FOUND"})
     lmids = [lk.material_id for lk in db.query(models.ProductMaterial).filter_by(case_id=case_id, product_id=product_id)]
     mats = (db.query(models.Material).filter(models.Material.material_id.in_(lmids)).all() if lmids else [])
+    tiers = material_tiers.evidence_tiers(db, mats)
     cert = db.query(models.HalalCertificate).filter_by(case_id=case_id, status="active").first()
     return {"product_id": p.product_id, "name": p.name, "category": p.category,
             "description": p.description or "",
@@ -7190,6 +7208,7 @@ def get_product(case_id: str, product_id: str, user=Depends(auth.get_current_use
             "certificate_no": cert.certificate_no if cert else None,
             "expiry_date": cert.expiry_date if cert else None,
             "materials": [{"material_id": m.material_id, "name": m.name,
+                           "evidence_tier": tiers[m.material_id],
                            "screen_status": m.screen_status, "screen_severity": m.screen_severity,
                            "result": m.screen_result, "matched_uid": m.matched_uid, "v1_risk": m.v1_risk,
                            "e_number": m.e_number, "cert": m.cert, "supplier": m.supplier,
@@ -8825,9 +8844,11 @@ def get_matrix(case_id: str, user=Depends(auth.get_current_user), db: Session = 
     _get_case(db, case_id, user)
     prods = db.query(models.Product).filter_by(case_id=case_id).all()
     mats = db.query(models.Material).filter_by(case_id=case_id).all()
+    tiers = material_tiers.evidence_tiers(db, mats)
     links = db.query(models.ProductMaterial).filter_by(case_id=case_id).all()
     return {"products": [{"product_id": p.product_id, "name": p.name} for p in prods],
-            "materials": [{"material_id": m.material_id, "name": m.name, "result": m.screen_result} for m in mats],
+            "materials": [{"material_id": m.material_id, "name": m.name, "result": m.screen_result,
+                           "evidence_tier": tiers[m.material_id]} for m in mats],
             "links": [[lk.product_id, lk.material_id] for lk in links]}
 
 
@@ -14621,6 +14642,7 @@ def _build_selfdeclare_submission(db, case):
     pa = (db.query(models.PendampingAssignment).filter_by(case_id=case.case_id)
           .order_by(models.PendampingAssignment.assigned_at.desc(), models.PendampingAssignment.assignment_id.desc()).first())
     kfph_ev = _kfph_approve_event(db, case.case_id)
+    tiers = material_tiers.evidence_tiers(db, mats)
     return {
         "scheme": "self_declare",
         "business": {"company_name": case.company_name, "nib": case.nib,
@@ -14628,6 +14650,7 @@ def _build_selfdeclare_submission(db, case):
         "products": [{"product_id": p.product_id, "name": p.name, "category": p.category}
                      for p in prods],
         "materials": [{"name": m.name, "screen_status": m.screen_status,
+                       "evidence_tier": tiers[m.material_id],
                        "matched_uid": m.matched_uid,
                        "positive_listed": sm.positive_listed(m)} for m in mats],
         "self_declaration": ({"gen_doc_id": sd_doc.gen_doc_id, "version": sd_doc.version,
@@ -16290,6 +16313,7 @@ def export_case_json(case_id: str, user=Depends(auth.get_current_user),
     c = _get_case(db, case_id, user)
     prods = db.query(models.Product).filter_by(case_id=case_id).all()
     mats = db.query(models.Material).filter_by(case_id=case_id).all()
+    tiers = material_tiers.evidence_tiers(db, mats)
     findings = db.query(models.AuditFinding).filter_by(case_id=case_id).all()
     fw = db.query(models.FatwaDecision).filter_by(case_id=case_id).first()
     cert = _own_cert(db, case_id)
@@ -16307,6 +16331,7 @@ def export_case_json(case_id: str, user=Depends(auth.get_current_user),
         "materials": [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
                        "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
                        "cert_no": m.cert_no, "screen_result": m.screen_result,
+                       "evidence_tier": tiers[m.material_id],
                        "screen_status": m.screen_status, "evidence_provided": m.evidence_provided}
                       for m in mats],
         "audit_findings": [{"finding_id": f.finding_id, "area": f.area, "finding": f.finding,

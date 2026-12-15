@@ -947,7 +947,7 @@ def test_certificate_reference_requires_review_scope_and_validity(client, actors
         content_b64=b64(('Halal Certificate\nCertificate No: ' + number).encode()),
         fields={'cert_no': number, 'expiry_date': '2000-01-01' if state == 'expired' else '2099-01-01'}))
     result = expect(request(client, 'PATCH', f'/materials/{mid}', actors['a'], json={'cert_no': number}), 200).json()
-    verified = state == 'approved'
+    verified = state in ('approved', 'expired')
     assert result['cert_no'] == (number if verified else None)
     assert result['declared_cert_no'] == (None if verified else number)
     assert bool(result['screen']['cert_promoted']) == verified

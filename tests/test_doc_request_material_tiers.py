@@ -45,7 +45,8 @@ def test_doc_request_requires_source_and_composition_without_halal_cert(database
     db.commit()
     for lang in ("ko", "en", "id"):
         sheet = doc_request.build_case_sheet(db, "tier-case", lang=lang)
-        assert {g["code"] for g in sheet["groups"]} == set(item.required_evidence)
+        # Source tier requests one alternative origin document, including premixes.
+        assert {g["code"] for g in sheet["groups"]} == {"source_declaration"}
         source = next(g for g in sheet["groups"] if g["code"] == "source_declaration")
         assert "halal_certificate" in {d["doc_type"] for d in source["accepted_doc_types"]}
     if uid in ("ing.vitamin_premix", "ing.vitamin_fatsoluble", "ing.compound_premix"):
@@ -66,7 +67,8 @@ def test_l_cysteine_and_insect_doc_request_requirements(database, uid, expected)
     database.commit()
     for lang in ("ko", "en", "id"):
         sheet = doc_request.build_case_sheet(database, "cysteine-insect-case", lang=lang)
-        assert {group["code"] for group in sheet["groups"]} == set(expected)
+        # The aligned risk classifier also requires certificates for insect derivatives.
+        assert {group["code"] for group in sheet["groups"]} == set(expected) | {"halal_cert"}
 
 
 @pytest.mark.parametrize("cysteine_evidence,expected_evidence", [

@@ -93,10 +93,12 @@ _HIGH1_LATIN = (
     "pancetta|chorizo|blood|darah|carrion|bangkai|human|placenta|khamr|wine|beer|rum|"
     "rhum|mirin|ang ciu|sake|champagne|tuak|brem|vodka|whisky|whiskey|brandy|liquor"
 ).split("|")
-_HIGH1_KOREAN = "돼지|돈육|돈지|라드|맛술|미림|청주|주정".split("|")
+_HIGH1_KOREAN = "돼지|돈육|돈지|라드|맛술|미림|청주|주정|베이컨|포크|돈까스|돈가스".split("|")
 _HIGH2_WORDS = (
     "animal|hewani|beef|bovine|cow|chicken|poultry|meat|fat|gelatin|collagen|rennet|tallow|bone|skin"
 ).split("|")
+_HIGH2_KOREAN = "비프|치킨|햄|소시지|육포|미트볼|햄버거".split("|")
+_KOREAN_RISK_STEMS = frozenset(_HIGH1_KOREAN + _HIGH2_KOREAN)
 
 
 def _item_rank(it):
@@ -125,6 +127,10 @@ def extract_e_number(text):
 
 def _norm_key(s, one="i"):
     """유니코드·발음 기호·혼동문자·철자 숫자를 접되 E 번호는 보존한다."""
+    # PDF line wrapping must not split the verb in a negative declaration.
+    # Other line/sentence boundaries still stop negation propagation.
+    s = re.sub(r"\b((?:does|do|is|are|was|were|that|which)[ \t]+not)[ \t]*\r?\n[ \t]*"
+               r"(contain(?:ing)?\b)", r"\1 \2", s or "", flags=re.I)
     s = re.sub(r"[\r\n]+", ";", _fold_unicode(s))
     for a, b in (("\u201c", '"'), ("\u201d", '"'), ("\u2018", "'"), ("\u2019", "'"),
                  ("\u00a0", " ")):
@@ -142,7 +148,7 @@ def _norm_key(s, one="i"):
 
 def _negation_pattern():
     """별칭에 인접한 부정만 읽는다. 병렬 목록도 접속어 바로 뒤의 별칭까지만."""
-    targets = set(_HIGH1_LATIN + _HIGH1_KOREAN + _HIGH2_WORDS)
+    targets = set(_HIGH1_LATIN + _HIGH1_KOREAN + _HIGH2_WORDS + _HIGH2_KOREAN)
     targets.update(("동물성", "동물", "ethanol", "에탄올"))
     for alias, it in {**_CACHE["by_alias"], **_CACHE["by_e"]}.items():
         if it.default_status == "haram" or it.severity == "high":
@@ -158,11 +164,11 @@ def _negation_pattern():
     # 구에는 전파하지 않는다. 임의의 중간 단어를 건너뛰는 wildcard는 쓰지 않는다.
     listed = long + r"(?!\w)(?:\s+(?:and|or|dan|atau|및|또는)\s+" + long + r"(?!\w))*"
     prefix = (r"free[\s-]*from[\s-]+|without\s+|no\s+(?:added\s+)?|"
-              r"(?:does\s+not|do\s+not|not)\s+contain\s+|contains?\s+no\s+|"
+              r"(?:does\s+not|do\s+not|(?:is\s+|are\s+)?not)\s+contain(?:ing)?\s+|contains?\s+no\s+|"
               r"bebas\s+(?:dari\s+)?|tanpa\s+|tidak\s+mengandung\s+")
     suffix = (r"[\s-]*free(?!\w)|"
               r"\s+(?:(?:is|are)\s+)?(?:not\s+(?:present|contained|included)|absent)(?!\w)|"
-              r"(?:[이가은는을를])?\s*(?:전혀\s*)?(?:무첨가|불포함|미함유|"
+              r"(?:[이가은는을를])?\s*(?:유래\s*)?(?:성분\s*)?(?:전혀\s*)?(?:무첨가|불포함|미함유|"
               r"(?:함유하|포함하|들어\s*있)지\s*않(?:는다|음|는|다)|"
               r"없(?:지\s*않(?:은|다|음)|다는|음|는|다))(?!\w)")
     return re.compile(
@@ -184,16 +190,20 @@ def _without_negated_risks(key):
     def replace(match):
         # not free from / not pork-free / tidak bebas 는 함유 쪽으로 남긴다.
         # 바로 앞의 부정만 확인하므로 다른 구의 not은 영향을 주지 않는다.
-        if (_OUTER_NEGATION.search(key[:match.start()])
-                or re.search(r"없지\s*않", match.group("suffix") or "")
-                or ((match.group("suffix") or "") and re.match(
-                    r"\s*(?:뜻(?:은|이)?\s*아니|것(?:은|이)?\s*아(?:님|니)|(?:다고|다고는|다는)\s*(?:말|할|뜻)|"
-                    r"(?:것이라고|것이\s*아니라고)\s*할\s*수\s*없)", key[match.end():]))):
+        if _double_negation(key, match):
             return (match.group("narrow_risk") or match.group("risks")
                     or match.group("suffix_risk"))
         return " "
 
     return pattern.sub(replace, key)
+
+
+def _double_negation(key, match):
+    return bool(_OUTER_NEGATION.search(key[:match.start()])
+                or re.search(r"없지\s*않", match.group("suffix") or "")
+                or ((match.group("suffix") or "") and re.match(
+                    r"\s*(?:뜻(?:은|이)?\s*아니|것(?:은|이)?\s*아(?:님|니)|(?:다고|다고는|다는)\s*(?:말|할|뜻)|"
+                    r"(?:것이라고|것이\s*아니라고)\s*할\s*수\s*없)", key[match.end():])))
 
 
 def _punctuation_key(key):
@@ -202,7 +212,9 @@ def _punctuation_key(key):
 
 
 _NONRISK_HOMONYMS = re.compile(
-    r"\bindigo\s+carmine\b|인디고\s*카민|돼지(?:감자|호박)|(?:코|글루)카민|우지\s*녹차", re.I)
+    r"\bindigo\s+carmine\b|인디고\s*카민|돼지(?:감자|호박)|(?:코|글루)카민|우지\s*녹차|"
+    r"그라햄|그래햄|햄프|소시지나무|아포크린|포크\s*레인|포크베리|포크위드|리포크림|"
+    r"비프로폴리스|비프로스트|비프리|치킨무(?=$|[\s,;()/]|절임|피클|즙|국|우|액|채)", re.I)
 _NON_ETHANOL_PREFIX = (
     r"cetyl|stearyl|cetearyl|lauryl|myristyl|behenyl|oleyl|isostearyl|benzyl|phenethyl|"
     r"isopropyl|polyvinyl|c\d+(?:-\d+)?")
@@ -267,6 +279,10 @@ def _contains_alias(key, alias, it):
         return _KOREAN_ETHANOL.search(key) is not None
     if alias not in key:
         return False  # 전체 원문 검사에서도 없는 별칭마다 경계 정규식을 돌리지 않는다.
+    # 한국어 위험 어간은 복합어·함량 숫자에 붙어도 놓치지 않는다.
+    # 오탐은 _name_keys의 명시적 동음이의어 목록으로만 제외한다.
+    if alias in _KOREAN_RISK_STEMS:
+        return True
     # 긴 고위험 별칭은 붙여 쓴 합성어(porkfat, lemakbabi)에서도 놓치지 않는다.
     if len(alias) >= 4 and (it.default_status == "haram" or it.severity == "high"):
         for match in re.finditer(re.escape(alias), key):
@@ -340,7 +356,8 @@ def _match(name, e_number, *, kma_name_only=True):
         for alias, it in _CACHE["by_alias"].items():
             if non_ethanol_alias(alias, it):
                 continue
-            if (len(alias) >= 4 or it.default_status == "haram" or alias == "에탄올") and _contains_alias(key, alias, it):
+            if (len(alias) >= 4 or it.default_status == "haram" or alias == "에탄올"
+                    or alias in _KOREAN_RISK_STEMS) and _contains_alias(key, alias, it):
                 cands.append((*_item_rank(it), 2, -len(alias), it))
     if cands:
         return min(cands, key=lambda p: p[:4])[4]
@@ -487,8 +504,8 @@ KMA1360_EXEMPT = {
 }
 _RE_HIGH1 = re.compile(
     r"\b(?:" + "|".join(re.escape(t).replace(r"\ ", r"\s*") for t in _HIGH1_LATIN)
-    + r")\b|" + "|".join(_HIGH1_KOREAN))
-_RE_HIGH2 = re.compile("|".join(_HIGH2_WORDS))
+    + r")\b|" + "|".join(re.escape(t) for t in _HIGH1_KOREAN))
+_RE_HIGH2 = re.compile("|".join(re.escape(t) for t in _HIGH2_WORDS + _HIGH2_KOREAN))
 # Mask only known harmless substrings for HIGH2, retaining plural/compound risks.
 # The 301/1360 audit includes phosphate spellings fosfat/posfat and the OCR forms
 # "Metaf osfat" / "Bulfate". Never mask a whole token or the original HIGH1 input.

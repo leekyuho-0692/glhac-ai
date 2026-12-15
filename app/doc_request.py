@@ -223,6 +223,7 @@ def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_
     build_request_sheet 에 넘긴다."""
     from .models import (Material, DocumentAsset, IngredientOntology,
                          MaterialEvidenceLink)
+    from . import material_tiers
 
     # 링크 테이블이 없는 DB 에서도 요청서는 나와야 한다.
     links_by_doc = {}   # document_id -> {material_id: link_type}
@@ -236,9 +237,12 @@ def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_
         links_by_doc = {}
 
     onto = {o.ingredient_uid: o for o in db.query(IngredientOntology).all()}
+    ontology_index = material_tiers.ontology_index(db, ontology=onto.values())
 
     docs = []
     for d in db.query(DocumentAsset).filter_by(case_id=case_id).all():
+        if d.doc_type == "halal_certificate" and not material_tiers.certificate_facts(d):
+            continue
         docs.append({
             "doc_type": d.doc_type,
             "fields": d.fields or {},
@@ -249,18 +253,28 @@ def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_
         })
 
     q = db.query(Material).filter_by(case_id=case_id)
-    if unresolved_only:
-        q = q.filter(Material.screen_result == "NEEDS_EVIDENCE")
-
+    certificates = material_tiers.case_certificates(db, case_id, links_by_doc=links_by_doc)
     skipped = 0
+    exempt = 0
     items = []
     for m in q.all():
-        uid = (m.matched_uid or "").strip()
-        o = onto.get(uid)
-        required = list(o.required_evidence or []) if o else []
-        if not required:
-            skipped += 1
+        tier = material_tiers.evidence_tier(db, m, certificates_by_material=certificates,
+                                            ontology_index=ontology_index)
+        matches = material_tiers.material_ontology(db, m, ontology_index=ontology_index)
+        o = onto.get((m.matched_uid or "").strip()) or next(iter(matches), None)
+        required = list(dict.fromkeys(code for item in matches for code in (item.required_evidence or [])))
+        if material_tiers._CERTIFICATE_EVIDENCE.intersection(required):
+            tier = "certificate"
+        if tier == "none":
+            exempt += 1
             continue
+        if unresolved_only and m.screen_result == "CLEARED":
+            continue
+        if tier == "certificate":
+            if "halal_cert" not in required:
+                required.append("halal_cert")
+        elif tier == "source_documents":
+            required = ["source_declaration"]
         items.append({
             "key": m.material_id,
             "name": m.name or "",
@@ -276,4 +290,5 @@ def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_
     sheet = build_request_sheet(items, lang=lang, content_check=content_check)
     sheet["case_id"] = case_id
     sheet["skipped"] = skipped
+    sheet["exempt"] = exempt
     return sheet

@@ -607,6 +607,9 @@ const I18N = {
 
 /* uiv4 translations: KO / EN / ID. Values are UI text, never company data. */
 const UIV4_I18N = {
+  "material.tier.none": ["면제", "Exempt", "Dikecualikan"],
+  "material.tier.source_documents": ["출처 서류", "Source documents", "Dokumen asal bahan"],
+  "material.tier.certificate": ["할랄인증서", "Halal certificate", "Sertifikat halal"],
   "notify.status.unsent": ["미발송", "Not sent", "Belum dikirim"],
   "notify.status.sending": ["발송 중", "Sending", "Sedang dikirim"],
   "notify.status.sent": ["발송됨", "Sent", "Terkirim"],
@@ -2564,6 +2567,8 @@ async function loadMats(cid){
   catch(e){ if(S.lang===lang) RS.mats[cid] = []; }
 }
 const _sevAttn = sv => /high|critical|하람|major|고/i.test(String(sv||''));
+const materialTierBadge = m => ['none','source_documents','certificate'].includes(m.evidence_tier)
+  ? `<span class="badge ${m.evidence_tier==='none'?'strong':m.evidence_tier==='certificate'?'attn':''}">${esc(t('material.tier.'+m.evidence_tier))}</span>` : '';
 function _audMatDetail(cid, mats){
   const total = mats.length;
   const highN = mats.filter(m=>_sevAttn(m.severity)).length;
@@ -2582,7 +2587,7 @@ function _audMatDetail(cid, mats){
     <section class="panel"><div class="panel-head"><h2>원재료 목록</h2><div class="row-act"><span class="muted">${total}건</span><button class="btn btn-sm" onclick="App.matExportR('${cid}')">Excel</button></div></div>
       <div class="chipbar">${['전체',...types].map(t=>`<button class="chip ${f===t?'on':''}" onclick="App.matType('${t}')">${esc(t)}<span class="mono">${t==='전체'?total:mats.filter(m=>(m.mat_type_label||m.mat_type)===t).length}</span></button>`).join('')}</div>
       <div class="tbl-wrap"><table><thead><tr><th style="min-width:150px">원재료</th><th>E번호</th><th>유형</th><th>공급사</th><th style="min-width:120px">판정</th><th>증빙</th><th></th></tr></thead><tbody>
-      ${L.map(m=>`<tr><td><b>${esc(m.name)}</b>${m.najis?' <span class="badge attn">najis</span>':''}</td><td class="mono">${esc(m.e_number||'-')}</td>
+      ${L.map(m=>`<tr><td><b>${esc(m.name)}</b> ${materialTierBadge(m)}${m.najis?' <span class="badge attn">najis</span>':''}</td><td class="mono">${esc(m.e_number||'-')}</td>
         <td class="muted">${esc(m.mat_type_label||m.mat_type||'-')}</td><td class="muted">${esc(m.manufacturer||m.supplier||'-')}</td>
         <td><span class="badge ${_sevAttn(m.severity)?'attn':(m.result==='halal'||/할랄/.test(m.status||'')?'strong':'')}">${esc(m.status||m.result||'-')}</span></td>
         <td class="mono">${m.evidence_count||0}</td>

@@ -669,7 +669,7 @@ GROUPS = {'quant': [['lead_percent', 'Lead Result: 0.01%', 'fail'],
                                'Certificate No: HC-666666\n'
                                'Issuer: BPJPH\n'
                                'Valid until: 2000-01-01',
-                               False],
+                               True],
                               ['ocr_error',
                                {'cert_no': 'HC-666666',
                                 'expiry_date': '2099-12-31',
@@ -818,9 +818,9 @@ def test_expiry_has_problem_guidance_and_blocks_issue(api, expiry):
     cid = new_case(api)
     mid = ok(api('POST', f'/cases/{cid}/materials', {'name': 'Gelatin'}))['material_id']
     evidence(api, cid, mid, CERT_BODY.replace('2099-12-31', expiry))
-    assert ok(api('GET', f'/cases/{cid}/problem-documents', actor='operator1'))['count'] > 0
+    assert ok(api('GET', f'/cases/{cid}/problem-documents', actor='operator1'))['count'] == 0
     ready(api, cid, [mid])
-    issue(api, cid, False)
+    issue(api, cid, True)
 
 
 @pytest.mark.parametrize('route', ['parse-file', 'intake-zip'])
@@ -890,7 +890,7 @@ def test_partial_llm_window_never_claims_full_verification(long_fields):
 def test_certificate_incomplete_or_warn_cannot_promote(change):
     fields = {'cert_no': 'HC-666666', 'expiry_date': '2099-12-31', **change}
     doc = {'doc_type': 'halal_certificate', 'fields': fields, 'text': CERT_BODY, 'review_status': 'approved'}
-    assert cert_verify.verify('HC-666666', [doc])['verdict'] != 'VERIFIED'
+    assert (cert_verify.verify('HC-666666', [doc])['verdict'] == 'VERIFIED') is ('expiry_date' in change)
 
 
 def test_certificate_unapproved_cannot_promote():
