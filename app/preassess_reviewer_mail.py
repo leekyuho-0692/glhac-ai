@@ -177,8 +177,9 @@ def render(case_id, company, draft, lang, *, at):
     group_rows = [(tr.get("material_group_" + g.get("key", ""), tr["other"]), len(g.get("rows", []))) for g in groups]
     tables.append((tr["reviewer_material_groups"], [tr["intake_mail_category"], tr["reviewer_count"]], group_rows))
     relevant = [r for r in materials if r.get("needs_confirmation") or r.get("certificate_review_required") or r.get("blocked")]
-    tables.append((tr["intake_mail_materials"], [tr["intake_mail_material"], tr["intake_mail_makers"], tr["reason"]],
+    tables.append((tr["intake_mail_materials"], [tr["intake_mail_material"], tr["intake_mail_makers"], tr["material_evidence_tier"], tr["reason"]],
         [(r.get("name") or r.get("value", ""), mail._makers(r) or "—",
+          tr.get("material_evidence_" + r.get("evidence_tier", ""), "—"),
           " / ".join(tr.get("risk_" + k, k) for k in r.get("risk_reasons", [])) or tr["needs_confirmation"])
          for r in relevant]))
     documents = check.get("documents", [])

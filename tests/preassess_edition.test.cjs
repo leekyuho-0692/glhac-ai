@@ -1053,6 +1053,22 @@ test('intake preserves supplied folder paths for material usage grouping', async
   assert.equal(app.xhrs[0].body.filename, input.files[0].webkitRelativePath);
 });
 
+for (const lang of ['ko', 'en', 'id']) test(`real ${lang} reviewer material row shows removed KMA exemption`, async () => {
+  const app = await appHarness('auditor', lang), tr = dict[lang];
+  Object.assign(app.model.draft.sections.materials, {
+    material_groups: [{key: 'product', rows: [{name: 'Ectoin', status: 'needs_confirmation',
+      evidence_tier: 'source_documents', kma1360_only: true, risk_reasons: ['source_check', 'kma1360_only']}]}]
+  });
+  await app.click(app.company);
+  const materials = app.all().find(n => n.className === 'material-judgments');
+  const row = materials.children.find(n => n.textContent.includes('Ectoin'));
+  assert.ok(row.textContent.includes(tr.risk_kma1360_only));
+  assert.ok(row.textContent.includes(tr.material_evidence_source_documents));
+  assert.ok(!row.textContent.includes(tr.material_evidence_certificate));
+  assert.equal(row.children.filter(n => n.textContent === tr.risk_kma1360_only).length, 1);
+  if (lang === 'ko') assert.equal(tr.risk_kma1360_only, 'KMA 1360엔 있었으나 301/2026에서 빠짐 — 계도기간 확인');
+});
+
 for (const lang of ['ko', 'en', 'id']) test(`real ${lang} material groups keep aliases, evidence and folded measurements`, async () => {
   const app = await appHarness('auditor', lang);
   Object.assign(app.model.draft.sections.materials, {
@@ -1146,6 +1162,41 @@ function intakeFixture(lang, ok = false) {
       reviewer_confirmation_count: 7},
     missing: ok ? [] : [{doc_type: 'nib_business_license', label: 'Business registration'}],
     actions: ok ? [] : [{code: 'document_unreadable', text: tr.intake_action_unreadable.replace('{filename}', '<script>alert(1)</script>.pdf')}]};
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`real ${lang} receipt distinguishes source documents and no evidence`, async () => {
+    const app = await appHarness('applicant', lang), tr = dict[lang];
+    app.model.status = 'in_review';
+    app.model.intake_check = intakeFixture(lang);
+    app.model.intake_check.materials = {registered: [{name: 'Water', evidence_tier: 'none', reason_codes: []}],
+      needs_confirmation: [{name: 'Glycerin', evidence_tier: 'source_documents', reason_codes: ['source_documents_missing'],
+        reasons: [tr.intake_reason_source_documents_missing]}]};
+    await app.click(app.company);
+    const details = app.all().find(n => hasClass(n, 'intake-details'));
+    assert.ok(details.textContent.includes('Water · ' + tr.material_evidence_none));
+    assert.ok(details.textContent.includes('Glycerin · ' + tr.intake_reason_source_documents_missing));
+    assert.ok(!details.textContent.includes(tr.intake_reason_certificate_missing));
+  });
+
+  test(`real ${lang} source supplement uploads preserve selected acceptable type and item`, async () => {
+    const kinds = ['supplier_declaration', 'coa_msds', 'origin_certificate', 'halal_certificate'];
+    for (const kind of kinds) {
+      const app = await appHarness('applicant', lang);
+      Object.assign(app.model, {status: 'in_review', stage: 'intake', supplement_items: [{item_id: 'source-1',
+        code: 'material_evidence', evidence_type: 'source_documents', doc_type: 'supplier_declaration',
+        acceptable_doc_types: kinds, label: dict[lang].intake_mail_source_document,
+        text: dict[lang].intake_action_source_documents.replace('{names}', 'Glycerin'), active: true, status: 'missing'}]});
+      await app.click(app.company);
+      const select = app.all().find(n => n.tagName === 'select' && n.attributes['aria-label'] === dict[lang].intake_mail_required);
+      assert.deepEqual(select.children.map(n => n.value), kinds);
+      select.value = kind;
+      const input = app.all().find(n => n.type === 'file' && n.attributes['aria-label'].startsWith(dict[lang].supplement_upload));
+      input.files = [{name: kind + '.pdf', size: 12}]; await input.fire('change'); await tick();
+      assert.equal(app.xhrs[0].body.doc_type, kind);
+      assert.equal(app.xhrs[0].body.supplement_item_id, 'source-1');
+    }
+  });
 }
 
 test('intake confirmation shows certificate status once and preserves other reasons and issuers', async () => {

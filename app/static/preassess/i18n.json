@@ -406,7 +406,17 @@
     "production_facility_requirement": "다음 중 하나: 공장등록증, 식품 영업등록·신고·허가증, 화장품제조업 등록필증, 생산 시설 주소가 적힌 사업자등록증",
     "checklist_alternative": "대체 충족(담당자 확인)",
     "production_facility_review": "생산 시설 증빙 없음 — 사업자등록증 주소가 실제 생산 시설인지 확인",
-    "intake_action_facility_missing": "생산 시설 주소를 확인할 수 있는 서류 하나를 올려 주세요(공장등록증, 영업등록·신고·허가증, 화장품제조업 등록필증 중 하나)"
+    "intake_action_facility_missing": "생산 시설 주소를 확인할 수 있는 서류 하나를 올려 주세요(공장등록증, 영업등록·신고·허가증, 화장품제조업 등록필증 중 하나)",
+    "intake_action_source_documents": "다음 원재료의 출처 확인 서류(제조사 동물성 미사용·출처 진술서, MSDS 또는 CoA 중 하나)를 올려 주세요. 할랄인증서가 있으면 그것으로도 됩니다: {names}",
+    "intake_reason_source_documents_missing": "출처 확인 서류 미연결",
+    "intake_mail_action_source_documents": "원재료 출처 확인 서류",
+    "intake_mail_source_document": "출처 진술서, MSDS 또는 CoA (할랄인증서로 대체 가능)",
+    "intake_mail_evidence_status": "증빙 상태",
+    "material_evidence_tier": "증빙 구분",
+    "material_evidence_certificate": "할랄인증서",
+    "material_evidence_source_documents": "출처 확인 서류",
+    "material_evidence_none": "추가 증빙 요청 없음",
+    "risk_kma1360_only": "KMA 1360엔 있었으나 301/2026에서 빠짐 — 계도기간 확인"
   },
   "en": {
     "title": "Pre-assessment",
@@ -815,7 +825,17 @@
     "production_facility_requirement": "One of: factory registration certificate, food business registration/notification/permit, cosmetics manufacturing business registration certificate, or business registration certificate showing the production facility address.",
     "checklist_alternative": "Alternative evidence (staff review)",
     "production_facility_review": "No production facility evidence — confirm whether the business registration address is the actual production facility.",
-    "intake_action_facility_missing": "Please upload one document showing the production facility address (factory registration certificate, business registration/notification/permit, or cosmetics manufacturing business registration certificate)."
+    "intake_action_facility_missing": "Please upload one document showing the production facility address (factory registration certificate, business registration/notification/permit, or cosmetics manufacturing business registration certificate).",
+    "intake_action_source_documents": "Upload one source document for each of these materials: a manufacturer declaration of non-animal use or origin, MSDS, or CoA. A halal certificate is also acceptable if available: {names}",
+    "intake_reason_source_documents_missing": "Source documents not linked",
+    "intake_mail_action_source_documents": "Material source documents",
+    "intake_mail_source_document": "Source declaration, MSDS, or CoA (a halal certificate is also acceptable)",
+    "intake_mail_evidence_status": "Evidence status",
+    "material_evidence_tier": "Evidence category",
+    "material_evidence_certificate": "Halal certificate",
+    "material_evidence_source_documents": "Source documents",
+    "material_evidence_none": "No additional evidence requested",
+    "risk_kma1360_only": "Listed in KMA 1360 but absent from 301/2026 — check the guidance period"
   },
   "id": {
     "title": "Pra-penilaian",
@@ -1224,6 +1244,16 @@
     "production_facility_requirement": "Salah satu: sertifikat pendaftaran pabrik, dokumen pendaftaran/pelaporan/izin usaha pangan, sertifikat pendaftaran usaha manufaktur kosmetik, atau dokumen pendaftaran usaha yang mencantumkan alamat fasilitas produksi.",
     "checklist_alternative": "Bukti pengganti (tinjauan petugas)",
     "production_facility_review": "Bukti fasilitas produksi tidak tersedia — pastikan apakah alamat pada dokumen pendaftaran usaha merupakan fasilitas produksi yang sebenarnya.",
-    "intake_action_facility_missing": "Unggah satu dokumen yang menunjukkan alamat fasilitas produksi (sertifikat pendaftaran pabrik, dokumen pendaftaran/pelaporan/izin usaha, atau sertifikat pendaftaran usaha manufaktur kosmetik)."
+    "intake_action_facility_missing": "Unggah satu dokumen yang menunjukkan alamat fasilitas produksi (sertifikat pendaftaran pabrik, dokumen pendaftaran/pelaporan/izin usaha, atau sertifikat pendaftaran usaha manufaktur kosmetik).",
+    "intake_action_source_documents": "Unggah salah satu dokumen asal untuk setiap bahan berikut: pernyataan produsen tentang tidak menggunakan bahan hewani atau asal bahan, MSDS, atau CoA. Sertifikat halal juga dapat diterima jika tersedia: {names}",
+    "intake_reason_source_documents_missing": "Dokumen asal bahan belum terhubung",
+    "intake_mail_action_source_documents": "Dokumen asal bahan",
+    "intake_mail_source_document": "Pernyataan asal, MSDS, atau CoA (sertifikat halal juga dapat diterima)",
+    "intake_mail_evidence_status": "Status bukti",
+    "material_evidence_tier": "Kategori bukti",
+    "material_evidence_certificate": "Sertifikat halal",
+    "material_evidence_source_documents": "Dokumen asal bahan",
+    "material_evidence_none": "Tidak ada permintaan bukti tambahan",
+    "risk_kma1360_only": "Tercantum dalam KMA 1360 tetapi tidak dalam 301/2026 — periksa masa pembinaan"
   }
 }

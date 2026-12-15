@@ -854,11 +854,11 @@ def _intake_check(db, c, lang, *, sources=None):
             {"field": key, "label": tr["intake_field_" + key], "value": value if filled else None})
     presentation = preassess_materials.project(sources)
     reviewer_values = {_m.intake._norm_key(str(p.get("value") or "")) for p in presentation["suspects"]}
-    registered, confirmation, evidence_needed, name_needed, packaging_needed = [], [], [], [], []
+    registered, confirmation, evidence_needed, name_needed, packaging_needed, source_needed = [], [], [], [], [], []
     for candidate in presentation["rows"]:
         # Public receipt only: no screen verdicts, source sentences or staff judgments.
         row = {key: candidate[key] for key in ("name", "original_names", "group", "groups",
-                                               "certificate_linked", "certificate_numbers")}
+                                               "certificate_linked", "certificate_numbers", "evidence_tier")}
         row.update({key: candidate[key] for key in ("manufacturer", "supplier") if candidate.get(key)})
         if candidate.get("own_product"):
             row["own_product"] = True
@@ -870,10 +870,12 @@ def _intake_check(db, c, lang, *, sources=None):
         if needs_evidence:
             makers = list(dict.fromkeys(row[k] for k in ("manufacturer", "supplier") if row.get(k)))
             request_name = row["name"] + (" (" + " / ".join(makers) + ")" if makers else "")
-            (packaging_needed if row["group"] == "packaging" else evidence_needed).append(request_name)
+            (packaging_needed if row["group"] == "packaging" else
+             source_needed if row["evidence_tier"] == "source_documents" else evidence_needed).append(request_name)
         codes = []
         if needs_evidence:
-            codes.append("origin_missing" if row["group"] == "packaging" else "certificate_missing")
+            codes.append("origin_missing" if row["group"] == "packaging" else
+                         "source_documents_missing" if row["evidence_tier"] == "source_documents" else "certificate_missing")
         elif (row["group"] == "processing_aid" or candidate.get('usage_review_required')) and candidate["needs_confirmation"]:
             codes.append("staff_review")
         if candidate["registered"]:
@@ -889,6 +891,9 @@ def _intake_check(db, c, lang, *, sources=None):
     if evidence_needed:
         actions.append({"code": "material_evidence", "text": tr["intake_action_certificates"].format(
             names=", ".join(dict.fromkeys(evidence_needed)))})
+    if source_needed:
+        actions.append({"code": "material_evidence", "evidence_type": "source_documents",
+            "text": tr["intake_action_source_documents"].format(names=", ".join(dict.fromkeys(source_needed)))})
     if packaging_needed:
         actions.append({"code": "material_evidence", "evidence_type": "origin_declaration",
             "text": tr["intake_action_packaging_origin"].format(names=", ".join(dict.fromkeys(packaging_needed)))})
@@ -1352,6 +1357,10 @@ def supplement_upload_hint(db, c, body):
     item = next((row for row in items if row["item_id"] == item_id and row["active"]), None)
     if not item:
         raise HTTPException(422, {"code": "INVALID_SUPPLEMENT_ITEM"})
+    if item.get("acceptable_doc_types") and body.get("doc_type"):
+        if body["doc_type"] not in item["acceptable_doc_types"]:
+            raise HTTPException(422, {"code": "INVALID_SUPPLEMENT_ITEM"})
+        item = {**item, "doc_type": body["doc_type"]}
     return item
 
 

@@ -75,6 +75,8 @@ def without_kma_catalogue(monkeypatch):
     from app import screening
     monkeypatch.setattr(screening, "_KMA1360_NAMES", {})
     monkeypatch.setattr(screening, "_KMA1360_CAS", {})
+    monkeypatch.setattr(screening, "_KEPKABAN301_NAMES", {})
+    monkeypatch.setattr(screening, "_KEPKABAN301_CAS", {})
 
 
 @pytest.fixture(autouse=True, scope="module")

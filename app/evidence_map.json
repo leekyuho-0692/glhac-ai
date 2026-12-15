@@ -6,8 +6,8 @@
     "ACCEPTABLE": "내용조건을 충족하면 인정하되 Grade 한 단계 낮춤(C).",
     "SUPPORTING": "단독으로는 불충분. 다른 증빙의 보조로만 계산(Grade D). 단독 제출 시 미충족."
   },
-  "version": "1.3",
-  "updated": "2026-09-28",
+  "version": "1.4",
+  "updated": "2026-12-14",
   "doc_type_canonical": [
     "nib_business_license",
     "factory_registration",
@@ -139,7 +139,8 @@
         "origin_certificate"
       ],
       "acceptable": [
-        "coa_msds"
+        "coa_msds",
+        "halal_certificate"
       ],
       "supporting": [
         "material_list"

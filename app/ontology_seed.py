@@ -149,15 +149,15 @@ ONTOLOGY = [
     # ── 아미노산·비타민·감미료 보강 (웹 교차검증 2026-08: BPJPH/MUI 실무기준) ──
     _e("ing.taurine", "Taurine", "additive", "mushbooh", "medium", ["animal", "synthetic"],
        {"id": ["taurin"], "ko": ["타우린"], "en": ["taurine"]},
-       evidence=["source_declaration", "halal_cert"], alts=["synthetic taurine (declared)"]),
+       evidence=["source_declaration"], alts=["synthetic taurine (declared)"]),
     _e("ing.l_carnitine", "L-Carnitine", "additive", "mushbooh", "medium", ["animal", "synthetic"],
        {"id": ["l-karnitin", "karnitin"], "ko": ["L-카르니틴", "카르니틴"],
         "en": ["l-carnitine", "carnitine", "levocarnitine"]},
-       evidence=["source_declaration", "halal_cert"], alts=["fermentation-derived L-carnitine"]),
+       evidence=["source_declaration"], alts=["fermentation-derived L-carnitine"]),
     _e("ing.vitamin_premix", "Vitamin premix / Vitamin B complex", "additive", "mushbooh", "medium", ["unknown"],
        {"id": ["premiks vitamin"], "ko": ["비타민 프리믹스", "비타민B컴플렉스", "비타민미네랄믹스"],
         "en": ["vitamin b complex", "vitamin premix", "vitamin mineral mix", "vitaminmineralmix", "vitamin mix"]},
-       carrier="gelatin", evidence=["composition_breakdown", "source_declaration", "halal_cert"]),
+       carrier="gelatin", evidence=["composition_breakdown", "source_declaration"]),
     _e("ing.gardenia_color", "Gardenia color (yellow/blue/red)", "colorant", "mushbooh", "low", ["plant"],
        {"id": ["gardenia"], "ko": ["치자색소", "치자"],
         "en": ["gardenia", "gardenia yellow", "gardenia blue", "gardenia red", "genipin"]},
@@ -306,7 +306,7 @@ ONTOLOGY = [
                "vitamin a fatty acid ester", "tocopheryl acetate", "di-a-tocopheryl acetate",
                "retinyl", "vitamin d preparation"]},
        carrier="gelatin",
-       evidence=["composition_breakdown", "source_declaration", "halal_cert"],
+       evidence=["composition_breakdown", "source_declaration"],
        alts=["fish gelatin coated", "starch-coated beadlet"]),
     _e("ing.vitamin_watersoluble", "Water-soluble vitamin (B/C group)", "additive", "halal", "low",
        ["synthetic"],
@@ -319,7 +319,7 @@ ONTOLOGY = [
        ["unknown"],
        {"id": ["minyak olahan"], "ko": ["가공유지", "정제가공유", "가공유"],
         "en": ["processed oil", "refined processed oil", "refined oil", "edible oil (unspecified)"]},
-       evidence=["source_declaration", "halal_cert"],
+       evidence=["source_declaration"],
        alts=["declared vegetable oil"]),
     _e("ing.vegetable_oil", "Vegetable oil", "base", "halal", "low", ["plant"],
        {"id": ["minyak nabati", "minyak sawit"], "ko": ["식물성유지", "팜유", "경화팜유"],
@@ -338,7 +338,7 @@ ONTOLOGY = [
        ["animal"],
        {"id": ["protein susu"], "ko": ["유단백", "분리유단백", "우유단백질"],
         "en": ["milk protein", "milk protein isolate", "milk protein concentrate", "milk protein crisp"]},
-       evidence=["halal_cert", "source_declaration"],
+       evidence=["source_declaration"],
        alts=["microbial rennet declared"]),
     _e("ing.chocolate", "Chocolate (milk/white/compound)", "base", "mushbooh", "low", ["plant", "animal"],
        {"id": ["cokelat", "cokelat susu"], "ko": ["초콜릿", "밀크초콜릿", "화이트초콜릿", "초콜릿분말"],
@@ -350,7 +350,7 @@ ONTOLOGY = [
        {"id": ["campuran bahan tambahan", "formulasi campuran"],
         "ko": ["복합첨가물", "혼합제제", "혼합조제품"],
         "en": ["food additive mixture", "mixed formulation", "mixed preparation", "compound premix"]},
-       evidence=["composition_breakdown", "source_declaration", "halal_cert"]),
+       evidence=["composition_breakdown", "source_declaration"]),
     _e("ing.compound_snack", "Compound snack ball / crisp", "base", "mushbooh", "low", ["unknown"],
        {"id": ["bola sereal"], "ko": ["시리얼볼", "곡물볼", "크리스프"],
         "en": ["oat ball", "oat choco ball", "oat coco ball", "matcha oat ball",
@@ -359,7 +359,7 @@ ONTOLOGY = [
     _e("ing.polishing_agent", "Polishing / glazing agent", "glazing", "mushbooh", "medium", ["unknown"],
        {"id": ["bahan pengkilap"], "ko": ["광택제", "표면처리제"],
         "en": ["polishing", "polishing agent", "glazing agent"]},
-       evidence=["source_declaration", "halal_cert"],
+       evidence=["source_declaration"],
        alts=["carnauba wax", "plant-based glaze"]),
     _e("ing.triacetin", "Triacetin (glyceryl triacetate)", "additive", "mushbooh", "medium",
        ["plant", "animal", "synthetic"],
@@ -374,7 +374,7 @@ ONTOLOGY = [
        {"id": ["ester sukrosa asam lemak"], "ko": ["자당지방산에스테르", "수크로스지방산에스테르"],
         "en": ["sucrose fatty acid ester", "sucrose esters of fatty acids", "sucrose ester"]},
        e_number="E473",
-       evidence=["source_declaration", "halal_cert"],
+       evidence=["source_declaration"],
        alts=["plant-derived fatty acid declared"]),
     # 해조(Lithothamnion) 유래 해양 미네랄 — 동물 유래 없음. 종전에는 'water'에 잘못 걸렸다.
     _e("ing.marine_mineral", "Marine mineral calcium (Aquamin/Lithothamnion)", "additive",
@@ -397,7 +397,7 @@ ONTOLOGY = [
        {"id": ["kalsium laktat"], "ko": ["젖산칼슘", "락트산칼슘"],
         "en": ["galaxium pearls", "galaxium pearls excel", "calcium lactate"]},
        e_number=None,
-       evidence=["source_declaration", "halal_cert"],
+       evidence=["source_declaration"],
        alts=["plant-fermented lactate declared"]),
 ]
 
@@ -555,17 +555,32 @@ for _uid, _al in _ID_ALIASES.items():
                 _amap["id"].append(_a)
 
 
+# SJPH evidence policy: these dual-source materials require source/composition
+# documents; a halal certificate is an alternative, not an additional demand.
+# Apply over the JSON catalogue as well, without changing its other fields.
+_SOURCE_DOCUMENT_UIDS = frozenset("ing." + uid for uid in (
+    "taurine", "l_carnitine", "vitamin_premix", "vitamin_fatsoluble", "processed_oil",
+    "milk_protein", "compound_premix", "polishing_agent", "e473", "calcium_lactate_brand"))
+
+
+def _source_document_evidence(uid, required):
+    return [code for code in required or [] if uid not in _SOURCE_DOCUMENT_UIDS or code != "halal_cert"]
+
+
 def _load_ontology():
     """정본 데이터셋 로드 — ontology_data.json(310+종, 코드 버전관리) 우선, 없으면 ONTOLOGY(43 fallback)."""
     import os
     import json as _json
     p = os.path.join(os.path.dirname(__file__), "ontology_data.json")
+    rows = ONTOLOGY
     if os.path.exists(p):
         try:
-            return _json.load(open(p, encoding="utf-8"))
+            with open(p, encoding="utf-8") as source:
+                rows = _json.load(source)
         except Exception:  # noqa: BLE001
             pass
-    return ONTOLOGY
+    return [{**row, "required_evidence": _source_document_evidence(row.get("ingredient_uid"), row.get("required_evidence"))}
+            if row.get("ingredient_uid") in _SOURCE_DOCUMENT_UIDS else row for row in rows]
 
 
 _COLS = {"ingredient_uid", "canonical_name", "category", "e_number", "default_status",
@@ -590,6 +605,14 @@ def seed(db):
     # 손본 별칭은 그대로 살아 있는다.
     if existing:
         by_uid = {r.ingredient_uid: r for r in db.query(IngredientOntology).all()}
+        # Startup already calls seed before screening.load_ontology. Idempotently
+        # remove only the obsolete cert requirement; preserve local additions and
+        # all other columns (including custom source/composition requirements).
+        for uid in _SOURCE_DOCUMENT_UIDS & existing:
+            it = by_uid[uid]
+            required = _source_document_evidence(uid, it.required_evidence)
+            if required != (it.required_evidence or []):
+                it.required_evidence = required
         for row in _load_ontology():
             it = by_uid.get(row.get("ingredient_uid"))
             src = row.get("aliases") or {}

@@ -262,13 +262,17 @@ def supplement_items(db, c, draft, final, docs, lang):
         doc = by_doc.get(action.get("document_id"))
         kind = action.get("doc_type") or (doc.doc_type if doc else None)
         if action["code"] in ("certificate_renewal", "material_evidence"):
-            kind = "origin_certificate" if action.get("evidence_type") == "origin_declaration" else "halal_certificate"
+            kind = {"origin_declaration": "origin_certificate", "source_documents": "supplier_declaration"}.get(
+                action.get("evidence_type"), "halal_certificate")
         kind = kind or ("nib_business_license" if action["code"] == "identity_check" else "material_list")
         items[item_id] = {"item_id": item_id, "code": action["code"], "doc_type": kind,
             "text": action.get("text", ""), "active": True,
             "text_by_lang": {lng: next((a.get("text", "") for a in ch.get("actions", []) if action_id(a) == item_id), "")
                              for lng, ch in checks.items()},
             "issue_count": max(1, len(action.get("documents", [])))}
+        if action.get("evidence_type") == "source_documents":
+            items[item_id].update(evidence_type="source_documents", acceptable_doc_types=[
+                "supplier_declaration", "coa_msds", "origin_certificate", "halal_certificate"])
     pending = pending_doc_request(events, draft)
     request_baselines = {}
     for request in (e for e in events if e.action == "preassess.doc_request"):
@@ -293,21 +297,48 @@ def supplement_items(db, c, draft, final, docs, lang):
         if item_id not in items and payload.get("item"):
             items[item_id] = {**payload["item"], "active": False}
     assigned_ids = {doc.document_id for linked in uploads.values() for doc in linked}
+    assigned_ids.update(did for row in submitted.values() for did in row.get("document_ids", []))
     baseline = set((draft.payload or {}).get("submitted_document_ids", (draft.payload or {}).get("document_ids", []))) if draft else set()
     terminal_result = final and (final.payload or {}).get("verdict") in ("ready", "reject")
-    for key, item in items.items():
+    # Match specific requests before the general missing-document checklist;
+    # dedicated requests reserve uploads before source-document alternatives.
+    for key, item in sorted(items.items(), key=lambda pair: (
+            not pair[1]["active"], pair[1]["code"] == "missing_document",
+            pair[1].get("evidence_type") == "source_documents")):
         frozen = not item["active"] and key in submitted
+        source_documents = item.get("evidence_type") == "source_documents"
         linked = ([by_doc[did] for did in submitted[key].get("document_ids", []) if did in by_doc]
-                  if frozen else uploads[key])
-        if not linked and not frozen:
+                  if frozen else list(uploads[key]))
+        if not frozen and source_documents:
+            # Generic uploads have no pe.supplement_upload event. Once submitted,
+            # retain that saved link even if the same origin check remains active.
+            linked.extend(by_doc[did] for did in submitted.get(key, {}).get("document_ids", []) if did in by_doc)
+        if not frozen and (source_documents or not linked):
             item_baseline = request_baselines.get(key, baseline)
-            linked = [d for d in docs if d.document_id not in assigned_ids and d.doc_type == item["doc_type"] and
+            linked.extend(d for d in docs if d.document_id not in assigned_ids
+                      and d.doc_type in item.get("acceptable_doc_types", [item["doc_type"]]) and
                       (d.document_id not in item_baseline if item_baseline is not None else
-                       d.created_at.isoformat() > item["requested_at"])]
+                       d.created_at.isoformat() > item["requested_at"]))
+        linked = list({d.document_id: d for d in linked}.values())
+        assigned_ids.update(d.document_id for d in linked)
         item["document_ids"] = list(dict.fromkeys(d.document_id for d in linked))
         status = "missing"
         if linked:
             readings = [(d, pe._document_data(d, lang)) for d in linked]
+            if source_documents and not frozen:
+                # Only a strictly later usable upload supersedes a problem.
+                # Equal timestamps keep the problem and the existing stable
+                # event/document order; all uploads remain in the history.
+                usable = [(d, row) for d, row in readings if d.review_status not in ("rejected", "rework")
+                          and row["status"] not in ("failed", "unreadable", "unsupported", "unrecognized")
+                          and not row.get("identity_check")
+                          and not any(r["code"] in ("CERT_EXPIRED", "CERT_NOT_VALID")
+                                      for r in pe._m._problem_document_reasons(d))]
+                if usable:
+                    latest_usable = max(d.created_at for d, _ in usable)
+                    usable_ids = {d.document_id for d, _ in usable}
+                    readings = [(d, row) for d, row in readings
+                                if d.document_id in usable_ids or d.created_at >= latest_usable]
             if any(row["status"] == "pending" for _, row in readings):
                 status = "analyzing"
             elif any(row["status"] in ("failed", "unreadable", "unsupported", "unrecognized") or
@@ -315,7 +346,7 @@ def supplement_items(db, c, draft, final, docs, lang):
                      any(r["code"] in ("CERT_EXPIRED", "CERT_NOT_VALID") for r in pe._m._problem_document_reasons(d))
                      for d, row in readings):
                 status = "recheck"
-            elif all(d.review_status == "approved" for d in linked):
+            elif all(d.review_status == "approved" for d, _ in readings):
                 status = "confirmed"
             else:
                 status = "submitted"
@@ -323,7 +354,8 @@ def supplement_items(db, c, draft, final, docs, lang):
             item["active"] = False
         if final and (final.payload or {}).get("verdict") == "ready":
             status = "confirmed"
-        item.update(status=status, label=(pe._doc_label(item["doc_type"], lang) if item["doc_type"] == "factory_registration"
+        item.update(status=status, label=(tr["intake_mail_source_document"] if item.get("evidence_type") == "source_documents"
+                                         else pe._doc_label(item["doc_type"], lang) if item["doc_type"] == "factory_registration"
                                          else item.get("label") or pe._doc_label(item["doc_type"], lang)),
                     text=(item.get("text_by_lang") or {}).get(lang) or item.get("text", ""))
     return list(items.values())

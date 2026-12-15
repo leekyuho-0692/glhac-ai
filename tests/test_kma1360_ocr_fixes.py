@@ -204,9 +204,12 @@ def test_corrected_names_and_matching_cas_use_kma_fallback(monkeypatch, no, name
     for query in (name, f"{name} (CAS {cas})"):
         assert no in {row["no"] for row in screening._match_kma1360(query)}
         result = screening.screen_merged(query)
+        retired = no == 184  # The corrected 1360 name is absent from the 301 index.
         assert (result["decision_by"], result["result"], result["status"], result["severity"]) == (
-            "kma1360", "PASS", "halal", "low")
-        assert intake._material_autofill_allowed(query)
+            ("unmatched_default", "NEEDS_EVIDENCE", "mushbooh", "low") if retired else
+            ("kepkaban301", "PASS", "halal", "low"))
+        assert bool(result.get("kma1360_only")) is retired
+        assert intake._material_autofill_allowed(query) is (not retired)
     assert screening._match_kma1360(f"{name} (CAS 1310-73-2)") == []
     assert screening.screen_merged(f"{name} (CAS 1310-73-2)")["decision_by"] != "kma1360"
     assert screening._match_kma1360(f"{name} derivative") == []

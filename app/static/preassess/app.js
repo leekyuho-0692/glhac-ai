@@ -301,10 +301,21 @@
       const description = el('div'); description.append(el('h3', item.label), el('p', intakeActionText(item)));
       const status = el('span', t('supplement_' + item.status), 'file-status ' + item.status);
       const input = el('input'); input.type = 'file'; input.multiple = true; input.hidden = true;
+      const type = el('select');
+      type.setAttribute('aria-label', t('intake_mail_required'));
+      for (const kind of item.acceptable_doc_types || []) {
+        const option = el('option', PE.docLabel(kind, (state.config.doc_types || {})[state.lang] || {}, t('other')));
+        option.value = kind; type.append(option);
+      }
+      type.value = item.doc_type;
       input.accept = '.pdf,.png,.jpg,.jpeg,.webp,.docx,.xlsx,.csv,.txt,.hwp,.mp4,.mov,.webm,.m4v';
       input.setAttribute('aria-label', t('supplement_upload') + ': ' + item.label);
-      input.addEventListener('change', () => {startUploads(Array.from(input.files), item); input.value = '';});
+      input.addEventListener('change', () => {
+        startUploads(Array.from(input.files), item.acceptable_doc_types?.length ? {...item, doc_type: type.value} : item);
+        input.value = '';
+      });
       row.append(description, status);
+      if (canUpload && item.active && item.acceptable_doc_types?.length) row.append(type);
       if (canUpload && item.active) row.append(input, button('supplement_upload', () => input.click(), '', locked()));
       card.append(row);
     }
@@ -391,13 +402,17 @@
       ...check.company.empty.map(row => row.label + ' · ' + t('intake_empty'))]);
     for (const group of check.materials.groups || []) details.append(el('p', t('material_group_' + group.key) + ' · ' + group.count));
     const groupName = row => row.group ? t('material_group_' + row.group) + ' · ' : '';
-    rows('intake_registered', check.materials.registered.map(row => groupName(row) + row.name + ' · ' + (row.certificate_linked
-      ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
-      : t('intake_reason_certificate_missing'))));
+    const evidenceStatus = row => {
+      if (row.certificate_linked) return t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '));
+      if (row.own_product || row.group === 'processing_aid' || row.reason_codes?.includes('staff_review')) return t('intake_mail_staff');
+      if (row.reason_codes?.includes('origin_missing')) return t('intake_reason_origin_missing');
+      if (row.evidence_tier === 'source_documents' || row.reason_codes?.includes('source_documents_missing')) return t('intake_reason_source_documents_missing');
+      if (row.evidence_tier === 'none') return t('material_evidence_none');
+      return t('intake_reason_certificate_missing');
+    };
+    rows('intake_registered', check.materials.registered.map(row => groupName(row) + row.name + ' · ' + evidenceStatus(row)));
     rows('intake_confirmation', check.materials.needs_confirmation.map(row => {
-      const certificate = row.certificate_linked
-        ? t('intake_certificate_linked').replace('{numbers}', row.certificate_numbers.join(', '))
-        : t('intake_reason_certificate_missing');
+      const certificate = evidenceStatus(row);
       const reasons = (row.reasons || []).filter(reason => reason !== certificate);
       return groupName(row) + (row.name == null || row.name === '' ? t('empty_value') : row.name) + ' · ' + certificate +
         (row.certificate_issuers?.length ? ' · ' + row.certificate_issuers.join(' · ') : '') +
@@ -767,6 +782,7 @@
             const status = material.status ? t('material_status_' + material.status)
               : (material.needs_confirmation ? t('needs_confirmation') : 'PASS');
             const row = el('li', (material.name || material.value) + ' · ' + status);
+            if (material.evidence_tier) row.append(el('span', t('material_evidence_' + material.evidence_tier), 'badge'));
             for (const reason of material.risk_reasons || []) row.append(el('span', t('risk_' + reason), 'badge'));
             for (const number of material.certificate_numbers || []) row.append(el('span', number, 'badge'));
             for (const cert of material.certificates || []) row.append(el('p', cert.issuer + ' · ' + cert.filename));

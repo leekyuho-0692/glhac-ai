@@ -51,6 +51,12 @@ def _material(row, tr):
             status += " · " + _more(len(numbers) - ROW_LIMIT, tr)
     elif "staff_review" in row.get("reason_codes", []) or group == "processing_aid" or row.get("own_product"):
         status = tr["intake_mail_staff"]
+    elif "origin_missing" in row.get("reason_codes", []):
+        status = tr["intake_reason_origin_missing"]
+    elif row.get("evidence_tier") == "source_documents" or "source_documents_missing" in row.get("reason_codes", []):
+        status = tr["intake_reason_source_documents_missing"]
+    elif row.get("evidence_tier") == "none":
+        status = tr["material_evidence_none"]
     else:
         status = tr["intake_reason_certificate_missing"]
     return (_value(row.get("name")), group_label, status)
@@ -83,11 +89,14 @@ def _action(action, materials, documents, tr, doc_labels):
         description = tr[key].format(names="").rstrip(": ") if key else label
     elif code == "material_evidence":
         origin = action.get("evidence_type") == "origin_declaration"
-        reason = "origin_missing" if origin else "certificate_missing"
-        key = "intake_action_packaging_origin" if origin else "intake_action_certificates"
+        source = action.get("evidence_type") == "source_documents"
+        reason = "origin_missing" if origin else "source_documents_missing" if source else "certificate_missing"
+        key = "intake_action_packaging_origin" if origin else "intake_action_source_documents" if source else "intake_action_certificates"
         if origin:
             label = tr["intake_mail_action_packaging_origin"]
-        required = tr["intake_mail_origin_document" if origin else "intake_mail_halal_document"]
+        elif source:
+            label = tr["intake_mail_action_source_documents"]
+        required = tr["intake_mail_origin_document" if origin else "intake_mail_source_document" if source else "intake_mail_halal_document"]
         rows = list(dict.fromkeys((_value(row.get("name")), _makers(row) or "—", required)
                     for row in materials if reason in row.get("reason_codes", [])
                     and not row.get("certificate_linked") and not row.get("own_product")
@@ -182,7 +191,7 @@ def render_text(view):
             lines.append("  " + view["duplicates_more"])
     lines += ["", "[" + tr["intake_mail_materials"] + "]"]
     for group in view["materials"]:
-        lines += [group["title"], "  " + " | ".join(tr[k] for k in ("intake_mail_material", "intake_mail_category", "intake_mail_certificate_status"))]
+        lines += [group["title"], "  " + " | ".join(tr[k] for k in ("intake_mail_material", "intake_mail_category", "intake_mail_evidence_status"))]
         lines.extend("  - " + " | ".join(row) for row in group["rows"])
         if not group["rows"]:
             lines.append("  " + tr["intake_none"])
@@ -263,7 +272,7 @@ def render_html(view):
     content = ""
     for group in view["materials"]:
         content += f'<h3 style="margin:16px 0 8px;font-size:14px;color:#334155;">{_e(group["title"])}</h3>'
-        content += (_table([tr[k] for k in ("intake_mail_material", "intake_mail_category", "intake_mail_certificate_status")], group["rows"])
+        content += (_table([tr[k] for k in ("intake_mail_material", "intake_mail_category", "intake_mail_evidence_status")], group["rows"])
                     if group["rows"] else _paragraph(tr["intake_none"]))
         content += _paragraph(group["more"], muted=True)
     content += _paragraph(view["reviewer_values"], muted=True)

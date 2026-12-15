@@ -153,6 +153,49 @@ _SOURCE_CHECK = re.compile(r"collagen|콜라겐|gelatin|젤라틴|stear|스테�
     r"amide|아미드|아마이드|fatty\s*acid|지방산|oleate|올리에이트|palmitate|팔미테이트|polysorbate|폴리소르베이트|"
     r"sorbitan|소르비탄|beeswax|밀랍|chitosan|키토산|lecithin|레시틴|bone|"
     r"fragrance|flavou?r|향료|unknown|미상|혼합|mixture|blend", re.I)
+# Certificate-required risks are narrower than source checks. In particular,
+# glycerin/stearates and fermentation media need origin evidence, not a cert.
+# Bound Latin names so ethanolamine/twine do not match ethanol/wine; cochineal
+# cactus is a plant, unlike the cochineal insect.
+# Bare alcohol must be a whole ingredient, not the suffix of a different
+# chemical (Benzyl Alcohol, 세틸 알코올). Only ethanol aliases are critical.
+_CERTIFICATE_CHECK = re.compile(
+    r"(?:^|[;,/+])\s*[\[(]?\s*(?:\d+(?:\.\d+)?\s*%\s*)?(?:alcohol|알코올|알콜)"
+    r"(?!\s*,\s*(?:" + screening._NON_ETHANOL_PREFIX + r")\b)"
+    r"(?=\s*(?:$|[)\];,/+(])|\s+\d+(?:\.\d+)?\s*%)|"
+    r"\b(?:ethyl\s+alcohol|alcohol\s+denat(?:ured)?|denatured\s+alcohol|sd\s+alcohol|grain\s+alcohol)\b|"
+    + screening._KOREAN_ETHANOL.pattern + r"|(?<![\w-])ethanol\b|"
+    r"\b(?:collagen|gelatine?|alcoholic|animal|porcine|pork|swine|"
+    r"tallow|beef|bovine|blood|ha?emoglobin|casein(?:ates?)?|enzymes?|peptone|"
+    r"lard|rennet|renin|whey|lactose|cysteine|chondroitin|squalane|keratin|"
+    r"carmine|cochineal(?!\s+cactus)|wine|beer|khamr|shellac|bone|"
+    r"pepsin|lipase|canine|dog|human|chicken|poultry|lamb|mutton|goat|duck|meat|suet|elastin|cystine|squalene)\b|"
+    r"콜라겐|젤라틴|주정|주류|동물|돼지|혈액|헤모글로빈|"
+    r"카제인|효소|펩톤|돈지|라드|우지|레넷|레닛|유청|유당|시스테인|콘드로이틴|"
+    r"스쿠알란|케라틴|카민|코치닐(?!\s*선인장)|와인|맥주|셸락|쉘락|"
+    r"골탄|골인산|펩신|리파아제|개\s*(?:고기|유래|지방)|인체\s*유래|"
+    r"닭고기|계육|가금류|소고기|쇠고기|우육|우골|사골|돈육|돈골|돈피|양고기|염소고기|오리고기|"
+    r"육류|식육|시스틴|엘라스틴|스쿠알렌", re.I)
+_PLANT_PEPTONE = re.compile(
+    r"(?<!\w)(?:soy|soya|soybean|대두|콩|vegetable|plant|식물성|wheat|밀|pea|완두)"
+    r"[\s-]*(?:(?:derived|유래)[\s-]*)?(?:peptone\b|펩톤)", re.I)
+
+
+def _safe_exempt(name):
+    try:
+        return bool(screening.exempt_matches(name)) and intake._material_screening_safe(screening.screen_merged(name))
+    except Exception:
+        return False
+
+
+def _certificate_name_risk(name):
+    key = screening._without_negated_risks(screening._norm_key(name))
+    key = screening._NONRISK_HOMONYMS.sub(" ", key)
+    key = screening._without_non_ethanol_alcohols(key)
+    key = _PLANT_PEPTONE.sub(" ", key)
+    return bool(_CERTIFICATE_CHECK.search(key)) and not _safe_exempt(name)
+
+
 _SYNTHETIC = {_key(n) for n in (
     "Polyethylene", "Polyethylene terephthalate (PET)", "Polypropylene", "PP",
     "PVC", "PVDC", "Polyvinyl chloride", "Polyvinylidene chloride", "HDPE", "LDPE", "LLDPE",
@@ -192,7 +235,7 @@ def _packaging_low(name):
             or _PACKAGING_CHEMICAL.fullmatch(canonical))
 
 
-def classify_row(row):
+def _classify_status(row):
     names = row["original_names"]
     if row.get("blocked"):
         return "needs_confirmation", ["blocked"]
@@ -202,7 +245,7 @@ def classify_row(row):
            for a in row.get("registered_assessments", [])):
         return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
     canonical = row["name"]
-    if (row.get("animal_source") or any(_SOURCE_CHECK.search(n) or _PLANTS.fullmatch(n)
+    if (row.get("animal_source") or any((_SOURCE_CHECK.search(n) and not _safe_exempt(n)) or _PLANTS.fullmatch(n)
             or re.search(r"추출물|\bextract\b", n, re.I) or identity(n)[1] == "Butylene Glycol"
             for n in [canonical, *names])):
         return "needs_confirmation", ["animal" if row.get("animal_source") else "source_check"]
@@ -230,6 +273,43 @@ def classify_row(row):
     except Exception:
         pass
     return "needs_confirmation", ["source_check"]
+
+
+def classify_row(row):
+    """Keep receipt statuses/reasons; separately choose the evidence to request."""
+    status, reasons = _classify_status(row)
+    names = list(dict.fromkeys([row["name"], *row["original_names"]]))
+    try:
+        screens = [screening.screen_merged(name) for name in names]
+    except Exception:
+        screens = []
+    if any(isinstance(s, dict) and s.get("kma1360_only") for s in screens):
+        reasons.append("kma1360_only")
+    if status in ("low_risk", "certificate_linked"):
+        return status, reasons, "none"
+    assessments = [row, *row.get("registered_assessments", [])]
+    certificate = (row.get("blocked") or row.get("animal_source")
+        or any(a.get("screen_status") == "haram" or a.get("screen_result") == "BLOCK" for a in assessments)
+        or any(_certificate_name_risk(name) for name in names))
+    if not certificate:
+        try:
+            certificate = any(s.get("status") == "haram" or s.get("result") == "BLOCK" for s in screens)
+            # Reuse the actual match, including compound names and translated
+            # aliases. High severity alone does not require a halal certificate.
+            identities = [screening._by_uid(s.get("matched_uid")) for s in screens]
+            certificate = certificate or any(it and (
+                {"halal_cert", "halal_slaughter_cert", "halal_slaughter_certificate", "reformulation"}
+                .intersection(it.required_evidence or [])
+                or (it.category in {"animal_protein", "alcohol"} and it.severity == "high")) for it in identities)
+            # Preserve existing exact risk-name aliases (e.g. E920 = cysteine).
+            # This does not promote a fuzzy match solely for its canonical name.
+            aliases = [screening._CACHE["by_alias"].get(screening._norm_key(name))
+                       or screening._CACHE["by_e"].get(screening.extract_e_number(name)) for name in names]
+            certificate = certificate or any(it and _certificate_name_risk(it.canonical_name) for it in aliases)
+        except Exception:
+            # Unavailable screening is an origin check, like an unmatched name.
+            pass
+    return status, reasons, "certificate" if certificate else "source_documents"
 
 
 def certificate_products(doc):
@@ -563,7 +643,9 @@ def project(sources):
                                             "link_basis": "explicit_link" if explicit else facts["link_basis"]})
                 if facts["number"] not in row["certificate_numbers"]:
                     row["certificate_numbers"].append(facts["number"])
-        status, reasons = classify_row(row)
+        status, reasons, row["evidence_tier"] = classify_row(row)
+        if "kma1360_only" in reasons:
+            row["kma1360_only"] = True
         row["status"], row["needs_confirmation"] = status, status == "needs_confirmation"
         row["certificate_review_required"] = bool(row["certificates"])
         row["certificate_linked"] = bool(row["certificates"] or row["certificate_numbers"])
