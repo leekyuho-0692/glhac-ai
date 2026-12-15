@@ -40,6 +40,10 @@ def test_merged_name_and_either_cas_cannot_pass_or_autofill(monkeypatch, suffix)
 ])
 @pytest.mark.parametrize("metadata", [{}, {"name_id": {"indexable": True}}])
 def test_merged_names_fail_loader_and_stale_runtime_index(tmp_path, monkeypatch, name, metadata):
+    # Exercise the KMA1360 loader and input guards independently of the 301 list.
+    monkeypatch.setenv("GLHAC_EXEMPT_LIST_DATE", "2026-08-30")
+    monkeypatch.setattr(screening, "_KEPKABAN301_NAMES", {})
+    monkeypatch.setattr(screening, "_KEPKABAN301_CAS", {})
     row = {"no": 1, "section": "c.2", "page": 12, "name_id": name,
            "name_en": None, "cas": ["13058-12-3"], "name_index": metadata}
     path = tmp_path / "catalogue.json"

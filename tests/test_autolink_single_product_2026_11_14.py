@@ -452,7 +452,9 @@ def test_operating_reanalysis_links_only_materials_exclusive_to_merged_finished_
         assert 'Raw material' not in doc['text_full']
     db.add_all([models.DocumentAsset(case_id=c.case_id, **doc) for doc in docs])
     db.commit()
-    original_ids = {doc.document_id for doc in db.query(models.DocumentAsset).filter_by(case_id=c.case_id)}
+    originals = {doc.document_id: (doc.text_full, list(doc.fields['material_names']))
+                 for doc in db.query(models.DocumentAsset).filter_by(case_id=c.case_id)}
+    original_ids = set(originals)
     assert not links(db, c)
     response = delete_product(case, http, role='operator')
     assert response.status_code == 200, response.text
@@ -460,15 +462,20 @@ def test_operating_reanalysis_links_only_materials_exclusive_to_merged_finished_
         docs.reverse()
     applied = ingest(case, http, docs, 'aggregate')
     assert applied['dup_skipped'] == 7  # 저장된 같은 문서들을 합치기 후 재분석한다.
-    assert applied['materials'] == 8
+    assert applied['materials'] == 7
     assert applied['links'] == 2
     rows = db.query(models.Material).filter_by(case_id=c.case_id).all()
-    assert {row.name for row in rows} == set(materials + finished_only)
+    assert {row.name for row in rows} == set(materials + finished_only) - {'Propanediol'}
+    pending = m.sm.pending_extractions(db, c.case_id)
+    assert any(item['kind'] == 'material_names' and item['value'] == 'Propanediol'
+               for item in pending)
     assert links(db, c) == {(keep_id, row.material_id) for row in rows if row.name in finished_only}
     assert [(p.product_id, p.name) for p in db.query(models.Product).filter_by(case_id=c.case_id)] == [(keep_id, KO)]
     assert EN in c.profile_ext['product_aliases'][keep_id]
     assert db.get(models.Product, drop_id) is None
     assert {doc.document_id for doc in db.query(models.DocumentAsset).filter_by(case_id=c.case_id)} == original_ids
+    assert {doc.document_id: (doc.text_full, doc.fields['material_names'])
+            for doc in db.query(models.DocumentAsset).filter_by(case_id=c.case_id)} == originals
 
 
 @pytest.mark.parametrize('route', ['aggregate', 'apply', 'rename'])

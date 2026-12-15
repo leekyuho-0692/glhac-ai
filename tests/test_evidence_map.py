@@ -11,6 +11,14 @@ FINISHED_COA = {
 }
 
 
+def test_source_declaration_accepts_halal_certificate_with_origin_and_subject():
+    doc = {"doc_type": "halal_certificate", "fields": {"cert_no": "HC-1", "source": "plant"},
+           "text": "Halal certificate. Taurine source: synthetic.", "material_id": "M1"}
+    result = em.check_document("source_declaration", doc, subject={"id": "M1", "names": ["Taurine"]})
+    assert result["tier"] == "acceptable" and result["verdict"] == "SATISFIED_WEAK"
+    assert em.check_document("source_declaration", doc, subject={"id": "M2", "names": ["Glycerin"]})["verdict"] == "NOT_SCOPED"
+
+
 def test_별칭_해소():
     """별칭·대소문자·공백이 정규 코드로 해소되는지 지킨다."""
     assert em.resolve_code("slaughter_cert") == "halal_slaughter_cert"

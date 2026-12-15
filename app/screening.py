@@ -2,6 +2,7 @@
 import json
 import logging
 import os
+from datetime import date
 from pathlib import Path
 import re
 import unicodedata
@@ -140,6 +141,7 @@ def _norm_key(s, one="i"):
 def _negation_pattern():
     """별칭에 인접한 부정만 읽는다. 병렬 목록도 접속어 바로 뒤의 별칭까지만."""
     targets = set(_HIGH1_LATIN + _HIGH1_KOREAN + _HIGH2_WORDS)
+    targets.update(("동물성", "동물", "ethanol", "에탄올"))
     for alias, it in {**_CACHE["by_alias"], **_CACHE["by_e"]}.items():
         if it.default_status == "haram" or it.severity == "high":
             key = _norm_key(alias)
@@ -162,7 +164,7 @@ def _negation_pattern():
               r"(?:함유하|포함하|들어\s*있)지\s*않(?:는다|음|는|다)|"
               r"없(?:지\s*않(?:은|다|음)|다는|음|는|다))(?!\w)")
     return re.compile(
-        r"(?<!\w)(?:(?P<narrow>non[\s-]*|[무無][\s-]*)(?P<narrow_risk>" + short + r")(?!\w)|"
+        r"(?<!\w)(?:(?P<narrow>non[\s-]*|[무無비][\s-]*)(?P<narrow_risk>" + short + r")(?!\w)|"
         r"(?P<prefix>" + prefix + r")(?P<risks>" + listed + r")|"
         r"(?P<suffix_risk>" + long + r")(?P<suffix>" + suffix + r"))")
 
@@ -197,7 +199,41 @@ def _punctuation_key(key):
     return re.sub(r"[^\w\s,;:!?().\[\]{}/·-]|_", "", key)
 
 
-def _name_keys(name):
+_NONRISK_HOMONYMS = re.compile(
+    r"\bindigo\s+carmine\b|인디고\s*카민|돼지(?:감자|호박)|(?:코|글루)카민|우지\s*녹차", re.I)
+_NON_ETHANOL_PREFIX = (
+    r"cetyl|stearyl|cetearyl|lauryl|myristyl|behenyl|oleyl|isostearyl|benzyl|phenethyl|"
+    r"isopropyl|polyvinyl|c\d+(?:-\d+)?")
+_NON_ETHANOL_ALCOHOLS = re.compile(
+    r"\b(?:" + _NON_ETHANOL_PREFIX + r")\s*(?:\(\s*)?alcohol\b\s*\)?|"
+    r"\balcohol\s*,\s*(?:" + _NON_ETHANOL_PREFIX + r")\b|"
+    r"\b(?:phenoxy|butoxy|amino)-?ethanol\b|\b(?:mono|di|tri)?ethanolamine\b", re.I)
+_ETHANOL_MODIFIER = re.compile(
+    r"(?:ethyl|denat(?:ured)?\.?|sd|grain|absolute|anhydrous|fermented|"
+    r"에틸|(?:특수)?변성|무수|발효|곡물|식용|주정|\d+(?:\.\d+)?\s*%)", re.I)
+_MODIFIED_ALCOHOL = re.compile(
+    r"(?<!\w)(?P<modifier>[\w.-]+(?:\s*%)?)\s*(?:\(\s*)?"
+    r"(?P<alcohol>alcohol\b|알(?:코올|콜)(?!\w))", re.I)
+_KOREAN_ETHANOL = re.compile(
+    r"(?<![\w-])(?:(?:무수|발효|식물성?|바이오|합성|곡물|식용|사탕수수|주정)\s*)?에탄올(?!아민)|"
+    r"(?<!\w)(?:에틸|변성|특수\s*변성|무수|발효|곡물|식용|주정|\d+(?:\.\d+)?\s*%)\s*알(?:코올|콜)(?!\w)")
+
+
+def _without_non_ethanol_alcohols(key):
+    key = _NON_ETHANOL_ALCOHOLS.sub(" ", key)
+
+    def replace(match):
+        if _ETHANOL_MODIFIER.fullmatch(match["modifier"].rstrip("-")):
+            return match[0]
+        # Mask only the alcohol suffix: animal/tallow/wine and other independent
+        # risks in the modifier must still reach their own screening rules.
+        start = match.start("alcohol") - match.start()
+        return match[0][:start] + " " * len(match["alcohol"])
+
+    return _MODIFIED_ALCOHOL.sub(replace, key)
+
+
+def _name_keys(name, *, ethanol_aliases=False):
     keys = set()
     folded = _fold_unicode(name)
     # 전체 구간이 한 글자 토큰일 때만 후보를 만든다. ABC 같은 일반 목록은 위험어가 아니다.
@@ -212,7 +248,11 @@ def _name_keys(name):
             key = _norm_key(text, one)
             # 구두점 제거로 L.A.R.D-free가 lardfree가 된 뒤에도 부정을 먼저 해석한다.
             for variant in (key, _punctuation_key(key)):
-                variant = _without_negated_risks(variant)
+                variant = _NONRISK_HOMONYMS.sub(" ", _without_negated_risks(variant))
+                if ethanol_aliases:
+                    # Disambiguate before splitting parentheses so a modifier
+                    # in 'Fatty (Alcohol)' is not lost in the standalone part.
+                    variant = _without_non_ethanol_alcohols(variant)
                 # 괄호 안팎을 개별 후보로 유지해야 '안전 성분(위험 성분)'도 놓치지 않는다.
                 for part in [variant, *re.split(r"[()\[\]{}]", variant)]:
                     keys.add(part.strip())
@@ -221,6 +261,8 @@ def _name_keys(name):
 
 
 def _contains_alias(key, alias, it):
+    if alias == "에탄올" and it.ingredient_uid == "ing.ethanol":
+        return _KOREAN_ETHANOL.search(key) is not None
     if alias not in key:
         return False  # 전체 원문 검사에서도 없는 별칭마다 경계 정규식을 돌리지 않는다.
     # 긴 고위험 별칭은 붙여 쓴 합성어(porkfat, lemakbabi)에서도 놓치지 않는다.
@@ -253,10 +295,14 @@ def _match(name, e_number, *, kma_name_only=True):
     # Benzyl Alcohol 같은 공식 목록의 정확한 물질명은 ethanol의 일반 별칭
     # 'alcohol'과 다른 성분이다. 물질 자체의 위험 별칭/E 번호는 계속 우선한다.
     specific_kma_name = _kma_identity_key(name) if kma_name_only else None
-    generic_alcohol = _CACHE["by_alias"].get("alcohol")
-    if not (specific_kma_name and generic_alcohol
-            and generic_alcohol.ingredient_uid == "ing.ethanol" and generic_alcohol.default_status == "mushbooh"):
-        generic_alcohol = None
+    ethanol_keys = _name_keys(name, ethanol_aliases=True)
+    def non_ethanol_alias(alias, it):
+        # Only disambiguate the generic ethanol aliases. Exact ontology entries,
+        # E numbers and additional source/note context retain their precedence.
+        return (kma_name_only and alias in {"alcohol", "ethanol", "ethyl alcohol", "에탄올", "에틸알코올"}
+                and it.ingredient_uid == "ing.ethanol" and it.default_status == "mushbooh"
+                and ((specific_kma_name and specific_kma_name != _kma_key(alias))
+                     or not any(_contains_alias(part, alias, it) for part in ethanol_keys)))
     # KMA와 동일한 정규화로 원래 사전 이름/별칭을 조회한다. _norm_key의
     # 숫자 치환을 거치지 않는다. 동일 CAS를 공유하는 모든 행의 이름과 CAS를 대조하며,
     # 이름 색인에서 제외된 OCR 문자열도 사전 충돌 조회에서는 빠뜨리지 않는다.
@@ -275,7 +321,7 @@ def _match(name, e_number, *, kma_name_only=True):
     for key in _name_keys(name):
         if key in _CACHE["by_alias"]:
             it = _CACHE["by_alias"][key]
-            if not (key == "alcohol" and it is generic_alcohol):
+            if not non_ethanol_alias(key, it):
                 cands.append((*_item_rank(it), 0, -len(key), it))
         # 토큰 매칭(어순·복수형 흡수)과 부분 문자열 매칭을 하나의 후보 풀로 합쳐
         # '안전측 우선'으로 고른다. 단계를 나눠 먼저 걸린 쪽을 반환하면,
@@ -284,15 +330,15 @@ def _match(name, e_number, *, kma_name_only=True):
         key_tok = _tokens(key)
         if key_tok:
             for tok, alias, it in _CACHE["alias_tok"]:
-                if tok <= key_tok:
+                if tok <= key_tok and not non_ethanol_alias(alias, it):
                     cands.append((*_item_rank(it), 1, -len(tok), it))
         # 짧은 이름(SAN·PP·LDPE 등 약어)은 부분문자열 매칭에서 제외한다.
         # 'san'이 인도네시아어 별칭 'pisang'(바나나)·'santan'(코코넛밀크) 안에 우연히 들어가
         # 플라스틱 SAN이 바나나로 판정됐다. 짧은 약어는 정확·토큰 매칭으로만 잡아야 한다.
         for alias, it in _CACHE["by_alias"].items():
-            if alias == "alcohol" and it is generic_alcohol:
+            if non_ethanol_alias(alias, it):
                 continue
-            if (len(alias) >= 4 or it.default_status == "haram") and _contains_alias(key, alias, it):
+            if (len(alias) >= 4 or it.default_status == "haram" or alias == "에탄올") and _contains_alias(key, alias, it):
                 cands.append((*_item_rank(it), 2, -len(alias), it))
     if cands:
         return min(cands, key=lambda p: p[:4])[4]
@@ -445,6 +491,9 @@ _RE_MED = re.compile(r"enzyme|microbial|fermentation|flavo[u]?r|glycerin|glycero
 
 
 _CAS_NUMBER = re.compile(r"(?<![\w.-])([1-9][0-9]{1,6}-[0-9]{2}-[0-9])(?![\w-]|\.[0-9])")
+_EXEMPT_CONTEXT = re.compile(
+    r"[%‰]|\b(?:mixture|mixed|contains?|containing|solution|diluted|purity|grade|note|"
+    r"unspecified|approx(?:imately)?|concentration|minimum|maximum)\b", re.I)
 
 
 def _valid_cas(value):
@@ -456,17 +505,174 @@ def _valid_cas(value):
 
 def _load_kma1360(path=None):
     """범주·원료 조건 설명(a/b)은 보관만 하고 화학물질(c)만 색인한다."""
-    names, cas_numbers = {}, {}
+    return _load_exempt_catalogue(path, "kma1360.json", {"c.1", "c.2"})
+
+
+def _load_kepkaban301(path=None, aliases_path=None):
+    """화학표(e-g)에 별명을 추가한다. 천연수(d.1)는 수기 별명만 허용한다."""
+    return _load_exempt_catalogue(path, "kepkaban301.json", {"e", "f", "g"},
+                                  blank_names=True, reject_context=True,
+                                  aliases_path=Path(aliases_path) if aliases_path is not None else
+                                  Path(__file__).with_name("data") / "kepkaban301_aliases.json")
+
+
+def _kepkaban301_colour_name(text):
+    # C.I. is an explicit colour-index notation, not an OCR intraword dot.
+    # Keep this exception out of the KMA1360 query/loader and other names.
+    return re.sub(r"^C\.\s?I\.?\s+(?=\d{5}\b)", "CI ",
+                  unicodedata.normalize("NFKC", text or "").strip(), flags=re.I)
+
+
+_KEPKABAN301_ALIAS_CONTEXT = re.compile(
+    r"\b(?:dan|atau|dari|serta|turunan\w*|garam\w*|and|or|derivatives?|salts?|"
+    r"esters?\s+of|sejenis|lainnya)\b", re.I)
+_KEPKABAN301_POLYMER = re.compile(r"\bpoly|(?:co|cross)?polymer", re.I)
+
+
+def _kepkaban301_alias_valid(alias, *, manual=False):
+    return (bool(alias.strip()) and (manual or (len(alias.strip()) >= 4
+            and not re.fullmatch(r"[A-Z]{1,4}", alias.strip())
+            and not _KEPKABAN301_ALIAS_CONTEXT.search(alias)))
+            and not name_exclusion_reasons(alias) and not _EXEMPT_CONTEXT.search(alias))
+
+
+def _kepkaban301_derived_aliases(row):
+    """Yield whole synonym candidates and their derivation rules; never guess a CAS."""
+    single_cas = len({cas for cas in row["cas"] if _valid_cas(cas)}) == 1
+    for field in ("name_id", "name_en"):
+        if row.get("name_index", {}).get(field, {}).get("indexable", True) is not True:
+            continue
+        original = unicodedata.normalize("NFKC", row.get(field) or "").strip()
+        parts = [(original, frozenset())]
+        if single_cas:
+            pieces = re.split(r"\s+/\s+", original)
+            if len(pieces) > 1:
+                # A lone CAS does not make polymer and small-molecule pieces synonyms.
+                polymer = bool(_KEPKABAN301_POLYMER.search(pieces[0]))
+                parts.extend((piece.strip(), frozenset({"slash"})) for piece in pieces
+                             if bool(_KEPKABAN301_POLYMER.search(piece)) == polymer)
+        for alias, rules in parts:
+            for pattern, rule in (
+                (r"^E\s?\d{3}[a-z]?\s+", "e_number"),
+                (r"\s*\((?:C\.?\s?I\.?|CI)\s*[\d ,;]+\)\s*$", "colour_number"),
+                (r"\s*\((?=[A-Za-z0-9 ]{1,9}\))(?:(?:[A-Z][a-z]?)[0-9]*\s*)+\)\s*\d?\s*$",
+                 "formula"),
+                # Only detached, single-word parentheses: keep chemical
+                # substituents such as Poly(...) and (Methylthio)Methyl intact.
+                (r"\s+\([A-Za-z]+\)\s*$", "parenthetical"),
+            ):
+                cleaned = re.sub(pattern, "", alias).strip()
+                if cleaned != alias:
+                    alias, rules = cleaned, rules | {rule}
+            if rules and _kepkaban301_alias_valid(alias):
+                yield alias, rules
+
+
+def _index_kepkaban301_aliases(names, rows, aliases_path):
+    candidates = {}
+
+    def add(alias, row):
+        candidates.setdefault(_kma_key(alias), {})[(row["section"], row["no"])] = row
+
     try:
-        rows = json.loads((Path(path) if path else Path(__file__).with_name("data") / "kma1360.json")
+        table = json.loads(aliases_path.read_text(encoding="utf-8"))
+        if isinstance(table, list):
+            manual, deny = table, []
+        elif isinstance(table, dict):
+            manual, deny = table.get("aliases", []), table.get("deny", [])
+        else:
+            raise ValueError("Expected an alias list or an aliases/deny object")
+        if not isinstance(manual, list) or not isinstance(deny, list):
+            raise ValueError("Expected alias and deny lists")
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning("Kepkaban301 aliases unavailable or invalid; keeping original indexes")
+        manual, deny = [], []
+    denied = set()
+    for entry in deny:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("alias"), str)
+                or not isinstance(entry.get("section"), str) or type(entry.get("no")) is not int
+                or not isinstance(entry.get("note"), str)):
+            logging.getLogger(__name__).warning("Ignoring malformed Kepkaban301 deny: %r", entry)
+            continue
+        identity = (entry["section"], entry["no"])
+        if identity not in rows:
+            logging.getLogger(__name__).warning(
+                "Ignoring Kepkaban301 deny %r: missing or excluded row %s No.%s", entry["alias"], *identity)
+            continue
+        denied.add((*identity, _kma_key(_kepkaban301_colour_name(entry["alias"]))))
+    for row in rows.values():
+        if row["section"] in {"e", "f", "g"}:
+            for alias, rules in _kepkaban301_derived_aliases(row):
+                if "slash" in rules and (row["section"], row["no"], _kma_key(alias)) in denied:
+                    continue
+                add(alias, row)
+    for entry in manual:
+        if (not isinstance(entry, dict) or not isinstance(entry.get("alias"), str)
+                or not isinstance(entry.get("section"), str) or type(entry.get("no")) is not int
+                or not isinstance(entry.get("note"), str)):
+            logging.getLogger(__name__).warning("Ignoring malformed Kepkaban301 alias: %r", entry)
+            continue
+        identity = (entry["section"], entry["no"])
+        row = rows.get(identity)
+        if row is None:
+            logging.getLogger(__name__).warning(
+                "Ignoring Kepkaban301 alias %r: missing or excluded row %s No.%s", entry["alias"], *identity)
+            continue
+        alias = _kepkaban301_colour_name(entry["alias"])
+        if _kepkaban301_alias_valid(alias, manual=True):
+            # The reviewed table explicitly maps colour numbers to f.3500's
+            # multi-CAS group as well as existing individual colour rows.
+            # Preserve both; name+CAS queries still intersect by row identity.
+            matches = names.setdefault(_kma_key(alias), [])
+            if not any((r["section"], r["no"]) == identity for r in matches):
+                matches.append(row)
+    for key, matches in candidates.items():
+        originals = names.get(key, [])
+        # Missing/invalid CAS cannot establish identity across distinct rows.
+        identities = {frozenset(cas for cas in row["cas"] if _valid_cas(cas))
+                      or (row["section"], row["no"])
+                      for row in [*originals, *matches.values()]}
+        if len(identities) > 1:
+            # Reject the alias contribution as a whole; original names retain
+            # exactly their previous row associations, regardless of row order.
+            continue
+        original_ids = {(row["section"], row["no"]) for row in originals}
+        names.setdefault(key, []).extend(row for identity, row in matches.items()
+                                        if identity not in original_ids)
+
+
+def _load_exempt_catalogue(path, filename, sections, *, blank_names=False, reject_context=False,
+                           aliases_path=None):
+    names, cas_numbers = {}, {}
+    alias_rows = {}
+    try:
+        rows = json.loads((Path(path) if path else Path(__file__).with_name("data") / filename)
                           .read_text(encoding="utf-8"))
+        seen = set()
         for row in rows:
             if (not isinstance(row["cas"], list) or not isinstance(row["name_id"], str)
-                    or not row["name_id"].strip() or (row.get("name_en") is not None
+                    or (not blank_names and not row["name_id"].strip()) or (row.get("name_en") is not None
                     and not isinstance(row["name_en"], str))):
-                raise ValueError("Malformed KMA ingredient")
-            if (row["section"] not in {"c.1", "c.2"} or not isinstance(row["no"], int)
+                raise ValueError("Malformed exempt ingredient")
+            manual_water = aliases_path is not None and (row["section"], row["no"]) == ("d", 1)
+            if ((row["section"] not in sections and not manual_water) or not isinstance(row["no"], int)
                     or row["no"] <= 0 or not isinstance(row["page"], int)):
+                continue
+            identity = (row["section"], row["no"])
+            if identity in seen:
+                raise ValueError("Duplicate exempt ingredient identity")
+            seen.add(identity)
+            row_names = [row.get(field) or "" for field in ("name_id", "name_en")]
+            if (not any(name.strip() for name in row_names)
+                    or (reject_context and any(
+                        _EXEMPT_CONTEXT.search(name) or "merged_chemical_names" in name_exclusion_reasons(name)
+                        for name in row_names))):
+                # The 301 list rejects the entire ambiguous row, including CAS.
+                # KMA1360 retains its historical CAS index; name guards still apply.
+                continue
+            if aliases_path is not None:
+                alias_rows[identity] = row
+            if manual_water:
                 continue
             for field in ("name_id", "name_en"):
                 metadata = row.get("name_index", {}).get(field, {})
@@ -477,12 +683,27 @@ def _load_kma1360(path=None):
                 if _valid_cas(cas):
                     cas_numbers.setdefault(cas, []).append(row)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        logging.getLogger(__name__).warning("KMA1360 catalogue unavailable or invalid; keeping candidates pending")
+        logging.getLogger(__name__).warning("%s catalogue unavailable or invalid; keeping candidates pending", filename)
         return {}, {}
+    if aliases_path is not None:
+        _index_kepkaban301_aliases(names, alias_rows, aliases_path)
     return names, cas_numbers
 
 
 _KMA1360_NAMES, _KMA1360_CAS = _load_kma1360()
+_KEPKABAN301_NAMES, _KEPKABAN301_CAS = _load_kepkaban301()
+KEPKABAN301_EFFECTIVE = date(2026, 8, 31)
+
+
+def _exempt_list_date(today=None):
+    if today is not None:
+        return today
+    override = os.environ.get("GLHAC_EXEMPT_LIST_DATE")
+    if override is None:
+        return date.today()
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", override):
+        raise ValueError("GLHAC_EXEMPT_LIST_DATE must be YYYY-MM-DD")
+    return date.fromisoformat(override)
 
 
 def _kma_query(text):
@@ -505,24 +726,49 @@ def _kma_query(text):
 
 def _match_kma1360(text):
     """이름과 CAS가 있으면 같은 행에 속해야 한다. 혼합물/주석은 매칭하지 않는다."""
+    return _match_exempt_catalogue(text, _KMA1360_NAMES, _KMA1360_CAS)
+
+
+def _match_kepkaban301(text):
+    if _EXEMPT_CONTEXT.search(unicodedata.normalize("NFKC", text or "")):
+        return []
+    return _match_exempt_catalogue(_kepkaban301_colour_name(text), _KEPKABAN301_NAMES, _KEPKABAN301_CAS)
+
+
+def _match_exempt_catalogue(text, names, cas_numbers):
     query = _kma_query(text)
     if query is None:
         return []
     key, cas = query
     if cas:
-        matches = _KMA1360_CAS.get(cas, [])
+        matches = cas_numbers.get(cas, [])
         if key:
-            named = {(row["section"], row["no"]) for row in _KMA1360_NAMES.get(key, [])}
+            named = {(row["section"], row["no"]) for row in names.get(key, [])}
             matches = [row for row in matches if (row["section"], row["no"]) in named]
     else:
-        matches = _KMA1360_NAMES.get(key, [])
+        matches = names.get(key, [])
     return list({(row["section"], row["no"]): row for row in matches}.values())
+
+
+def exempt_matches(text, today=None):
+    """날짜별 공식 면제 후보. 301을 먼저 반환하며 원본 색인은 변경하지 않는다.
+
+    today/GLHAC_EXEMPT_LIST_DATE는 기준일 자체가 아닌 조회 날짜를 대체한다.
+    목록 일치만 반환한다. 위험·사전·입력 문맥의 우선순위는 호출부에서 적용한다.
+    """
+    current = _exempt_list_date(today)
+    matches = [dict(row, source=row.get("source", "Kepkaban 301/2026"))
+               for row in _match_kepkaban301(text)]
+    if current < KEPKABAN301_EFFECTIVE:
+        matches.extend(dict(row, source="KMA 1360/2021") for row in _match_kma1360(text))
+    return matches
 
 
 def _kma_identity_key(text):
     """일반 alcohol 키워드와 구분할 수 있는 검증된 물질 전체 이름만 반환."""
     query = _kma_query(text)
-    return query[0] if query and query[0] and _match_kma1360(text) else None
+    return query[0] if query and query[0] and (
+        _match_kepkaban301(text) or _match_kma1360(text)) else None
 
 
 def _kma_related_rows(text):
@@ -531,12 +777,20 @@ def _kma_related_rows(text):
     여러 CAS가 있는 행을 통해 관계를 재귀적으로 확장하지 않는다. 이 확장은
     사전 조회에만 쓰며, 원래 입력의 이름/CAS 일치 조건을 완화하지 않는다.
     """
-    matched = _match_kma1360(text)
-    related = {(row["section"], row["no"]): row for row in matched}
+    # 폐지 목록의 물질 식별 정보도 사전 조회에는 유지한다. 면제 여부는
+    # exempt_matches에서만 날짜에 따라 결정한다.
+    matched = [dict(row, source=source) for source, matches in (
+        ("Kepkaban 301/2026", _match_kepkaban301(text)),
+        ("KMA 1360/2021", _match_kma1360(text))) for row in matches]
+    related = {(row["source"], row["section"], row["no"]): row for row in matched}
     for row in matched:
         for cas in row["cas"]:
-            for other in _KMA1360_CAS.get(cas, ()):
-                related.setdefault((other["section"], other["no"]), other)
+            # 이전 목록도 사전의 위험 별칭을 찾는 용도로만 유지한다. 이 경로는
+            # 면제를 부여하지 않으므로 전환 후에도 위험 사전 연결을 잃지 않는다.
+            for source, index in (("Kepkaban 301/2026", _KEPKABAN301_CAS),
+                                  ("KMA 1360/2021", _KMA1360_CAS)):
+                for other in index.get(cas, ()):
+                    related.setdefault((source, other["section"], other["no"]), other)
     return list(related.values())
 
 
@@ -547,18 +801,24 @@ def analyze_text_risk(text, *, kma_name_only=True):
         return "high"
     # Benzyl Alcohol 등의 정확한 물질명에 들어간 alcohol은 ethanol의 별칭이
     # 아니다. 부가 텍스트가 있거나 이름/CAS가 불일치하면 이 구분을 적용하지 않는다.
+    # A catalogue alias for the generic risk word itself cannot disambiguate it.
     specific_name = _kma_identity_key(text) if kma_name_only else None
-    if any(match.group() != "alcohol" or not specific_name
+    if any(match.group() not in {"alcohol", "ethanol"} or not specific_name or specific_name == match.group()
            for key in keys for match in _RE_MED.finditer(key)):
         return "medium"
     return "low"
 
 
 def is_kma1360(text):
-    """기존 면제어도 전체 이름 일치만 허용한다."""
-    return (not name_exclusion_reasons(text) and
-            (_kma_key(text) in {_kma_key(term) for term in KMA1360_EXEMPT}
-             or bool(_match_kma1360(text))))
+    """호환용 이름. 전환 날짜를 적용하며 기존 면제어도 전체 이름만 허용한다."""
+    return bool(exempt_matches(text)) or _legacy_exempt_term(text)
+
+
+def _legacy_exempt_term(text):
+    """기존 하드코딩 별칭이 전환 후 폐지 목록을 다시 면제하지 않도록 한다."""
+    return (not name_exclusion_reasons(text)
+            and _kma_key(text) in {_kma_key(term) for term in KMA1360_EXEMPT}
+            and (_exempt_list_date() < KEPKABAN301_EFFECTIVE or bool(_match_kepkaban301(text))))
 
 
 def v1_rule(name, source, cert_no, note="", *, kma_name_only=True):
@@ -571,8 +831,7 @@ def v1_rule(name, source, cert_no, note="", *, kma_name_only=True):
         return ("certified", "low") if cert_no else ("unknown", "high")
     if source in ("synthetic", "chemical"):
         # 새 공식 목록에 의한 승격은 screen_merged의 unmatched_default에서만 한다.
-        if (not name_exclusion_reasons(blob)
-                and _kma_key(blob) in {_kma_key(term) for term in KMA1360_EXEMPT}):
+        if _legacy_exempt_term(blob):
             return ("exempt", "low")
         r = analyze_text_risk(blob, kma_name_only=kma_name_only)
         return ("unknown", "high" if r == "high" else "medium")
@@ -589,7 +848,7 @@ def screen_merged(name, e_number=None, source=None, cert_no=None,
     onto = screen(_Shim(name, e_number, evidence_provided, source_known), kma_name_only=kma_name_only)
     cert, v1risk = v1_rule(name, source, cert_no, note, kma_name_only=kma_name_only)
     blob = " ".join([name or "", note or ""])
-    kma = _match_kma1360(name) if kma_name_only else []
+    kma = exempt_matches(name) if kma_name_only else []
     if onto.get("matched_uid"):
         out = dict(onto)
         out["decision_by"] = "ontology"
@@ -628,8 +887,9 @@ def screen_merged(name, e_number=None, source=None, cert_no=None,
     # 추정으로 지우지 않는다. 사전·v1 판정과 기존 위험도는 절대로 덮어쓰지 않는다.
     if (kma and kma_name_only
             and out["decision_by"] == "unmatched_default" and v1risk == "low"):
-        out.update(result="PASS", status="halal", required_evidence=[], decision_by="kma1360",
-                   sources=[f"KMA 1360/2021 Lampiran {row['section']} No.{row['no']}" for row in kma])
+        decision = "kepkaban301" if kma[0]["source"] != "KMA 1360/2021" else "kma1360"
+        out.update(result="PASS", status="halal", required_evidence=[], decision_by=decision,
+                   sources=[f"{row['source']} Lampiran {row['section']} No.{row['no']}" for row in kma])
         cert = "exempt"
     # 할랄 인증서 번호가 적혀 있으면 의심(mushbooh)을 할랄로 올린다.
     # 위험도(severity)는 건드리지 않는다 — 무엇을 근거로 올렸는지, 원래 얼마나 위험한
@@ -658,6 +918,13 @@ def screen_merged(name, e_number=None, source=None, cert_no=None,
     out["v1_risk"] = v1risk
     out["v1_cert"] = cert
     out["source"] = source
+    if kma_name_only and not kma:
+        retired = _match_kma1360(name)
+        if retired:
+            out["kma1360_only"] = True
+            out["sources"] = out["sources"] + [
+                f"KMA 1360/2021 Lampiran {row['section']} No.{row['no']} (Kepkaban 301/2026 미수록)"
+                for row in retired]
     return out
 
 
@@ -741,7 +1008,7 @@ def explain(name, e_number=None, source=None, cert_no=None, note="", lang="ko"):
     verdict = sc["result"]
     S, CAT, STAT, SRC, EVID, ALT = _explain_l10n(lang)
     lines = []
-    if sc.get("decision_by") == "kma1360":
+    if sc.get("decision_by") in {"kma1360", "kepkaban301"}:
         lines.extend(sc["sources"])
     elif it:
         cat = CAT.get(it.category, it.category)
@@ -771,11 +1038,14 @@ def explain(name, e_number=None, source=None, cert_no=None, note="", lang="ko"):
             lines.append(S("• 미등재 성분은 할랄로 간주하지 않습니다 — 유래·조성 확인 후 판정합니다."))
         if sc.get("v1_risk"):
             lines.append(S("• v1 위험도: ") + str(sc["v1_risk"]))
+    if sc.get("kma1360_only"):
+        lines.extend(reference for reference in sc["sources"] if reference.endswith("(Kepkaban 301/2026 미수록)"))
     return {"name": name, "verdict": verdict, "severity": sc.get("severity"),
             "matched_uid": sc.get("matched_uid"),
             "category": it.category if it else None,
-            "status": sc["status"] if sc.get("decision_by") == "kma1360" else it.default_status if it else None,
-            "sources": sc["sources"] if sc.get("decision_by") == "kma1360" else (it.sources if it else []) or [],
+            "status": sc["status"] if sc.get("decision_by") in {"kma1360", "kepkaban301"} or sc.get("kma1360_only") else it.default_status if it else None,
+            "sources": sc["sources"] if sc.get("decision_by") in {"kma1360", "kepkaban301"} or sc.get("kma1360_only") else (it.sources if it else []) or [],
+            **({"kma1360_only": True} if sc.get("kma1360_only") else {}),
             "najis": bool(it and it.najis_risk),
             "required_evidence": (it.required_evidence if it else []) or [],
             "alternatives": (it.alternatives if it else []) or [],
