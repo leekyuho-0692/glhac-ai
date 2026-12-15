@@ -82,7 +82,7 @@ def _action(action, materials, documents, tr, doc_labels):
             headers, rows = [tr["intake_mail_filename"]], [(_value(doc["filename"]),)]
     elif code == "certificate_renewal":
         reason = action.get("reason")
-        key = "intake_action_certificate_" + reason if reason in ("expired", "invalid_status") else None
+        key = "intake_action_certificate_invalid_status" if reason == "invalid_status" else None
         rows = [(_value(d.get("filename")), _value(d.get("cert_no")) or "—")
                 for d in action.get("documents", [])]
         headers = [tr["intake_mail_filename"], tr["intake_mail_certificate_number"]]
@@ -117,7 +117,9 @@ def prepare(case_id, check, tr, doc_labels, *, agency, checked_at, public_url):
     materials = check.get("materials", {})
     all_materials = materials.get("registered", []) + materials.get("needs_confirmation", [])
     doc_map = {d.get("document_id"): d for d in docs}
-    actions = check.get("actions", [])
+    # Saved receipts may predate the supplier-certificate expiry policy.
+    actions = [a for a in check.get("actions", [])
+               if not (a.get("code") == "certificate_renewal" and a.get("reason") == "expired")]
     regular = [d for d in docs if d.get("status") != "duplicate"]
     duplicates = [d for d in docs if d.get("status") == "duplicate"]
     recognized_count = sum(d.get("status") == "recognized" and not d.get("identity_check") for d in regular)

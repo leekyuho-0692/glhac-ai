@@ -53,7 +53,7 @@ def test_e1_source_problem_requires_strictly_later_replacement(client, actors, a
                 second.fields = {**second.fields, "expiry_date": "2099-12-31", "_cert_not_valid": True}
         db.commit()
         if problem.startswith("CERT_"):
-            assert problem in {r["code"] for r in _m._problem_document_reasons(second)}
+            assert (problem in {r["code"] for r in _m._problem_document_reasons(second)}) is (problem != "CERT_EXPIRED")
         elif problem not in {"rejected", "rework", "identity_check"}:
             assert pe._document_data(second, "ko")["status"] == problem
 
@@ -64,7 +64,7 @@ def test_e1_source_problem_requires_strictly_later_replacement(client, actors, a
             db.commit()
         item = current()
         assert set(item["document_ids"]) == {did1, did2}
-        assert item["status"] == expected, (problem, approved, seconds, item["status"])
+        assert item["status"] == ("submitted" if problem == "CERT_EXPIRED" else expected), (problem, approved, seconds, item["status"])
 
 
 @pytest.mark.parametrize("explicit", [False, True])

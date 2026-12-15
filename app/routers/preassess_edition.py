@@ -5,6 +5,7 @@ or certification transitions are introduced by the edition.
 """
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -18,7 +19,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import literal_column
@@ -30,6 +31,7 @@ from starlette.routing import get_route_path
 
 from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
 from .. import preassess_mail, preassess_cases, preassess_reviewer_mail, preassess_facility
+from .. import mail_features, preassess_quick_check as quick_check
 
 
 def enabled():
@@ -68,6 +70,65 @@ _FILE = re.compile(r"/documents/([^/]+)/file")
 @lru_cache(maxsize=1)
 def _dictionary():
     return json.loads((_STATIC / "i18n.json").read_text(encoding="utf-8"))
+
+
+@router.post("/quick-check")
+def submit_quick_check(body: quick_check.QuickCheckInput, request: Request,
+                       background_tasks: BackgroundTasks, db=Depends(_m.get_db)):
+    ip_hash = hashlib.sha256(mail_features._client_ip(request).encode()).hexdigest()
+    recipient = quick_check.normalized_mail_recipient(body.email)
+    email_hash = hashlib.sha256(recipient.encode()).hexdigest()
+    mail_features.rate_limit(("pe-quick-ip", ip_hash), 10)
+    mail_features.rate_limit(("pe-quick-email", email_hash), 5)
+    result = quick_check.analyze(body.ingredients)
+    try:
+        mail_delivery.settings()
+        mail_status = "queued"
+    except HTTPException:
+        mail_status = "not_configured"
+    if mail_status == "queued":
+        domain_hash = hashlib.sha256(recipient.rsplit("@", 1)[1].encode()).hexdigest()
+        try:
+            mail_features.rate_limit(("pe-quick-domain", domain_hash), 20)
+            mail_features.rate_limit(("pe-quick-global",), 60)
+        except HTTPException as exc:
+            if exc.status_code != 429:
+                raise
+            mail_status = "rate_limited"
+    record = _m.models.PreassessQuickCheck(
+        **body.model_dump(exclude={"ingredients", "consent"}), ingredients_raw=body.ingredients,
+        result=result, client_ip_hash=ip_hash, mail_status=mail_status)
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    if mail_status == "queued":
+        background_tasks.add_task(quick_check.deliver, record.id, _m.SessionLocal, _dictionary())
+    return {"id": record.id, "result": result, "mail_status": mail_status,
+            "mail_token": quick_check.mail_token(record.id)}
+
+
+@router.get("/quick-check/{request_id}/mail-status")
+def quick_check_mail_status(request_id: str, x_quick_check_token: str = Header(default=""),
+                            db=Depends(_m.get_db)):
+    if not hmac.compare_digest(x_quick_check_token.encode(), quick_check.mail_token(request_id).encode()):
+        raise HTTPException(404, {"code": "NOT_FOUND"})
+    record = db.get(_m.models.PreassessQuickCheck, request_id)
+    if not record:
+        raise HTTPException(404, {"code": "NOT_FOUND"})
+    return {"mail_status": record.mail_status}
+
+
+@router.get("/quick-checks")
+def list_quick_checks(user=Depends(_m.auth.get_current_user), db=Depends(_m.get_db)):
+    _role(user, "auditor", "admin")
+    query = db.query(_m.models.PreassessQuickCheck)
+    total = query.count()
+    records = query.order_by(_m.models.PreassessQuickCheck.created_at.desc(),
+                             _m.models.PreassessQuickCheck.id.desc()).limit(50).all()
+    return {"total": total, "items": [{"id": record.id, "company": record.company,
+            "product": record.product, "category": record.category, "category_other": record.category_other,
+            "counts": record.result["counts"], "created_at": record.created_at.isoformat() + "Z"}
+            for record in records]}
 
 
 def _ground(section, code, key, **params):
@@ -806,7 +867,7 @@ def _document_data(doc, lang, duplicate_of=None, *, company_name=None):
 
 
 def _intake_check(db, c, lang, *, sources=None):
-    """Public receipt facts only, including certificate expiry/invalidity, never halal judgments."""
+    """Public receipt facts only, including certificate invalidity, never halal judgments."""
     lang = _intake_lang(lang)
     tr = _dictionary()[lang]
     sources = sources or _intake_sources(db, c, _documents(db, c.case_id))
@@ -822,7 +883,7 @@ def _intake_check(db, c, lang, *, sources=None):
             actions.append({"code": "identity_check", "document_id": row["document_id"],
                             "text": row["identity_message"]})
     from ..cert_verify import certificate_evidence_issues
-    renewals = {"expired": [], "invalid_status": []}
+    renewals = {"invalid_status": []}
     for doc in docs:
         fields, text = doc.fields or {}, doc.text_full or doc.text_excerpt or ""
         if doc.doc_type != "halal_certificate" and not ((fields.get("_cert_not_valid") or
@@ -831,7 +892,7 @@ def _intake_check(db, c, lang, *, sources=None):
             continue
         issues = certificate_evidence_issues({"doc_type": doc.doc_type, "fields": fields,
                                              "text": text, "filename": doc.filename})
-        reason = "invalid_status" if "invalid_status" in issues else "expired" if "expired" in issues else None
+        reason = "invalid_status" if "invalid_status" in issues else None
         if reason:
             number = fields.get("cert_no")
             if not isinstance(number, str) or not number.strip():
@@ -1208,6 +1269,9 @@ def _case_data(db, c, user, *, detail=False, lang=None):
                     analysis_pending=_busy(docs), doc_request_history=_m._preassess_doc_requests(db, c.case_id),
                     draft_outdated=bool(draft and not final and preassess_cases.documents_changed(db, c, draft, docs)))
         # The checklist follows current documents; intake_check remains the draft/mail snapshot.
+        if data["intake_check"]:
+            actions = preassess_cases.receipt_actions(data["intake_check"])
+            data["intake_check"] = {**data["intake_check"], "actions": actions, "ok": not actions}
         data["facility_evidence"] = _facility_evidence(c, document_rows, lang)
         data["supplement_items"] = preassess_cases.supplement_items(db, c, draft, final, docs, lang)
         data["stage"] = ("closed" if closed else "final" if final else "analysis" if data["analysis_pending"] else

@@ -6,7 +6,10 @@
 
 import os
 import sys
+from copy import deepcopy
 from datetime import date
+
+import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 os.environ.setdefault("GLHAC_DB_URL", "sqlite:///./glhac_certverify_test.db")
@@ -101,11 +104,11 @@ def test_일치하면_VERIFIED():
 
 
 def test_유효기간이_지나면_EXPIRED():
-    """만료 인증서로는 승격하지 않되, 어느 문서와 대조됐는지는 남긴다."""
+    """만료된 공급사 인증서도 인정하고 대조 문서를 남긴다."""
     res = cv.verify("ID00410000500391022", docs=[_doc(expiry="2020-01-01")],
                     today=date(2026, 9, 28))
-    assert res["verdict"] == "EXPIRED"
-    assert cv.promotes(res) is False
+    assert res["verdict"] == "VERIFIED"
+    assert cv.promotes(res) is True
     assert res["matched_document"] is not None
 
 
@@ -148,7 +151,7 @@ def test_같은_번호의_사본도_적격한_증빙만_선택한다():
     number = valid["fields"]["cert_no"]
     today = date(2026, 9, 28)
     blocked = [expired, warned, draft]
-    assert cv.verify(number, blocked, today=today)["verdict"] == "EXPIRED"
+    assert cv.verify(number, blocked, today=today)["verdict"] == "VERIFIED"
     result = cv.verify(number, blocked + [valid], today=today)
     assert cv.promotes(result)
     assert result["matched_document"] is valid
@@ -234,3 +237,96 @@ def test_format_모드는_형식불량만_차단한다():
     assert result["cert_promoted"] is True
     assert result["status"] == "halal"
     assert result["cert_verification"]["verdict"] == "UNVERIFIED_NO_DOCUMENT"
+
+
+@pytest.mark.parametrize("verdict", ["warn", "fail"])
+@pytest.mark.parametrize("location", ["field_issues", "advisory"])
+def test_expiry_only_issues_require_completed_llm_verification(verdict, location):
+    doc = _doc(expiry="2000-01-01")
+    original = {"verdict": verdict, "source": "llm", "doc_type_ok": True,
+                location: [{"field": "expiry_date", "code": "ungrounded_value"}]}
+    doc["fields"]["_verify"] = deepcopy(original)
+    projected = cv.evidence_verification(doc)
+    assert projected["verdict"] == "ok" and projected[location] == []
+    assert cv.verify(doc["fields"]["cert_no"], [doc])["verdict"] == "VERIFIED"
+    assert doc["fields"]["_verify"] == original
+
+
+@pytest.mark.parametrize("verification", [
+    {"verdict": "unknown", "source": "rule", "doc_type_ok": None},
+    {"verdict": "fail", "source": "rule", "doc_type_ok": None},
+    {"verdict": "fail", "source": "rule", "doc_type_ok": True},
+    {"verdict": "warn", "doc_type_ok": True},
+    {"verdict": "unknown", "source": "llm", "doc_type_ok": True},
+    {"verdict": "fail", "source": "llm", "doc_type_ok": None},
+    {"verdict": "fail", "source": "llm", "doc_type_ok": False},
+    {"verdict": "warn", "source": "llm", "doc_type_ok": 1},
+    {"verdict": "warn", "source": "llm", "doc_type_ok": "true"},
+    {"verdict": "fail", "source": "llm", "doc_type_ok": True, "llm_error": "TIMEOUT"},
+    {"verdict": "fail", "source": "llm", "doc_type_ok": True,
+     "field_issues": [{"field": "cert_no", "code": "identifier_mismatch"}]},
+    {"verdict": "fail", "source": "llm", "doc_type_ok": True,
+     "advisory": [{"field": "document", "issue": "Other document failure"}]},
+    {"verdict": "fail", "source": "llm", "doc_type_ok": True, "advisory": "Other document failure"},
+])
+@pytest.mark.parametrize("location", ["field_issues", "advisory"])
+def test_expiry_removal_preserves_unknown_and_other_failed_verdicts(verification, location):
+    doc = _doc()
+    original = deepcopy(verification)
+    # Keep a string advisory intact and add the expiry issue in field_issues.
+    if isinstance(original.get(location), str):
+        location = "field_issues"
+    original[location] = [*(original.get(location) or []), {"field": "expiry_date", "code": "ungrounded_value"}]
+    doc["fields"]["_verify"] = deepcopy(original)
+    projected = cv.evidence_verification(doc)
+    assert projected["verdict"] == original["verdict"]
+    assert all(issue.get("field") != "expiry_date" for issue in projected[location])
+    assert "verification" in cv.certificate_evidence_issues(doc)
+    assert not cv.promotes(cv.verify(doc["fields"]["cert_no"], [doc]))
+    assert doc["fields"]["_verify"] == original
+
+
+@pytest.mark.parametrize("exhausted_budget", [False, True])
+@pytest.mark.parametrize("false_expiry", [False, True])
+def test_gemini_rule_only_or_budget_exhausted_certificate_cannot_be_verified(monkeypatch, exhausted_budget, false_expiry):
+    from app import intake
+    monkeypatch.setattr(intake.ai_local, "provider", lambda: "none")
+    doc = _doc()
+    doc["filename"] = "supplier.pdf"
+    if false_expiry:
+        doc["fields"]["expiry_date"] = "2099-12-31"  # Absent from the real certificate text.
+    if exhausted_budget:
+        doc["fields"]["_ai_budget"] = {"limit": 1, "used": 1}
+        monkeypatch.setattr(intake.ai_local, "llm_json", lambda *a, **kw: pytest.fail("Budget exhausted"))
+    verification = intake.verify_extraction("halal_certificate", doc["filename"], doc["text"], doc["fields"])
+    assert verification["source"] == "rule" and verification["doc_type_ok"] is None
+    assert not verification.get("llm_error")
+    assert verification["verdict"] == ("fail" if false_expiry else "warn" if exhausted_budget else "unknown")
+    if false_expiry:
+        assert {issue["field"] for issue in verification["field_issues"]} == {"expiry_date"}
+    doc["fields"]["_verify"] = verification
+    assert cv.evidence_verification(doc)["verdict"] == verification["verdict"]
+    assert "verification" in cv.certificate_evidence_issues(doc)
+    assert cv.verify(doc["fields"]["cert_no"], [doc])["verdict"] == "UNVERIFIED_NO_DOCUMENT"
+
+
+def test_real_llm_expiry_only_projection_remains_eligible(monkeypatch):
+    from app import intake
+    monkeypatch.setattr(intake.ai_local, "provider", lambda: "openai")
+    monkeypatch.setattr(intake.ai_local, "llm_json", lambda *a, **kw: {
+        "verdict": "ok", "doc_type_ok": True, "field_issues": [], "summary": "Verified"})
+    doc = _doc()
+    doc["fields"]["expiry_date"] = "2000-01-01"
+    verification = intake.verify_extraction("halal_certificate", "supplier.pdf", doc["text"], doc["fields"])
+    assert verification["verdict"] == "fail" and verification["source"] == "llm"
+    assert {issue["field"] for issue in verification["field_issues"]} == {"expiry_date"}
+    doc["fields"]["_verify"] = verification
+    assert cv.evidence_verification(doc)["verdict"] == "ok"
+    assert cv.verify(doc["fields"]["cert_no"], [doc])["verdict"] == "VERIFIED"
+
+
+def test_non_supplier_expiry_verification_is_not_rewritten():
+    doc = {"doc_type": "quality_cert", "fields": {"_verify": {
+        "verdict": "fail", "source": "llm", "doc_type_ok": True,
+        "field_issues": [{"field": "expiry_date", "issue": "Expired"}]}}}
+    assert cv.evidence_verification(doc) is doc["fields"]["_verify"]

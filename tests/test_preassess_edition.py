@@ -2539,8 +2539,9 @@ def test_legacy_notification_worker_and_problem_queue_are_disabled_only_in_editi
                                               param_key="ethanol_pct", value=1.0, verdict="fail"))
         db.commit()
         measurements = db.query(models.MaterialMeasurement).filter_by(case_id=cid).all()
-        expected_reason = "QUANT_REVIEW" if reason == "QUANT_FAIL" else reason
+        expected_reason = "QUANT_REVIEW" if reason == "QUANT_FAIL" else "VERIFY_WARN" if reason == "CERT_EXPIRED" else reason
         assert expected_reason in {r["code"] for r in m._problem_document_reasons(doc, measurements)}
+        assert "CERT_EXPIRED" not in {r["code"] for r in m._problem_document_reasons(doc, measurements)}
     starts = []
     class Thread:
         def __init__(self, *, target, daemon): self.target = target
@@ -2558,6 +2559,8 @@ def test_legacy_notification_worker_and_problem_queue_are_disabled_only_in_editi
         notices = db.query(models.Notification).filter_by(case_id=cid, event_type="problem.documents", role="applicant").all()
         if edition_on:
             assert queued == 0 and notices == []
+        elif reason == "CERT_EXPIRED":
+            assert notices == []  # A missing identifier remains a staff warning; expiry is not an applicant action.
         else:
             assert queued >= 1 and len(notices) == 1 and "email" in notices[0].channels
 

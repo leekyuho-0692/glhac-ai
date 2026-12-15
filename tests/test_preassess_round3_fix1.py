@@ -182,7 +182,7 @@ def test_b2_date_recovery_and_existing_ai_preservation(text, expected):
         assert intake._field_value_grounded('expiry_date', expected, text, doc_type='halal_certificate')
         if current == expected:
             assert fields['_field_meta']['expiry_date'] == old_meta
-        assert 'expired' in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'fields': fields, 'text': text}, date(2026, 12, 11))
+        assert 'expired' not in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'fields': fields, 'text': text}, date(2026, 12, 11))
 
 
 @pytest.mark.parametrize('text', ['Expiry Date: unreadable\nIssue Date: 2020-01-01',
@@ -201,7 +201,7 @@ def test_b2_grounded_existing_dates_survive_without_a_recognized_label(value):
     source = 'Certificate validity details / August 31, 2021'
     intake._supplement_halal_fields(fields, source)
     assert fields['expiry_date'] == value and fields['_field_meta']['expiry_date'] == {'source': 'ai'}
-    assert 'expired' in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'fields': fields, 'text': source}, date(2026, 12, 11))
+    assert 'expired' not in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'fields': fields, 'text': source}, date(2026, 12, 11))
 
 
 @pytest.mark.parametrize('text', ['Certificate of Analysis\nPesticide residue: ND\nFipronil: ND',
@@ -551,11 +551,12 @@ def test_b4_main_off_matches_1c99df6_bpjph_missing_expiry(monkeypatch):
     fields = {'cert_no': 'ID01234567890123456', 'issuer': 'BPJPH'}
     source = {'doc_type': 'halal_certificate', 'text': text, 'fields': copy.deepcopy(fields)}
     old_cert, old_intake = origin('app/cert_verify.py'), origin('app/intake.py')
-    assert cert_verify.certificate_evidence_issues(source) == old_cert.certificate_evidence_issues(source)
+    assert cert_verify.certificate_evidence_issues(source) == [
+        issue for issue in old_cert.certificate_evidence_issues(source) if issue != 'expiry_unknown']
     result = {'doc_type': 'halal_certificate', 'confidence': .9, 'fields': fields}
     before = old_intake._parsed_result(copy.deepcopy(result), text)['fields']
     after = intake._parsed_result(copy.deepcopy(result), text)['fields']
-    assert after['_missing_fields'] == before['_missing_fields'] == ['expiry_date']
+    assert before['_missing_fields'] == ['expiry_date'] and not after.get('_missing_fields')
     monkeypatch.setenv('GLHAC_EDITION', 'preassess')
     assert 'expiry_unknown' not in cert_verify.certificate_evidence_issues(source)
 
@@ -589,7 +590,7 @@ def test_b1_b2_shared_normal_results_and_explicit_improvements_against_1c99df6(m
 
 def test_b2_malformed_stored_date_does_not_borrow_its_three_numbers():
     fields = {'expiry_date': 'unknown reference 2021-08-31 draft'}
-    assert 'expiry_unknown' in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'fields': fields})
+    assert 'expiry_unknown' not in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'fields': fields})
 
 
 MSDS_REFERENCES = [

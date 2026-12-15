@@ -1401,12 +1401,9 @@ def _parsed_result(result, text):
             fields.update(evidence)
         if doc_type == "halal_certificate":
             _reject_wrong_expiry(fields, text)
-        required = ("cert_no", "expiry_date", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
-        if (os.environ.get("GLHAC_EDITION") == "preassess" and
-                doc_type == "halal_certificate" and bpjph_no_expiry_format(text, fields)):
-            required = ("cert_no", "issuer")
+        required = ("cert_no", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
         missing = [key for key in required if not isinstance(fields.get(key), str) or not fields[key].strip()]
-        if doc_type == "halal_certificate" and os.environ.get("GLHAC_EDITION") == "preassess":
+        if doc_type == "halal_certificate":
             fields.pop("_missing_fields", None)
         if missing:
             fields["_missing_fields"] = missing

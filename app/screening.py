@@ -93,10 +93,12 @@ _HIGH1_LATIN = (
     "pancetta|chorizo|blood|darah|carrion|bangkai|human|placenta|khamr|wine|beer|rum|"
     "rhum|mirin|ang ciu|sake|champagne|tuak|brem|vodka|whisky|whiskey|brandy|liquor"
 ).split("|")
-_HIGH1_KOREAN = "돼지|돈육|돈지|라드|맛술|미림|청주|주정".split("|")
+_HIGH1_KOREAN = "돼지|돈육|돈지|라드|맛술|미림|청주|주정|베이컨|포크|돈까스|돈가스".split("|")
 _HIGH2_WORDS = (
     "animal|hewani|beef|bovine|cow|chicken|poultry|meat|fat|gelatin|collagen|rennet|tallow|bone|skin"
 ).split("|")
+_HIGH2_KOREAN = "비프|치킨|햄|소시지|육포|미트볼|햄버거".split("|")
+_KOREAN_RISK_STEMS = frozenset(_HIGH1_KOREAN + _HIGH2_KOREAN)
 
 
 def _item_rank(it):
@@ -146,7 +148,7 @@ def _norm_key(s, one="i"):
 
 def _negation_pattern():
     """별칭에 인접한 부정만 읽는다. 병렬 목록도 접속어 바로 뒤의 별칭까지만."""
-    targets = set(_HIGH1_LATIN + _HIGH1_KOREAN + _HIGH2_WORDS)
+    targets = set(_HIGH1_LATIN + _HIGH1_KOREAN + _HIGH2_WORDS + _HIGH2_KOREAN)
     targets.update(("동물성", "동물", "ethanol", "에탄올"))
     for alias, it in {**_CACHE["by_alias"], **_CACHE["by_e"]}.items():
         if it.default_status == "haram" or it.severity == "high":
@@ -244,7 +246,9 @@ def _punctuation_key(key):
 
 
 _NONRISK_HOMONYMS = re.compile(
-    r"\bindigo\s+carmine\b|인디고\s*카민|돼지(?:감자|호박)|(?:코|글루)카민|우지\s*녹차", re.I)
+    r"\bindigo\s+carmine\b|인디고\s*카민|돼지(?:감자|호박)|(?:코|글루)카민|우지\s*녹차|"
+    r"그라햄|그래햄|햄프|소시지나무|아포크린|포크\s*레인|포크베리|포크위드|리포크림|"
+    r"비프로폴리스|비프로스트|비프리|치킨무(?=$|[\s,;()/]|절임|피클|즙|국|우|액|채)", re.I)
 _NON_ETHANOL_PREFIX = (
     r"cetyl|stearyl|cetearyl|lauryl|myristyl|behenyl|oleyl|isostearyl|benzyl|phenethyl|"
     r"isopropyl|polyvinyl|c\d+(?:-\d+)?")
@@ -309,6 +313,10 @@ def _contains_alias(key, alias, it):
         return _KOREAN_ETHANOL.search(key) is not None
     if alias not in key:
         return False  # 전체 원문 검사에서도 없는 별칭마다 경계 정규식을 돌리지 않는다.
+    # 한국어 위험 어간은 복합어·함량 숫자에 붙어도 놓치지 않는다.
+    # 오탐은 _name_keys의 명시적 동음이의어 목록으로만 제외한다.
+    if alias in _KOREAN_RISK_STEMS:
+        return True
     # 긴 고위험 별칭은 붙여 쓴 합성어(porkfat, lemakbabi)에서도 놓치지 않는다.
     if len(alias) >= 4 and (it.default_status == "haram" or it.severity == "high"):
         for match in re.finditer(re.escape(alias), key):
@@ -382,7 +390,8 @@ def _match(name, e_number, *, kma_name_only=True):
         for alias, it in _CACHE["by_alias"].items():
             if non_ethanol_alias(alias, it):
                 continue
-            if (len(alias) >= 4 or it.default_status == "haram" or alias == "에탄올") and _contains_alias(key, alias, it):
+            if (len(alias) >= 4 or it.default_status == "haram" or alias == "에탄올"
+                    or alias in _KOREAN_RISK_STEMS) and _contains_alias(key, alias, it):
                 cands.append((*_item_rank(it), 2, -len(alias), it))
     if cands:
         return min(cands, key=lambda p: p[:4])[4]
@@ -529,8 +538,8 @@ KMA1360_EXEMPT = {
 }
 _RE_HIGH1 = re.compile(
     r"\b(?:" + "|".join(re.escape(t).replace(r"\ ", r"\s*") for t in _HIGH1_LATIN)
-    + r")\b|" + "|".join(_HIGH1_KOREAN))
-_RE_HIGH2 = re.compile("|".join(_HIGH2_WORDS))
+    + r")\b|" + "|".join(re.escape(t) for t in _HIGH1_KOREAN))
+_RE_HIGH2 = re.compile("|".join(re.escape(t) for t in _HIGH2_WORDS + _HIGH2_KOREAN))
 # Mask only known harmless substrings for HIGH2, retaining plural/compound risks.
 # The 301/1360 audit includes phosphate spellings fosfat/posfat and the OCR forms
 # "Metaf osfat" / "Bulfate". Never mask a whole token or the original HIGH1 input.

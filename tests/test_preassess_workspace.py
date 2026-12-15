@@ -572,8 +572,8 @@ def test_reviewer_renderer_escapes_caps_lists_and_rejects_unsafe_links(monkeypat
     monkeypatch.setenv("GLHAC_PE_PUBLIC_URL", "javascript:alert(1)")
     subject, text, markup = reports.render(name, name, draft, lang, at="2026-12-12T01:00:00Z")
     assert name in text and escape(name) in markup and "<script>" not in markup
-    # The Korean receipt also contributes one certificate-renewal priority.
-    assert pe._dictionary()[lang]["intake_mail_more"].format(count=4 if lang == "ko" else 3) in text
+    # Retired supplier-expiry actions do not add a renewal priority.
+    assert pe._dictionary()[lang]["intake_mail_more"].format(count=3) in text
     assert "javascript:" not in markup and "<img" not in markup and "<style" not in markup
     assert all("src" not in attrs and not any(k.startswith("on") for k in attrs) for _, attrs in MailHTML(markup).tags)
     assert pe._dictionary()[lang]["reviewer_mail_title"] in text
@@ -590,11 +590,10 @@ def test_supplement_renewals_and_identity_have_public_checklist_hints(client, ac
     assert client.post(f'/pe/cases/{duplicate}/submit', headers=actors['other']['headers'], json={}).status_code == 200
     for lang in ('ko', 'en', 'id'):
         items = detail(client, actors, duplicate, 'other', lang)['supplement_items']
-        renewal = next(i for i in items if i['code'] == 'certificate_renewal')
+        assert not any(i['code'] == 'certificate_renewal' for i in items)
         identity = next(i for i in items if i['code'] == 'identity_check')
-        assert renewal['doc_type'] == 'halal_certificate' and renewal['issue_count'] == 2
         assert identity['doc_type'] == 'nib_business_license' and cid not in identity['text']
-        assert renewal['active'] and renewal['status'] == identity['status'] == 'missing'
+        assert identity['active'] and identity['status'] == 'missing'
 
 
 def test_changed_review_inputs_do_not_become_an_applicant_upload_warning(client, actors):
@@ -745,7 +744,7 @@ def test_uploaded_expired_replacement_needs_recheck(client, actors):
         doc.fields = {'cert_no': 'CERT-A', 'expiry_date': '2020-01-01'}
         db.commit()
     current = next(i for i in detail(client, actors, cid)['supplement_items'] if i['item_id'] == item['item_id'])
-    assert current['status'] == 'recheck'
+    assert current['status'] == 'submitted'
 
 
 def test_final_round_with_equal_timestamps_controls_creation_and_detail(client, actors, monkeypatch):

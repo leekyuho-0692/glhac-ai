@@ -131,12 +131,9 @@ def test_intake_renewal_and_material_evidence_are_isolated(client, actors):
         db.commit()
     submit(client, actors, cid)
     rows = [r for r in detail(client, actors, cid)["supplement_items"] if r["doc_type"] == "halal_certificate"]
-    renewal = next(r for r in rows if r["code"] == "certificate_renewal")
+    assert not any(r["code"] == "certificate_renewal" for r in rows)
     material = next(r for r in rows if r["code"] == "material_evidence")
-    response, _ = upload(client, actors, cid, renewal)
-    current = {r["item_id"]: r for r in detail(client, actors, cid)["supplement_items"]}
-    assert current[renewal["item_id"]]["document_ids"] == [response.json()["document_id"]]
-    assert current[material["item_id"]]["status"] == "missing"
+    assert material["status"] == "missing" and material["document_ids"] == []
 
 
 def test_item_uses_every_uploaded_file_status(client, actors):

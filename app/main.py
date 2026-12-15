@@ -333,7 +333,7 @@ async def _observability_mw(request: Request, call_next):
 _RL_WRITE_WINDOW = 60
 _RL_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _RL_WRITE_HITS = {}   # actor_key -> [timestamps] (인메모리·단일프로세스)
-_RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract"}
+_RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract", "/pe/quick-check"}
 
 # JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 고정 20MB 원본의
 # base64 팽창과 JSON/data-URL 여유를 허용하고, 일반 공개 인증 요청은 64KiB로 제한한다.
@@ -350,7 +350,7 @@ class _PublicBodyLimitMiddleware:
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "").rstrip("/")
         if (scope["type"] != "http" or scope.get("method") not in _RL_WRITE_METHODS
-                or not path.startswith("/auth/")):
+                or not (path.startswith("/auth/") or (scope.get("method") == "POST" and path == "/pe/quick-check"))):
             return await self.app(scope, receive, send)
         limit = _PUBLIC_UPLOAD_BODY_MAX_BYTES if path in _PUBLIC_UPLOAD_PATHS else _PUBLIC_BODY_MAX_BYTES
 
@@ -2076,7 +2076,7 @@ _problem_doc_notify_lock = threading.Lock()
 
 
 def _problem_document_reasons(document, measurements=()):
-    """저장 문서·출처 측정값·현재 유효기간 → 안내 사유. DB/LLM 호출이나 입력 변경 없음."""
+    """저장 문서·출처 측정값 → 안내 사유. 공급사 인증서 만료일은 참고값."""
     fields = document.fields or {}
     reasons = []
     error = fields.get("_ocr_error")
@@ -2089,22 +2089,25 @@ def _problem_document_reasons(document, measurements=()):
         primary = "LOW_CONFIDENCE"
     if primary:
         reasons.append({"code": primary, "params": {}})
-    if fields.get("_missing_fields"):
-        reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(fields["_missing_fields"])}})
-    from .cert_verify import certificate_evidence_issues
+    supplier_certificate = getattr(document, "doc_type", None) == "halal_certificate"
+    missing = [key for key in (fields.get("_missing_fields") or []) if not (supplier_certificate and key == "expiry_date")]
+    if missing:
+        reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(missing)}})
+    from .cert_verify import certificate_evidence_issues, evidence_verification
     cert_issues = certificate_evidence_issues({"fields": fields, "text": text,
         "filename": getattr(document, "filename", ""), "doc_type": getattr(document, "doc_type", None)})
     if "invalid_status" in cert_issues:
         reasons.append({"code": "CERT_NOT_VALID", "params": {}})
-    for issue, code in (("expired", "CERT_EXPIRED"), ("expiry_unknown", "CERT_EXPIRY_UNKNOWN")):
-        if issue in cert_issues:
-            reasons.append({"code": code, "params": {}})
+    if not supplier_certificate:
+        for issue, code in (("expired", "CERT_EXPIRED"), ("expiry_unknown", "CERT_EXPIRY_UNKNOWN")):
+            if issue in cert_issues:
+                reasons.append({"code": code, "params": {}})
     if "identifier" in cert_issues:
         reasons.append({"code": "VERIFY_WARN", "params": {"fields": "cert_no"}})
     if fields.get("_scope_pending"):
         reasons.append({"code": "VERIFY_WARN", "params": {"fields": "material_names / product_names (scope pending)"}})
     # 추출/AI 입력 상한은 시스템 제약이다. 업체 보완 요청 사유로 쓰지 않는다.
-    verify = fields.get("_verify") or {}
+    verify = evidence_verification({"fields": fields, "doc_type": getattr(document, "doc_type", None)})
     if verify.get("llm_error"):
         reasons.append({"code": "VERIFY_ERROR", "params": {}})
     issues = [x for x in (verify.get("field_issues") or []) if isinstance(x, dict)

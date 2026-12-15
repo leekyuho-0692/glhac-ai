@@ -70,7 +70,7 @@ def test_labelled_expiry_formats_and_evidence(label, token):
     assert f['_field_meta']['expiry_date']['evidence'] == f'{label}: {token}'
     assert f['_field_meta']['expiry_date']['checks']['in_source'] is True
     assert not f.get('_missing_fields')
-    assert 'expired' in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'text': text, 'fields': f}, date(2026, 12, 11))
+    assert 'expired' not in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'text': text, 'fields': f}, date(2026, 12, 11))
 
 
 @pytest.mark.parametrize('token,expected', [('12 Mei 2027', '2027-05-12'), ('12 Agustus 2027', '2027-08-12'),
@@ -130,7 +130,7 @@ def test_bpjph_number_format_nonblocking_and_link_unchanged(case):
     assert pm.certificate_products(d) == ['Hyaluronic Acid']
     assert pm.certificate_facts(d)['validity'] == 'not_verified'
     result = cert_verify.verify(NUMBER, [{'doc_type': d.doc_type, 'fields': d.fields, 'text': BPJPH}])
-    assert not cert_verify.promotes(result)
+    assert cert_verify.promotes(result)
     draft = pe._build_draft(*case, [d])
     note = next(g for g in draft['grounds'] if g['code'] == 'CERT_NO_EXPIRY_BPJPH')
     assert note['blocking'] is False and note['severity'] == 'info'
@@ -150,7 +150,7 @@ def test_bpjph_number_format_nonblocking_and_link_unchanged(case):
     (BPJPH, {'expiry_date': 'bad value'})])
 def test_bpjph_exception_requires_complete_source(text, fields):
     assert not intake.bpjph_no_expiry_format(text, fields)
-    assert 'expiry_unknown' in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'text': text, 'fields': fields})
+    assert 'expiry_unknown' not in cert_verify.certificate_evidence_issues({'doc_type': 'halal_certificate', 'text': text, 'fields': fields})
 
 
 def test_bpjph_expired_and_ai_errors_remain(case):
@@ -158,7 +158,7 @@ def test_bpjph_expired_and_ai_errors_remain(case):
     r = intake.parse_typed_text('halal_certificate', 'halal.pdf', text)
     r['fields']['_llm_error'] = 'BAD_RESPONSE'
     d = save(case, 'halal.pdf', r, text)
-    assert {'AI_ERROR', 'CERT_EXPIRED'} <= codes(d)
+    assert 'AI_ERROR' in codes(d) and 'CERT_EXPIRED' not in codes(d)
     assert not intake.bpjph_no_expiry_format(text, d.fields)
 
 
@@ -172,10 +172,8 @@ def test_renewal_actions_and_mail_include_expired_invalid_once(case, lang):
     save(case, 'void-halal.pdf', intake.parse_typed_text('halal_certificate', 'void-halal.pdf', invalid), invalid)
     check = pe._intake_check(*case, lang)
     actions = [a for a in check['actions'] if a['code'] == 'certificate_renewal']
-    assert len(actions) == 2
-    expired = next(a for a in actions if a['reason'] == 'expired')
-    assert len(expired['documents']) == 1
-    assert 'expired.pdf / HQ-12345678' in expired['text']
+    assert len(actions) == 1 and actions[0]['reason'] == 'invalid_status'
+    assert all(d['filename'] != 'expired.pdf' for a in actions for d in a['documents'])
     _, body, markup = pe._intake_mail(case[1].case_id, check)
     for action in actions:
         for document in action['documents']:

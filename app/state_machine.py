@@ -242,7 +242,7 @@ def superseding_evidence(db, document, all_docs=None):
 
 
 def approved_material_evidence(db, material, today=None):
-    """발급 요청/승인 공통: 현 원료·최신 문서·현재 유효기간으로 승인 증빙을 재검증."""
+    """현 원료·최신 문서·승인 범위로 증빙을 재검증. 공급사 만료일은 참고값."""
     from .models import DocumentAsset, MaterialEvidenceLink, CertificateScopeItem, normalize_material_name
     from .cert_verify import certificate_evidence_issues
     import re

@@ -44,6 +44,12 @@ def active(c, events):
     return not final or (final.payload or {}).get("verdict") not in ("ready", "reject")
 
 
+def receipt_actions(check):
+    """Old supplier expiry requests are no longer active; retain other actions."""
+    return [action for action in check.get("actions", [])
+            if not (action.get("code") == "certificate_renewal" and action.get("reason") == "expired")]
+
+
 def priority_rows(draft):
     codes = {"HALAL_MEASUREMENT_SUSPECTED_FAIL", "MATERIAL_BLOCKED", "OWNERSHIP_MISMATCH",
              "CERT_EXPIRED", "CERT_NOT_VALID", "CERT_INVALID", "UNRECOGNIZED_DOCUMENT",
@@ -51,9 +57,9 @@ def priority_rows(draft):
     rows = [g for g in draft.get("grounds", []) if g.get("code") in codes or
             g.get("priority") == "high" or (g.get("section") == "documents" and g.get("blocking") is not False
                 and g.get("code") not in ("DOCUMENTS_ANALYZED", "BUSINESS_REGISTRATION_MISSING"))]
-    # Expiry/invalidity can be detected by the receipt even without a verify event.
+    # Invalidity can be detected by the receipt even without a verify event.
     seen = {r.get("document_id") for r in rows}
-    for action in (draft.get("intake_checks", {}).get("ko") or {}).get("actions", []):
+    for action in receipt_actions(draft.get("intake_checks", {}).get("ko") or {}):
         if action.get("code") == "certificate_renewal":
             for doc in action.get("documents", []):
                 if doc.get("document_id") not in seen:
@@ -68,7 +74,7 @@ def priority_rows(draft):
 def draft_summary(draft):
     check = next(iter(draft.get("intake_checks", {}).values()), {})
     return {"recommendation": draft.get("recommendation"), "missing_required_count": len(check.get("missing", [])),
-            "applicant_action_count": len(check.get("actions", [])), "priority_count": len(priority_rows(draft))}
+            "applicant_action_count": len(receipt_actions(check)), "priority_count": len(priority_rows(draft))}
 
 
 def duplicate_map(db, cases, assignments=None, user=None):
@@ -157,6 +163,9 @@ def list_items(db, cases, user):
                 "recommendation": None, "missing_required_count": len(set(pe._required_doc_types(c)) - uploaded),
                 "applicant_action_count": 0, "priority_count": 0}
             summary = dict(summary)
+            if draft and any(len(receipt_actions(check)) != len(check.get("actions", []))
+                             for check in (draft.payload or {}).get("intake_checks", {}).values()):
+                summary = draft_summary(draft.payload or {})
             request = pending_doc_request(events, draft)
             if item["active"] and request:
                 summary["applicant_action_count"] += len((request.payload or {}).get("items", []))
@@ -257,7 +266,7 @@ def supplement_items(db, c, draft, final, docs, lang):
     events = event_groups(db, [c.case_id])[c.case_id]
     submitted = {row["item_id"]: row for row in (draft.payload or {}).get("supplement_submissions", [])} if draft else {}
     items = {key: {**row, "active": False} for key, row in submitted.items()}
-    for action in check.get("actions", []):
+    for action in receipt_actions(check):
         item_id = action_id(action)
         doc = by_doc.get(action.get("document_id"))
         kind = action.get("doc_type") or (doc.doc_type if doc else None)

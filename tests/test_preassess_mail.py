@@ -65,9 +65,11 @@ def test_localized_structure_and_escaped_public_values(monkeypatch, lang):
     for value in (check["company"]["filled"][0]["value"], check["documents"][0]["filename"],
                   check["materials"]["registered"][0]["certificate_numbers"][0],
                   *[check["materials"]["needs_confirmation"][0][k] for k in ("name", "manufacturer", "supplier")],
-                  *check["actions"][4]["documents"][0].values(), 'Agency <script> & "Name"', 'CASE<&"01>'):
+                  'Agency <script> & "Name"', 'CASE<&"01>'):
         assert value in text
         assert escape(value, quote=True) in markup
+    for value in check["actions"][4]["documents"][0].values():
+        assert value not in text and escape(value, quote=True) not in markup
     assert "<script>" not in markup and "<b>" not in markup
     for key in ("title", "summary", "actions", "documents", "materials", "next", "disclaimer", "automated"):
         assert tr["intake_mail_" + key] in text

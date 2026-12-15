@@ -3,7 +3,8 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const state = {token: sessionStorage.getItem('pe.token'), user: null, dictionary: {}, config: {},
-    lang: localStorage.getItem('pe.lang'), signup: false, cases: [], selected: null, filter: '',
+    lang: localStorage.getItem('pe.lang'), signup: false, auth: false, quickCheck: null, quickConsent: false,
+    quickChecks: {total: 0, items: []}, cases: [], selected: null, filter: '',
     uploads: [], uploadTask: null, submitting: false, controller: new AbortController(), editor: null,
     loading: false, documentFilter: 'all', documentGroups: {}, intakeExpanded: false, search: '', sort: 'updated'};
   const uploadMaxMb = () => {
@@ -87,12 +88,12 @@
   const json = async (...args) => (await api(...args)).json();
   function setSession(data) {
     state.token = data.token; sessionStorage.setItem('pe.token', data.token);
-    state.user = data; state.selected = null; state.uploads = []; state.signup = false;
+    state.user = data; state.selected = null; state.uploads = []; state.signup = false; state.auth = false;
     state.controller = new AbortController();
   }
   async function logout() {
     await api('/auth/logout', 'POST'); state.controller.abort();
-    state.user = null; state.token = null; state.selected = null; state.editor = null;
+    state.user = null; state.token = null; state.selected = null; state.editor = null; state.auth = false;
     state.uploads = []; sessionStorage.removeItem('pe.token');
     state.controller = new AbortController(); message(''); render();
   }
@@ -137,6 +138,7 @@
     }
     const submit = el('button', t(state.signup ? 'signup' : 'login'), 'primary'); submit.type = 'submit';
     form.append(submit, button(state.signup ? 'back_login' : 'signup', () => {state.signup = !state.signup; render();}));
+    form.append(button('qc_back', () => {state.auth = false; state.signup = false; message(''); render();}));
     form.addEventListener('submit', async event => {
       event.preventDefault(); submit.disabled = true; message('');
       try {
@@ -149,12 +151,15 @@
     $('main').append(form);
   }
   async function loadList() {
-    state.cases = (await json('/pe/cases')).items;
+    const [cases, requests] = await Promise.all([json('/pe/cases'),
+      ['admin', 'auditor'].includes(state.user.role) ? json('/pe/quick-checks') : Promise.resolve({total: 0, items: []})]);
+    state.cases = cases.items; state.quickChecks = requests;
     render();
   }
   function badge(status) { return el('span', t(PE.statusView(status, state.user.role).key), 'badge ' + (PE.states.includes(status) ? status : '')); }
   function listView() {
     const main = $('main');
+    if (['admin', 'auditor'].includes(state.user.role)) quickCheckList(main);
     main.append(el('h1', t(state.user.role === 'applicant' ? 'applications' : 'assigned')));
     const actions = el('div', null, 'actions');
     if (state.user.role === 'applicant') {
@@ -188,6 +193,313 @@
     }
     }
     renderRows();
+  }
+  const qcCategories = ['food', 'cosmetics', 'pharmaceuticals', 'livestock', 'supplements', 'other'];
+  const qcText = (key, values = {}) => t(key).replace(/\{(\w+)\}/g, (match, name) => String(values[name] ?? match));
+  const qcCategory = request => t('qc_category_' + request.category) +
+    (request.category === 'other' ? ' (' + request.category_other + ')' : '');
+  function quickCheckList(parent) {
+    const section = el('details', null, 'qc qc-requests');
+    section.append(el('summary', qcText('qc_requests', {count: state.quickChecks.total})));
+    section.append(el('p', t('qc_recent')));
+    const wrap = el('div', null, 'qc-table-scroll'), table = el('table');
+    const head = el('thead'), headings = el('tr');
+    for (const key of ['qc_company', 'qc_product', 'qc_category', 'qc_tier_none', 'qc_tier_source_documents',
+      'qc_tier_certificate', 'qc_requested_at']) {
+      const th = el('th', t(key)); th.scope = 'col'; headings.append(th);
+    }
+    head.append(headings); table.append(head);
+    const body = el('tbody');
+    for (const request of state.quickChecks.items) {
+      const row = el('tr');
+      for (const value of [request.company, request.product, qcCategory(request), request.counts.none,
+        request.counts.source_documents, request.counts.certificate, PE.formatDate(request.created_at, state.config.timezone)]) {
+        row.append(el('td', value));
+      }
+      body.append(row);
+    }
+    table.append(body); wrap.append(table); section.append(wrap);
+    if (!state.quickChecks.items.length) section.append(el('p', t('qc_requests_empty')));
+    parent.append(section);
+  }
+  function quickParts(value) {
+    const pairs = {'(': ')', '（': '）', '[': ']', '{': '}'}, closers = Object.values(pairs);
+    function splitTopLevel(raw, separators) {
+      const stack = [], parts = [];
+      let start = 0;
+      for (let index = 0; index < raw.length; index++) {
+        const char = raw[index];
+        if (pairs[char]) stack.push(pairs[char]);
+        else if (closers.includes(char) && stack.pop() !== char) throw new Error('qc_error_parentheses');
+        const numericComma = char === ',' && /[0-9]/.test(raw[index - 1] || '') && /[0-9]/.test(raw[index + 1] || '');
+        if (separators.includes(char) && !stack.length && !numericComma) {
+          parts.push(raw.slice(start, index)); start = index + 1;
+        }
+      }
+      if (stack.length) throw new Error('qc_error_parentheses');
+      return [...parts, raw.slice(start)];
+    }
+    function ingredientParts(value) {
+      let groups;
+      while (true) {
+        groups = [];
+        let depth = 0, start = 0;
+        for (let index = 0; index < value.length; index++) {
+          const char = value[index];
+          if (pairs[char]) {if (!depth) start = index; depth++;}
+          else if (closers.includes(char)) {depth--; if (!depth) groups.push([start, index]);}
+        }
+        if (groups.length === 1 && groups[0][0] === 0 && groups[0][1] === value.length - 1) {
+          value = value.slice(1, -1).trim();
+        } else break;
+      }
+      const outer = [], children = [];
+      let cursor = 0;
+      for (const [start, end] of groups) {
+        outer.push(value.slice(cursor, start));
+        const inside = value.slice(start + 1, end);
+        children.push(...splitTopLevel(inside, ',;').map(part => part.trim()).filter(Boolean));
+        cursor = end + 1;
+      }
+      outer.push(value.slice(cursor));
+      const name = outer.join('').trim();
+      if (!name) throw new Error('qc_error_ingredients');
+      return {name, children: [...new Set(children)]};
+    }
+    const rows = [], seen = new Set();
+    let error = '';
+    try {
+      for (const part of splitTopLevel(value, ',;\n\r')) {
+        const inputName = part.trim();
+        if (!inputName) continue;
+        if ([...part].length > 300) throw new Error('qc_error_item_length');
+        const {name, children} = ingredientParts(inputName);
+        const key = JSON.stringify([name, ...children].map(n => n.toLowerCase().replace(/\s*([(),;\[\]{}（）])\s*/g, '$1')));
+        if (seen.has(key)) continue;
+        seen.add(key); rows.push({input_name: inputName, name, original_names: [], children});
+      }
+      if (!rows.length) error = 'qc_error_ingredients';
+      else if (rows.length > 200) error = 'qc_error_item_count';
+    } catch (failure) {error = failure.message;}
+    return {error, parts: rows.map(row => row.input_name), rows};
+  }
+  function quickMailText(status) {
+    return t('qc_mail_' + (['sent', 'failed', 'not_configured', 'rate_limited'].includes(status) ? status : 'queued'));
+  }
+  async function pollQuickMail() {
+    const request = state.quickCheck;
+    if (!request || !['queued', 'sending'].includes(request.mail_status)) return;
+    const response = await json('/pe/quick-check/' + encodeURIComponent(request.id) + '/mail-status', 'GET', undefined,
+      {headers: {'X-Quick-Check-Token': request.mail_token}});
+    if (state.quickCheck !== request) return;
+    request.mail_status = response.mail_status;
+    if ($('qc-mail-status')) $('qc-mail-status').textContent = quickMailText(response.mail_status);
+  }
+  function quickResult(parent) {
+    parent.replaceChildren();
+    const saved = state.quickCheck;
+    if (!saved) {parent.hidden = true; return;}
+    parent.hidden = false;
+    parent.append(el('span', t('qc_step_3'), 'st'), el('h2', t('qc_result_title')));
+    const counts = el('div', null, 'qc-counts');
+    for (const key of ['total', 'none', 'source_documents', 'certificate']) {
+      counts.append(el('p', qcText('qc_count_' + key, {count: saved.result.counts[key]}), 'qc-count ' + key));
+    }
+    parent.append(counts);
+    const wrap = el('div', null, 'qc-table-scroll'), table = el('table'), head = el('thead'), headings = el('tr');
+    for (const key of ['qc_input_name', 'qc_judgment', 'intake_mail_required', 'qc_basis']) {
+      const th = el('th', t(key)); th.scope = 'col'; headings.append(th);
+    }
+    head.append(headings); table.append(head);
+    const body = el('tbody');
+    function appendSubResults(parent, results) {
+      if (!results?.length) return;
+      const list = el('ul');
+      for (const result of results) {
+        const item = el('li', result.input_name + ': ' + t('qc_tier_' + result.tier) + ' — ' +
+          result.basis.map(basis => qcText(basis.key, basis)).join(' / '));
+        appendSubResults(item, result.sub_results); list.append(item);
+      }
+      parent.append(list);
+    }
+    for (const item of saved.result.rows) {
+      const row = el('tr'), judgment = el('td'), basis = el('td', item.basis.map(basis => qcText(basis.key, basis)).join(' / '));
+      judgment.append(el('span', t('qc_tier_' + item.tier), 'qc-badge ' + item.tier));
+      appendSubResults(basis, item.sub_results);
+      row.append(el('td', item.input_name), judgment, el('td', t(item.document_key)), basis);
+      body.append(row);
+    }
+    table.append(body); wrap.append(table); parent.append(wrap, el('h2', t('qc_request_summary')));
+    const summary = el('dl');
+    const request = saved.request;
+    for (const [key, value] of [['company', request.company], ['email', request.email], ['phone', request.phone],
+      ['product', request.product], ['category', qcCategory(request)],
+      ['ingredients', saved.result.rows.map(row => row.input_name).join(', ') + ' (' +
+        qcText('qc_chips_count', {count: saved.result.counts.total}) + ')']]) {
+      summary.append(el('dt', t('qc_' + key)), el('dd', value));
+    }
+    const mail = el('p', quickMailText(saved.mail_status)); mail.id = 'qc-mail-status';
+    parent.append(summary, el('p', t('qc_disclaimer'), 'hint'), mail,
+      button('qc_signup', () => {state.auth = true; state.signup = true; message(''); render();}, 'pri'));
+  }
+  function quickCheckView() {
+    const headerNode = $('header'); headerNode.className = 'band';
+    const wrap = el('div', null, 'wrap'), intro = el('div', null, 'qc-intro');
+    const brand = el('div', null, 'brand'); brand.append(el('i'), el('span', t('qc_title')));
+    const title = el('h1'); title.append(el('span', t('qc_headline_1')), el('br'), el('span', t('qc_headline_2')));
+    intro.append(brand, title, el('p', t('qc_intro')));
+    const steps = el('div', null, 'steps');
+    for (let index = 1; index <= 3; index++) {
+      const step = el('span'); step.append(el('b', index), document.createTextNode(t('qc_step_' + index))); steps.append(step);
+    }
+    intro.append(steps);
+    const access = el('nav', null, 'qc-access');
+    const language = el('select'); language.setAttribute('aria-label', t('language')); language.disabled = locked();
+    for (const lang of ['ko', 'en', 'id']) {const option = el('option', lang.toUpperCase()); option.value = lang; language.append(option);}
+    language.value = state.lang;
+    language.onchange = () => {state.lang = language.value; localStorage.setItem('pe.lang', state.lang); message(''); render();};
+    access.append(language, button('qc_auth', () => {state.auth = true; state.signup = false; message(''); render();}, 'sec', locked()));
+    const svgNode = (tag, attributes) => {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+      return node;
+    };
+    const seal = svgNode('svg', {class: 'seal', viewBox: '0 0 200 200', 'aria-hidden': 'true'});
+    seal.append(svgNode('circle', {cx: 100, cy: 100, r: 92, fill: 'none', stroke: '#d9a521', 'stroke-width': 4}),
+      svgNode('circle', {cx: 100, cy: 100, r: 80, fill: '#0f5c4b', stroke: '#d9a521', 'stroke-width': 1.5, 'stroke-dasharray': '3 5'}),
+      svgNode('path', {d: 'M120 58a44 44 0 1 0 0 84a36 36 0 1 1 0-84z', fill: '#d9a521'}),
+      svgNode('path', {d: 'M132 86l4 10 11 1-8 7 3 11-10-6-10 6 3-11-8-7 11-1z', fill: '#d9a521'}));
+    wrap.append(intro, seal); headerNode.replaceChildren(wrap);
+    document.title = t('qc_title');
+    const main = $('main'); main.className = 'band';
+    const content = el('div', null, 'wrap'), form = el('form'); form.noValidate = true;
+    const fields = {}, boxes = {}, errors = {}, radios = [], key = 'halal-pre-draft';
+    const section = (index, hint) => {
+      const node = el('section'), heading = el('div', null, 'sh'), h2 = el('h2', t('qc_step_' + index));
+      h2.id = 'qc-heading-' + index; node.setAttribute('aria-labelledby', h2.id);
+      heading.append(el('span', index, 'no'), h2, el('p', t(hint))); node.append(heading); form.append(node); return node;
+    };
+    const requiredLabel = text => {const label = el('label', text, 'f'); label.append(el('em', '*')); return label;};
+    const inputField = (parent, name, type, full, placeholder, maxLength = 200) => {
+      const box = el('div', null, full ? 'full' : ''), label = requiredLabel(t('qc_' + name));
+      const input = el(type === 'textarea' ? 'textarea' : 'input');
+      if (type !== 'textarea') input.type = type;
+      input.id = 'qc-' + name; input.name = name; input.required = true; input.maxLength = maxLength;
+      input.placeholder = t(placeholder); label.htmlFor = input.id;
+      const msg = el('div', null, 'msg'); msg.id = input.id + '-error'; input.setAttribute('aria-describedby', msg.id);
+      box.append(label, input, msg); parent.append(box); fields[name] = input; boxes[name] = box; errors[name] = msg;
+      return {box, label, input};
+    };
+    const companySection = section(1, 'qc_contact_hint'), contact = el('div', null, 'grid'); companySection.append(contact);
+    inputField(contact, 'company', 'text', true, 'qc_company_placeholder').input.autocomplete = 'organization';
+    inputField(contact, 'email', 'email', false, 'qc_email_placeholder', 254).input.autocomplete = 'email';
+    const phone = inputField(contact, 'phone', 'tel', false, 'qc_phone_placeholder', 20).input;
+    phone.autocomplete = 'tel'; phone.inputMode = 'numeric';
+    const productSection = section(2, 'qc_product_hint'), productGrid = el('div', null, 'grid'); productSection.append(productGrid);
+    inputField(productGrid, 'product', 'text', true, 'qc_product_placeholder');
+    const categoryBox = el('div', null, 'full'), categoryLabel = requiredLabel(t('qc_category'));
+    categoryLabel.id = 'qc-category-label';
+    const cats = el('div', null, 'cats'); cats.setAttribute('role', 'radiogroup'); cats.setAttribute('aria-labelledby', categoryLabel.id);
+    for (const category of qcCategories) {
+      const label = el('label'), input = el('input'); input.type = 'radio'; input.name = 'qc-category'; input.value = category;
+      input.required = true; input.setAttribute('aria-describedby', 'qc-category-error');
+      label.append(input, el('b', t('qc_category_' + category)), el('small', t('qc_category_' + category + '_hint')));
+      cats.append(label); radios.push(input);
+    }
+    const otherBox = el('div', null, 'qc-other'), other = el('input'); other.type = 'text'; other.maxLength = 200;
+    other.placeholder = t('qc_category_other_placeholder'); other.setAttribute('aria-label', t('qc_category_other_placeholder'));
+    other.setAttribute('aria-describedby', 'qc-category-error'); otherBox.append(other); fields.category_other = other;
+    const categoryError = el('div', null, 'msg'); categoryError.id = 'qc-category-error';
+    boxes.category = categoryBox; errors.category = categoryError;
+    categoryBox.append(categoryLabel, cats, otherBox, categoryError); productGrid.append(categoryBox);
+    const ingredients = inputField(productGrid, 'ingredients', 'textarea', true, 'qc_ingredients_placeholder', 20000);
+    ingredients.label.append(el('small', t('qc_ingredients_separators')));
+    const chips = el('div', null, 'chips'); ingredients.box.insertBefore(chips, errors.ingredients);
+    ingredients.box.insertBefore(el('div', t('qc_ingredients_hint'), 'hint'), errors.ingredients);
+    const footer = el('section', null, 'foot'), agreement = el('label', null, 'agree'), consent = el('input');
+    consent.type = 'checkbox'; consent.id = 'qc-consent'; consent.required = true; consent.checked = state.quickConsent;
+    const agreementText = el('span', t('qc_consent')); agreementText.append(el('em', '*'));
+    agreement.append(consent, agreementText); boxes.consent = agreement; fields.consent = consent;
+    const agreementWrap = el('div'), consentError = el('div', null, 'msg'); consentError.id = 'qc-consent-error';
+    consent.setAttribute('aria-describedby', consentError.id); errors.consent = consentError;
+    agreementWrap.append(agreement, consentError);
+    const buttons = el('div', null, 'btns'), submit = el('button', t('qc_submit'), 'pri'); submit.type = 'submit';
+    const reset = button('qc_reset', () => {
+      form.reset(); state.quickConsent = false; state.quickCheck = null;
+      try {localStorage.removeItem(key);} catch (_) { /* Storage may be unavailable. */ }
+      for (const name of Object.keys(boxes)) setError(name, '');
+      formStatus.textContent = ''; update(); quickResult(result);
+    }, 'sec');
+    buttons.append(reset, submit); footer.append(agreementWrap, buttons); form.append(footer);
+    const formStatus = el('p', null, 'msg qc-form-status'); formStatus.setAttribute('role', 'alert'); form.append(formStatus);
+    const result = el('div', null, 'qc-result'); result.setAttribute('aria-live', 'polite');
+    content.append(form, result, access); main.append(content);
+    const category = () => radios.find(radio => radio.checked)?.value || '';
+    function update() {
+      const parts = quickParts(fields.ingredients.value).parts; chips.replaceChildren();
+      for (const value of parts.slice(0, 200)) chips.append(el('span', value));
+      if (parts.length) chips.append(el('span', qcText('qc_chips_count', {count: parts.length}), 'ct'));
+      otherBox.hidden = category() !== 'other'; other.required = !otherBox.hidden;
+    }
+    function save() {
+      const draft = {cat: category()};
+      for (const [field, stored] of Object.entries({company: 'company', email: 'email', phone: 'phone', product: 'product',
+        ingredients: 'ingr', category_other: 'catEtc'})) draft[stored] = fields[field].value;
+      state.quickConsent = consent.checked;
+      try {localStorage.setItem(key, JSON.stringify(draft));} catch (_) { /* Storage may be unavailable. */ }
+    }
+    function setError(name, error) {
+      boxes[name].classList.toggle('bad', !!error); errors[name].textContent = error;
+      if (fields[name]) fields[name].setAttribute('aria-invalid', String(!!error));
+      if (name === 'category') for (const input of [...radios, other]) input.setAttribute('aria-invalid', String(!!error));
+    }
+    function check() {
+      const value = name => fields[name].value.trim(), length = name => [...fields[name].value].length;
+      const parsed = quickParts(fields.ingredients.value);
+      const messages = {
+        company: !value('company') ? 'qc_error_company' : length('company') > 200 ? 'qc_error_length' : '',
+        email: !value('email') ? 'qc_error_email' : length('email') > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value('email')) ? 'qc_error_email_format' : '',
+        phone: !value('phone') ? 'qc_error_phone' : length('phone') > 20 || !/^\d{2,3}-\d{3,4}-\d{4}$/.test(value('phone')) ? 'qc_error_phone_format' : '',
+        product: !value('product') ? 'qc_error_product' : length('product') > 200 ? 'qc_error_length' : '',
+        category: !category() ? 'qc_error_category' : category() === 'other' && !value('category_other') ? 'qc_error_category_other'
+          : length('category_other') > 200 ? 'qc_error_length' : '',
+        ingredients: length('ingredients') > 20000 ? 'qc_error_ingredients_length' : parsed.error,
+        consent: consent.checked ? '' : 'qc_error_consent'
+      };
+      for (const [name, error] of Object.entries(messages)) setError(name, error ? t(error) : '');
+      const first = Object.keys(messages).find(name => messages[name]);
+      if (first) {(first === 'category' ? category() === 'other' ? other : radios[0] : fields[first]).focus(); return false;}
+      return true;
+    }
+    phone.addEventListener('input', event => {
+      let value = event.target.value.replace(/\D/g, '').slice(0, 11);
+      const expression = value.startsWith('02') ? /^(02)(\d{0,4})(\d{0,4}).*/ : /^(\d{0,3})(\d{0,4})(\d{0,4}).*/;
+      event.target.value = value.replace(expression, (match, a, b, c) => [a, b, c].filter(Boolean).join('-'));
+    });
+    form.addEventListener('input', () => {update(); save();}); form.addEventListener('change', () => {update(); save();});
+    form.addEventListener('submit', async event => {
+      event.preventDefault(); if (state.submitting || !check()) return;
+      const request = {category: category(), consent: consent.checked, lang: state.lang};
+      for (const name of ['company', 'email', 'phone', 'product', 'category_other', 'ingredients']) request[name] = fields[name].value.trim();
+      const controls = [...form.querySelectorAll('input, textarea, button'), language, ...access.querySelectorAll('button')];
+      state.submitting = true; controls.forEach(node => {node.disabled = true;}); submit.textContent = t('qc_submitting'); formStatus.textContent = '';
+      try {
+        const response = await json('/pe/quick-check', 'POST', request);
+        state.quickCheck = {...response, request}; quickResult(result);
+        pollQuickMail().catch(() => {});
+        result.scrollIntoView({behavior: matchMedia('(prefers-reduced-motion:reduce)').matches ? 'auto' : 'smooth'});
+      } catch (error) {
+        formStatus.textContent = t(error.status === 429 ? 'qc_error_rate_limit' : error.status === 422 ?
+          (Object.hasOwn(state.dictionary[state.lang], error.message) ? error.message : 'qc_error_validation') : 'qc_error_request');
+      } finally {state.submitting = false; controls.forEach(node => {node.disabled = false;}); submit.textContent = t('qc_submit');}
+    });
+    try {
+      const draft = JSON.parse(localStorage.getItem(key) || '{}');
+      for (const [name, stored] of Object.entries({company: 'company', email: 'email', phone: 'phone', product: 'product',
+        ingredients: 'ingr', category_other: 'catEtc'})) if (typeof draft?.[stored] === 'string') fields[name].value = draft[stored];
+      for (const radio of radios) radio.checked = draft?.cat === radio.value || draft?.cat === state.dictionary.ko['qc_category_' + radio.value];
+    } catch (_) { /* Ignore malformed drafts. */ }
+    update(); quickResult(result);
   }
   function adminTable(cases, parent) {
     const wrap = el('div', null, 'table-scroll'), table = el('table', null, 'case-table');
@@ -902,8 +1214,11 @@
   }
   function render() {
     header(); $('main').replaceChildren();
+    const quick = !state.user && !state.auth;
+    document.body?.classList.toggle('qc', quick);
+    $('header').className = ''; $('main').className = '';
+    if (!state.user) {if (quick) quickCheckView(); else authView(); return;}
     if (!state.config.reviewer_configured) $('main').append(notice(t('reviewer_missing'), true));
-    if (!state.user) {authView(); return;}
     if (!['applicant', 'auditor', 'admin'].includes(state.user.role)) {$('main').append(notice(t('no_permission'), true)); return;}
     if (state.selected) detailView(); else listView();
   }
@@ -921,6 +1236,7 @@
       if (target) await openCase(target).catch(showError);
     } else render();
     setInterval(async () => {
+      if (!state.user && !state.auth && !locked()) {await pollQuickMail().catch(() => {}); return;}
       if (!state.user || !state.selected || locked()) return;
       const applicantPending = state.user.role === 'applicant' &&
         (state.selected.status === 'in_review' || state.selected.analysis_pending);

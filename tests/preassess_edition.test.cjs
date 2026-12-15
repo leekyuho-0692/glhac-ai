@@ -83,11 +83,22 @@ test('real renderer uses text nodes and no HTML or inline event sinks', () => {
 async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, options = {}) {
   const vm = require('node:vm');
   class Element {
-    constructor(tag) {this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this._text = ''; this.classList = {add() {}, remove() {}};}
+    constructor(tag) {this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this._text = ''; this.classList = {add() {}, remove() {}, toggle() {}};}
     set textContent(value) {this._text = String(value); this.children = [];}
     get textContent() {return this._text + this.children.map(c => c.textContent).join('');}
     append(...children) {for (const c of children) {c.parent = this; this.children.push(c);}}
     replaceChildren(...children) {this.children = []; this._text = ''; this.append(...children);}
+    insertBefore(child, before) {child.parent = this; this.children.splice(this.children.indexOf(before), 0, child);}
+    querySelectorAll(selector) {
+      const tags = selector.split(',').map(tag => tag.trim()), found = [];
+      const walk = node => {for (const child of node.children) {if (tags.includes(child.tagName)) found.push(child); walk(child);}};
+      walk(this); return found;
+    }
+    reset() {for (const node of this.querySelectorAll('input, textarea')) {
+      if (['checkbox', 'radio'].includes(node.type)) node.checked = false; else node.value = '';
+    }}
+    focus() {this.focused = true;}
+    scrollIntoView() {}
     setAttribute(key, value) {this.attributes[key] = value;}
     addEventListener(key, listener) {(this.listeners[key] ||= []).push(listener);}
     async fire(key, event = {}) {
@@ -124,6 +135,12 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     else if (url === '/auth/register') data = {role: 'applicant', username: 'new-company', token: 'new-token'};
     else if (url === '/pe/cases' && options.method === 'POST') data = model;
     else if (url === '/pe/cases') data = {items: role ? [model] : []};
+    else if (url === '/pe/quick-checks') data = {total: 1, items: [{company: '<lead> Company', product: 'Product',
+      category: 'food', category_other: '', counts: {none: 1, source_documents: 2, certificate: 3}, created_at: '2026-12-15T00:00:00Z'}]};
+    else if (url === '/pe/quick-check') data = {id: 'quick1', mail_token: 'capability', mail_status: 'queued',
+      result: {counts: {total: 1, none: 0, source_documents: 0, certificate: 1}, rows: [{input_name: '간장(대두, 젤라틴)',
+        tier: 'certificate', document_key: 'intake_mail_halal_document', basis: [{key: 'qc_basis_risk', name: '젤라틴'}]}]}};
+    else if (url === '/pe/quick-check/quick1/mail-status') data = {mail_status: 'sent'};
     else if (url.startsWith('/cases/case1/documents')) data = docs;
     else if (url === '/pe/cases/case1/submit') {model.status = 'in_review'; data = {ok: true};}
     else if (url === '/pe/cases/case1/documents/failed-doc/reprocess') {
@@ -180,9 +197,13 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
   class Reader {
     readAsDataURL() {this.result = 'data:application/pdf;base64,cGRm'; queueMicrotask(() => this.onload());}
   }
-  const context = {PE, document: {createElement: tag => new Element(tag), getElementById: get, documentElement: {}},
+  const storage = new Map([['pe.lang', lang]]);
+  const context = {PE, document: {createElement: tag => new Element(tag), getElementById: get, documentElement: {},
+      body: new Element('body'), createElementNS: (ns, tag) => new Element(tag),
+      createTextNode: text => {const node = new Element('#text'); node.textContent = text; return node;}},
     window: {addEventListener() {}}, sessionStorage: {getItem: () => role ? 'token' : null, setItem() {}, removeItem() {}},
-    localStorage: {getItem: () => lang, setItem() {}}, fetch, AbortController, DOMException,
+    localStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key)}, matchMedia: () => ({matches: false}), fetch, AbortController, DOMException,
     FileReader: Reader, XMLHttpRequest: XHR, crypto: require('node:crypto').webcrypto,
     setInterval(callback) {intervals.push(callback);}, setTimeout(callback, ms) {
       if (ms === 2500) timers.push(callback); else retryTimers.push({callback, ms});
@@ -190,7 +211,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
   const configOptions = options;
   await vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context);
   const click = text => {const node = all().find(n => n.tagName === 'button' && n.textContent === text); assert.ok(node, text); return node.fire('click');};
-  return {all, get, click, calls, xhrs, timers, retryTimers, intervals, model, company, responses,
+  return {all, get, click, calls, xhrs, timers, retryTimers, intervals, model, company, responses, storage,
     completeAnalysis() {docs.forEach(d => {d.confidence = .99;}); model.analysis_pending = false;
       model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
@@ -681,6 +702,7 @@ for (const lang of ['ko', 'en', 'id']) {
 for (const lang of ['ko', 'en', 'id']) {
   test(`real ${lang} signup asks only for account, email, password and consent`, async () => {
     const app = await appHarness(null, lang);
+    await app.click(dict[lang].qc_auth);
     await app.click(dict[lang].signup);
     const fields = app.all().filter(n => n.tagName === 'input' && n.type !== 'checkbox');
     assert.deepEqual(fields.map(n => n.name).sort(), ['email', 'password', 'username']);
@@ -1429,7 +1451,7 @@ for (const lang of ['ko', 'en', 'id']) {
       recommendation: 'supplement', missing_required_count: 3, applicant_action_count: 4, priority_count: 2,
       reviewer_report: {status: 'sent'}, duplicate_cases: [{case_id: 'other'}]});
     await app.click(dict[lang].refresh);
-    const table = app.all().find(n => n.tagName === 'table');
+    const table = app.all().find(n => n.tagName === 'table' && n.className === 'case-table');
     for (const value of [dict[lang].company_pending_short, 'applicant-01', '123-45-67890',
       dict[lang].reviewer_report_sent, dict[lang].duplicate_warning]) assert.ok(table.textContent.includes(value));
     const headings = table.children[0].children[0].children;
@@ -1608,3 +1630,135 @@ test('unassigned duplicate is plain text, and forbidden deep links keep polling 
   assert.equal(denied.intervals.length, 1);
   assert.ok(denied.get('message').textContent);
 });
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`anonymous ${lang} quick check validates, restores, analyses and enters signup`, async () => {
+    const app = await appHarness(null, lang), tr = dict[lang];
+    assert.ok(app.get('header').textContent.includes(tr.qc_title));
+    assert.equal(app.all().filter(node => node.type === 'radio').length, 6);
+    let form = app.all().find(node => node.tagName === 'form');
+    await form.fire('submit');
+    assert.ok(app.get('main').textContent.includes(tr.qc_error_company));
+    assert.ok(app.get('qc-company').focused);
+    assert.ok(!app.calls.some(call => call.url === '/pe/quick-check'));
+    for (const [key, value] of Object.entries({company: '<img src=x> Company', email: 'contact@example.com',
+      phone: '01012345678', product: 'Product', ingredients: '간장(대두, 젤라틴)'})) app.get('qc-' + key).value = value;
+    const phone = app.get('qc-phone'); await phone.fire('input', {target: phone});
+    assert.equal(phone.value, '010-1234-5678');
+    app.all().find(node => node.type === 'radio' && node.value === 'food').checked = true;
+    app.get('qc-consent').checked = true;
+    await form.fire('input');
+    assert.ok(app.get('main').textContent.includes(tr.qc_chips_count.replace('{count}', '1')));
+    assert.equal(JSON.parse(app.storage.get('halal-pre-draft')).company, '<img src=x> Company');
+    assert.equal(JSON.parse(app.storage.get('halal-pre-draft')).agree, undefined);
+    await app.click(tr.qc_auth); await app.click(tr.qc_back);
+    assert.equal(app.get('qc-company').value, '<img src=x> Company');
+    form = app.all().find(node => node.tagName === 'form');
+    await form.fire('submit'); await tick();
+    const request = app.calls.find(call => call.url === '/pe/quick-check');
+    assert.equal(request.body.ingredients, '간장(대두, 젤라틴)');
+    assert.equal(request.body.lang, lang); assert.equal(request.body.consent, true);
+    assert.ok(app.get('main').textContent.includes(tr.qc_request_summary));
+    assert.ok(app.get('main').textContent.includes(tr.qc_basis_risk.replace('{name}', '젤라틴')));
+    assert.ok(app.get('main').textContent.includes(tr.qc_mail_sent));
+    assert.ok(app.get('main').textContent.includes('<img src=x> Company'));
+    assert.ok(!app.all().some(node => node.tagName === 'img'));
+    await app.click(tr.qc_signup);
+    assert.ok(app.all().some(node => node.name === 'password' && node.autocomplete === 'new-password'));
+    await app.click(tr.qc_back); await app.click(tr.qc_reset);
+    assert.equal(app.get('qc-company').value, '');
+    assert.equal(app.storage.has('halal-pre-draft'), false);
+    assert.equal(app.all().find(node => node.className === 'qc-result').hidden, true);
+  });
+}
+
+test('quick-check staff section is only fetched and rendered for auditors and admins', async () => {
+  for (const role of ['applicant', 'auditor', 'admin']) {
+    const app = await appHarness(role, 'ko');
+    assert.equal(app.calls.some(call => call.url === '/pe/quick-checks'), role !== 'applicant');
+    assert.equal(app.get('main').textContent.includes(dict.ko.qc_requests.replace('{count}', '1')), role !== 'applicant');
+    if (role !== 'applicant') assert.ok(app.get('main').textContent.includes('<lead> Company'));
+  }
+});
+
+function fillQuickCheck(app, ingredients, changes = {}) {
+  for (const [key, value] of Object.entries({company: 'Company', email: 'contact@example.com',
+    phone: '010-1234-5678', product: 'Product', ingredients, ...changes})) app.get('qc-' + key).value = value;
+  app.all().find(node => node.type === 'radio' && node.value === 'food').checked = true;
+  app.get('qc-consent').checked = true;
+  return app.all().find(node => node.tagName === 'form');
+}
+
+for (const ingredients of ['복합조미료(정제수, 포크엑기스)', '소시지(염화나트륨, 베이컨)', '막걸리(정제수)',
+  '소스(알코올)', '향료(알콜)', '가공식품(알코올 2%)', '향미증진제(L-글루타민산나트륨)',
+  '복합조미료(정제수; 포크엑기스)', '혼합물(1,3-Butylene Glycol; 소스(알코올, 정제수))', 'L-(+)-주석산',
+  '복합원료(소듐벤조에이트, 알수없는원료xyz)', '간장(대두, 소맥)', '1,3-Butylene Glycol', '1,3-Butanediol',
+  '1,2-헥산다이올', 'Poly(ethylene terephthalate)', '혼합제제(L-(+)-주석산, 정제수)',
+  '식물성유지(팜유(말레이시아산) 100%)', '(소금)']) {
+  test(`quick-check preserves the Gemini ingredient example: ${ingredients}`, async () => {
+    const app = await appHarness(null, 'ko');
+    const form = fillQuickCheck(app, ingredients);
+    await form.fire('input');
+    const chips = app.all().find(node => node.className === 'chips');
+    assert.equal(chips.children.length, 2);
+    assert.equal(chips.children[0].textContent, ingredients);
+    assert.equal(chips.children[1].textContent, dict.ko.qc_chips_count.replace('{count}', '1'));
+    await form.fire('submit');
+    assert.equal(app.calls.find(call => call.url === '/pe/quick-check').body.ingredients, ingredients);
+  });
+}
+
+test('quick-check chip boundaries retain numeric commas and nested components', async () => {
+  const app = await appHarness(null, 'ko');
+  const expected = ['1,3-Butylene Glycol', '1,2-헥산다이올', '혼합제제(L-(+)-주석산, 정제수)', '(소금)'];
+  const form = fillQuickCheck(app, expected.join(', ') + '; (소금)');
+  await form.fire('input');
+  const chips = app.all().find(node => node.className === 'chips');
+  assert.deepEqual(chips.children.slice(0, -1).map(node => node.textContent), expected);
+  assert.equal(chips.children.at(-1).textContent, dict.ko.qc_chips_count.replace('{count}', '4'));
+});
+
+for (const [ingredients, key] of [['소금)대두(', 'qc_error_parentheses'], ['간장(대두]', 'qc_error_parentheses'],
+  ['간장(대두', 'qc_error_parentheses'], ['()', 'qc_error_ingredients'],
+  ['소금' + ' '.repeat(299), 'qc_error_item_length'], ['소금' + ' '.repeat(19999), 'qc_error_ingredients_length']]) {
+  test(`quick-check rejects malformed or padded ingredients: ${key} (${ingredients.length})`, async () => {
+    const app = await appHarness(null, 'ko');
+    await fillQuickCheck(app, ingredients).fire('submit');
+    assert.equal(app.calls.some(call => call.url === '/pe/quick-check'), false);
+    assert.ok(app.get('main').textContent.includes(dict.ko[key]));
+  });
+}
+
+for (const [field, value] of [['company', 'x' + ' '.repeat(200)], ['product', 'x' + ' '.repeat(200)],
+  ['email', 'a@example.com' + ' '.repeat(242)], ['phone', '010-1234-5678' + ' '.repeat(8)]]) {
+  test(`quick-check validates raw ${field} length before trimming`, async () => {
+    const app = await appHarness(null, 'ko');
+    await fillQuickCheck(app, '소금', {[field]: value}).fire('submit');
+    assert.equal(app.calls.some(call => call.url === '/pe/quick-check'), false);
+    assert.equal(app.get('qc-' + field).attributes['aria-invalid'], 'true');
+  });
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`quick-check shows component judgments and the mail cap in ${lang}`, async () => {
+    const tr = dict[lang];
+    const app = await appHarness(null, lang, 20, {responses: [['/pe/quick-check', {status: 200,
+      body: JSON.stringify({id: 'limited', mail_status: 'rate_limited', result: {
+        counts: {total: 1, none: 0, source_documents: 1, certificate: 0}, rows: [{
+          input_name: '복합조미료(정제수, 포크엑기스)', tier: 'source_documents',
+          document_key: 'intake_mail_source_document', basis: [{key: 'qc_basis_unknown'}], sub_results: [
+            {input_name: '정제수', tier: 'none', basis: [{key: 'qc_basis_exempt', name: 'Water'}]},
+            {input_name: '<포크엑기스>', tier: 'source_documents', basis: [{key: 'qc_basis_unknown'}], sub_results: [
+              {input_name: '젤라틴', tier: 'certificate', basis: [{key: 'qc_basis_risk', name: '젤라틴'}]}]}
+          ]}]}})}]]});
+    await fillQuickCheck(app, '복합조미료(정제수, 포크엑기스)').fire('submit'); await tick();
+    const main = app.get('main').textContent;
+    assert.ok(main.includes('정제수: ' + tr.qc_tier_none));
+    assert.ok(main.includes('<포크엑기스>: ' + tr.qc_tier_source_documents));
+    assert.ok(main.includes('젤라틴: ' + tr.qc_tier_certificate));
+    assert.ok(main.includes(tr.qc_mail_rate_limited));
+    assert.ok(main.includes(tr.qc_result_title));
+    assert.equal(app.calls.some(call => call.url.includes('/mail-status')), false);
+    assert.equal(app.all().some(node => node.tagName === '포크엑기스'), false);
+  });
+}
