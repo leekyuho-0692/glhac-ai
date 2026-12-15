@@ -62,12 +62,12 @@ def install(monkeypatch, indexes):
 
 
 @pytest.mark.parametrize("ontology_loaded", [False, True])
-def test_reviewed_six_aliases_must_pass_the_allowlist(monkeypatch, ontology_loaded):
+def test_reviewed_aliases_must_pass_the_allowlist(monkeypatch, ontology_loaded):
     if ontology_loaded:
         items = [models.IngredientOntology(**entry) for entry in ontology_seed._load_ontology()]
         screening.load_ontology(SimpleNamespace(query=lambda _: SimpleNamespace(all=lambda: items)))
-    expected = {"소듐클로라이드", "염화나트륨", "석회석", "탄산칼슘", "이산화티탄"}
-    assert {entry["alias"] for entry in KOREAN} == expected
+    expected = {entry["alias"] for entry in KOREAN}
+    assert {"소듐클로라이드", "염화나트륨", "석회석", "탄산칼슘", "이산화티탄"} <= expected
     # Already-installed Korean aliases must not count as baseline exemptions.
     for name in expected:
         assert screening._kepkaban301_ko_alias_risk(name) is None
@@ -142,6 +142,42 @@ def test_korean_alias_exempts_with_its_source_row_and_same_row_cas(entry):
     assert screening._match_kepkaban301(f"{name} {wrong_cas}") == []
     wrong_result = screening.screen_merged(f"{name} {wrong_cas}")
     assert wrong_result["decision_by"] != "kepkaban301" and wrong_result["v1_cert"] != "exempt"
+
+
+@pytest.mark.parametrize("alias,english,section,no,cas", [
+    ("칼슘", "Calcium", "e", 6, "7440-70-2"),
+    ("카올린", "Kaolin", "e", 10, None),
+    ("소듐바이카보네이트", "Sodium Bicarbonate", "f", 231, None),
+    ("다이메티콘크로스폴리머", "Dimethicone Crosspolymer", "f", 3370, None),
+    ("보론나이트라이드", "Boron Nitride", "f", 3422, "10043-11-5"),
+])
+def test_reviewed_mfds_examples_preserve_evidence_and_exempt(alias, english, section, no, cas):
+    entry, = [e for e in KOREAN if e["alias"] == alias]
+    assert (entry["en"], entry["section"], entry["no"]) == (english, section, no)
+    if cas is None:
+        assert "cas" not in entry and entry["source"] == builder.SOURCE_MISSING_CAS
+    else:
+        assert entry["cas"] == cas and entry["source"] == builder.SOURCE
+    result = screening.screen_merged(alias)
+    assert (result["result"], result["decision_by"], result["v1_cert"]) == ("PASS", "kepkaban301", "exempt")
+    assert result["sources"] == [f"Kepkaban 301/2026 Lampiran {section} No.{no}"]
+
+
+@pytest.mark.parametrize("alias", [
+    "우레아", "이미다졸리디닐우레아", "디아졸리디닐우레아", "세틸아세테이트", "세트리모늄클로라이드",
+    "에틸리시놀리에이트", "에틸살리실레이트", "에틸아세테이트", "아세틱애씨드", "파이루빅애씨드",
+    "다이하이드록시아세톤", "다이소듐우리딘포스페이트", "하이드록시엑토인", "셀룰로오스",
+    "폴리쿼터늄-10", "옥소티아졸리딘카복실릭애씨드", "폴리아크릴레이트크로스폴리머-11",
+    "트라이에틸글라이콜",
+])
+def test_mfds_source_review_withholds_suspect_aliases_with_a_manual_deny(alias):
+    # Persist source-review exclusions so later MFDS merges cannot restore them.
+    assert alias not in {e["alias"] for e in KOREAN}
+    manual = json.loads((DATA / "kepkaban301_aliases.json").read_text())
+    assert builder.name_key(alias) in {builder.name_key(e["alias"]) for e in manual["deny"]}
+    assert screening._match_kepkaban301(alias) == []
+    result = screening.screen_merged(alias)
+    assert result["decision_by"] != "kepkaban301" and result["v1_cert"] != "exempt"
 
 
 RISKY_NAMES = [
@@ -371,6 +407,20 @@ def test_mfds_applies_manual_deny(tmp_path, denied):
     assert stats["added"] == 0 and stats["excluded_reasons"] == {"denied": 1}
 
 
+def test_reviewed_korean_deny_survives_mfds_remerge(tmp_path):
+    manual = json.loads((DATA / "kepkaban301_aliases.json").read_text(encoding="utf-8"))
+    paths = tables(tmp_path, [chemical("Acetic Acid", no=36), chemical("Original Beta", no=2)],
+                   [ko_entry(alias="보존별칭", en="Original Beta", no=2)], manual)
+    payload = [mfds("아세틱애씨드", en="Acetic Acid", cas=None),
+               mfds("보존별칭", en="Original Beta")]
+    before = paths[2].read_bytes()
+    for options in [("--dry-run",), (), ()]:
+        stats = run_builder(paths, payload, "--allow-missing-cas", *options)
+        assert (stats["added"], stats["removed"], stats["conflicts"], stats["unchanged"]) == (0, 0, 0, 1)
+        assert stats["excluded_reasons"] == {"denied": 1}
+        assert paths[2].read_bytes() == before
+
+
 def test_mfds_deny_cannot_disambiguate_multiple_english_rows(tmp_path):
     paths = tables(tmp_path, [chemical("Shared English"), chemical("Shared English", no=2)], manual={
         "aliases": [], "deny": [dict(alias="Shared English", section="f", no=1, note="ambiguous")],
@@ -380,10 +430,11 @@ def test_mfds_deny_cannot_disambiguate_multiple_english_rows(tmp_path):
     assert json.loads(paths[2].read_text()) == []
 
 
-def test_mfds_fallback_keys_do_not_treat_supplied_cas_as_absent(tmp_path):
+@pytest.mark.parametrize("options", [(), ("--allow-missing-cas",)])
+def test_mfds_fallback_keys_do_not_treat_supplied_cas_as_absent(tmp_path, options):
     paths = tables(tmp_path, [chemical()])
     payload = [dict(INGR_KOR_NM="가상원료", INGR_ENG_NM="Original Alpha", CAS_NO=" ", CAS_NUMBER="7647-14-5")]
-    stats = run_builder(paths, payload)
+    stats = run_builder(paths, payload, *options)
     assert stats["added"] == 0 and stats["excluded_reasons"] == {"cas_mismatch": 1}
 
 
@@ -485,16 +536,144 @@ def test_mfds_excludes_records_without_a_cas_field():
     assert merged == [] and stats["excluded_reasons"] == {"missing_cas": 1}
 
 
-@pytest.mark.parametrize("cas", ["57-55-6;7647-14-5", ["57-55-6"], "57-55-7", 57556])
-def test_mfds_excludes_invalid_or_multiple_cas_values(cas):
-    merged, stats = builder.merge_aliases([mfds(cas=cas)], [], {"original alpha": [chemical()]}, set())
+@pytest.mark.parametrize("cas_fields", [
+    {}, {"CAS_NO": None}, {"CAS_NO": ""}, {"CAS_NO": " \t "}, {"CAS_NO": []},
+])
+@pytest.mark.parametrize("row_cas", [[], ["57-55-6"]])
+@pytest.mark.parametrize("section", ["e", "f", "g"])
+def test_mfds_missing_cas_opt_in_requires_unique_chemical_row(cas_fields, row_cas, section):
+    record = dict(INGR_KOR_NAME="가상원료", INGR_ENG_NAME=" ORIGINAL   ALPHA ", **cas_fields)
+    row = dict(chemical(), section=section, cas=row_cas)
+    # Repeated index references are still the same original row.
+    names = {"original alpha": [row, row]}
+    assert builder.merge_aliases([record], [], names, set())[0] == []
+    merged, stats = builder.merge_aliases([record], [], names, set(), allow_missing_cas=True)
+    assert stats["added"] == 1 and stats["excluded"] == stats["conflicts"] == 0
+    assert merged == [dict(alias="가상원료", section=section, no=1, en="ORIGINAL   ALPHA",
+                           source="MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)")]
+
+
+def test_mfds_missing_cas_cli_dry_run_load_and_idempotence(tmp_path):
+    rows = [chemical(), dict(chemical("Original Beta", no=2), cas=[])]
+    paths = tables(tmp_path, rows)
+    payload = [mfds(cas=None, INGR_SYNONYM="출력하지않는이명"),
+               mfds("추가원료", en="Original Beta", cas="")]
+    before = paths[2].read_bytes()
+    stats = run_builder(paths, payload, "--allow-missing-cas", "--dry-run")
+    assert stats["added"] == 2 and stats["dry_run"] is True
+    assert paths[2].read_bytes() == before
+    stats = run_builder(paths, payload, "--allow-missing-cas")
+    assert stats["added"] == 2 and stats["dry_run"] is False
+    saved = json.loads(paths[2].read_text())
+    assert {e["alias"] for e in saved} == {"가상원료", "추가원료"}
+    assert all(e["source"] == builder.SOURCE_MISSING_CAS and "cas" not in e for e in saved)
+    names, _ = load(paths)
+    assert names[builder.name_key("가상원료")] == [rows[0]]
+    assert names[builder.name_key("추가원료")] == [rows[1]]
+    before = paths[2].read_bytes()
+    stats = run_builder(paths, payload, "--allow-missing-cas")
+    assert stats["added"] == 0 and stats["unchanged"] == 2
+    assert paths[2].read_bytes() == before
+
+
+@pytest.mark.parametrize("second_cas", [[], ["57-55-6"], ["7647-14-5"]])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_mfds_missing_cas_rejects_multiple_rows_even_with_deny(second_cas, reverse):
+    rows = [chemical(), dict(chemical(no=2), cas=second_cas)]
+    names = {"original alpha": rows[::-1] if reverse else rows}
+    denied = {("f", 2, builder.name_key("가상원료"))}
+    merged, stats = builder.merge_aliases([mfds(cas=None)], [], names, denied, allow_missing_cas=True)
+    assert merged == [] and stats["excluded_reasons"] == {"multiple_english_rows": 1}
+
+
+@pytest.mark.parametrize("english", [None, "", "Original", "Unlisted substance"])
+def test_mfds_missing_cas_still_requires_exact_english_index_key(english):
+    merged, stats = builder.merge_aliases([mfds(en=english, cas=None)], [],
+                                          {"original alpha": [chemical()]}, set(), allow_missing_cas=True)
+    assert merged == [] and stats["excluded"] == 1
+
+
+def test_mfds_allow_missing_cas_preserves_cas_disambiguation_and_mismatch_rejection():
+    rows = [chemical(), chemical(no=2, cas="7647-14-5")]
+    merged, stats = builder.merge_aliases([
+        mfds(), mfds("불일치한글", cas="13463-67-7"), mfds("영문불일치", en="Unlisted substance"),
+    ], [], {"original alpha": rows}, set(), allow_missing_cas=True)
+    assert merged == [dict(alias="가상원료", section="f", no=1, source=builder.SOURCE,
+                           en="Original Alpha", cas="57-55-6")]
+    assert stats["excluded_reasons"] == {"cas_mismatch": 1, "english_not_indexed": 1}
+
+
+@pytest.mark.parametrize("allow_missing_cas", [False, True])
+def test_mfds_cas_typo_in_original_row_cannot_identify_another_english_name(allow_missing_cas):
+    names, _ = screening._load_kepkaban301(ko_aliases_path=False)
+    assert any(row["cas"] == ["26172-55-4"] for row in names[builder.name_key("P-Chloro-M-Cresol")])
+    merged, stats = builder.merge_aliases([
+        mfds("메틸클로로이소치아졸리논", en="Methylchloroisothiazolinone", cas="26172-55-4"),
+    ], [], names, set(), allow_missing_cas=allow_missing_cas)
+    assert merged == [] and stats["excluded_reasons"] == {"english_not_indexed": 1}
+
+
+@pytest.mark.parametrize("row_cas", [[], ["57-55-6", "7647-14-5"]])
+def test_mfds_supplied_cas_does_not_fall_back_to_name_only(row_cas):
+    row = dict(chemical(), cas=row_cas)
+    merged, stats = builder.merge_aliases([mfds()], [], {"original alpha": [row]}, set(),
+                                          allow_missing_cas=True)
+    assert merged == [] and stats["excluded"] == 1
+
+
+def test_mfds_missing_cas_rejects_multi_cas_row():
+    row = dict(chemical(), cas=["57-55-6", "7647-14-5"])
+    merged, stats = builder.merge_aliases([mfds(cas=None)], [], {"original alpha": [row]}, set(),
+                                          allow_missing_cas=True)
+    assert merged == [] and stats["excluded_reasons"] == {"multiple_cas_row": 1}
+
+
+@pytest.mark.parametrize("denied", ["가상원료", "Original Alpha"])
+def test_mfds_missing_cas_applies_manual_deny(denied):
+    merged, stats = builder.merge_aliases([mfds(cas=None)], [], {"original alpha": [chemical()]},
+                                          {("f", 1, builder.name_key(denied))}, allow_missing_cas=True)
+    assert merged == [] and stats["excluded_reasons"] == {"denied": 1}
+
+
+@pytest.mark.parametrize("name", RISKY_NAMES)
+def test_mfds_missing_cas_applies_same_korean_risk_checks(name):
+    merged, stats = builder.merge_aliases([mfds(ko=name, cas=None)], [],
+                                          {"original alpha": [chemical()]}, set(), allow_missing_cas=True)
+    assert merged == [] and stats["excluded_reasons"] == {"risky_korean_name": 1}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("include_synonyms", [False, True])
+def test_mfds_ingr_synonym_conflicts_even_with_missing_cas(reverse, include_synonyms):
+    records = [mfds(cas=None), mfds("다른표준명", en="Unlisted substance", cas=None,
+                                   INGR_SYNONYM="가상원료;별도이명", ORIGIN_MAJOR_KOR_NAME="원료 설명")]
+    merged, stats = builder.merge_aliases(records[::-1] if reverse else records, [],
+                                          {"original alpha": [chemical()]}, set(),
+                                          include_synonyms=include_synonyms, allow_missing_cas=True)
+    assert merged == [] and stats["conflicts"] == 1
+
+
+def test_mfds_missing_cas_cannot_override_an_existing_alias_row():
+    existing = [ko_entry(alias="가상원료", en="Original Beta", no=2)]
+    merged, stats = builder.merge_aliases([mfds(cas=None)], existing,
+                                          {"original alpha": [chemical()]}, set(), allow_missing_cas=True)
+    assert merged == existing and stats["conflicts"] == 1
+
+
+@pytest.mark.parametrize("allow_missing_cas", [False, True])
+@pytest.mark.parametrize("cas", ["57-55-6;7647-14-5", ["57-55-6"], "57-55-7", 57556, {}, False, "-"])
+def test_mfds_excludes_invalid_or_multiple_cas_values(cas, allow_missing_cas):
+    merged, stats = builder.merge_aliases([mfds(cas=cas)], [], {"original alpha": [chemical()]}, set(),
+                                          allow_missing_cas=allow_missing_cas)
     assert merged == [] and stats["excluded_reasons"] == {"invalid_or_multiple_cas": 1}
 
 
 @pytest.mark.parametrize("section", ["a", "b", "c", "d", "d.1"])
-def test_mfds_only_accepts_chemical_sections(section):
+@pytest.mark.parametrize("cas", [None, "57-55-6"])
+def test_mfds_only_accepts_chemical_sections(section, cas):
     row = dict(chemical(), section=section)
-    merged, stats = builder.merge_aliases([mfds()], [], {"original alpha": [row]}, set())
+    merged, stats = builder.merge_aliases([mfds(cas=cas)], [], {"original alpha": [row]}, set(),
+                                          allow_missing_cas=True)
     assert merged == [] and stats["excluded_reasons"] == {"non_chemical_section": 1}
 
 
@@ -523,13 +702,14 @@ def test_mfds_rejects_original_water_and_multi_cas_iron_oxide_rows():
     {"en": "Alternate English"},
 ])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_mfds_conflicts_include_records_excluded_for_any_reason(other, reverse):
+@pytest.mark.parametrize("allow_missing_cas", [False, True])
+def test_mfds_conflicts_include_records_excluded_for_any_reason(other, reverse, allow_missing_cas):
     row = chemical()
     names = {"original alpha": [row], "alternate english": [row]}
     records = [mfds(ko="동명이명"), mfds(ko="동명이명", **other)]
     if reverse:
         records.reverse()
-    merged, stats = builder.merge_aliases(records, [], names, set())
+    merged, stats = builder.merge_aliases(records, [], names, set(), allow_missing_cas=allow_missing_cas)
     assert merged == [] and stats["added"] == 0 and stats["conflicts"] == 1
 
 

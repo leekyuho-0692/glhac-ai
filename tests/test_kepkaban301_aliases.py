@@ -68,8 +68,11 @@ def test_manual_table_contains_only_requested_aliases():
     assert {(r["section"], r["no"], r["alias"]) for r in entries} == expected
     assert all(set(r) == {"alias", "section", "no", "note"} and r["note"] for r in entries)
     assert all(r["note"] == "천연수 범주 — 최소가공(여과·정제) 물" for r in entries if r["section"] == "d")
-    assert {(r["section"], r["no"], r["alias"]) for r in table["deny"]} == set(DENIED)
-    assert len(table["deny"]) == len(DENIED)
+    denied = {(r["section"], r["no"], r["alias"]) for r in table["deny"]}
+    korean_denied = {entry for entry in denied if any("가" <= char <= "힣" for char in entry[2])}
+    assert denied - korean_denied == set(DENIED)
+    assert len(korean_denied) == 65
+    assert len(table["deny"]) == len(denied) == len(DENIED) + 65
     assert all(set(r) == {"alias", "section", "no", "note"} and r["note"] for r in table["deny"])
 
 

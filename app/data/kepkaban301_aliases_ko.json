@@ -33,5 +33,2518 @@
     "no": 3499,
     "source": "사전심사판 한·영 별칭표(preassess_materials.py)",
     "en": "Titanium dioxide"
+  },
+  {
+    "alias": "칼슘",
+    "section": "e",
+    "no": 6,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Calcium",
+    "cas": "7440-70-2"
+  },
+  {
+    "alias": "카올린",
+    "section": "e",
+    "no": 10,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Kaolin"
+  },
+  {
+    "alias": "제올라이트",
+    "section": "e",
+    "no": 11,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Zeolite"
+  },
+  {
+    "alias": "펄라이트",
+    "section": "e",
+    "no": 13,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Perlite"
+  },
+  {
+    "alias": "파라핀",
+    "section": "e",
+    "no": 14,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Paraffin"
+  },
+  {
+    "alias": "마그네슘",
+    "section": "e",
+    "no": 15,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Magnesium",
+    "cas": "7439-95-4"
+  },
+  {
+    "alias": "아연",
+    "section": "e",
+    "no": 25,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Zinc"
+  },
+  {
+    "alias": "테오필린",
+    "section": "f",
+    "no": 17,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Theophylline"
+  },
+  {
+    "alias": "암모니아",
+    "section": "f",
+    "no": 30,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonia"
+  },
+  {
+    "alias": "암모늄클로라이드",
+    "section": "f",
+    "no": 31,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonium Chloride"
+  },
+  {
+    "alias": "알지닉애씨드",
+    "section": "f",
+    "no": 34,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Alginic Acid"
+  },
+  {
+    "alias": "벤조익애씨드",
+    "section": "f",
+    "no": 37,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzoic Acid",
+    "cas": "65-85-0"
+  },
+  {
+    "alias": "포스포릭애씨드",
+    "section": "f",
+    "no": 38,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phosphoric Acid"
+  },
+  {
+    "alias": "살리실릭애씨드",
+    "section": "f",
+    "no": 40,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Salicylic Acid",
+    "cas": "69-72-7"
+  },
+  {
+    "alias": "소르빅애씨드",
+    "section": "f",
+    "no": 41,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sorbic Acid"
+  },
+  {
+    "alias": "설프릭애씨드",
+    "section": "f",
+    "no": 42,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Sulfuric Acid",
+    "cas": "7664-93-9"
+  },
+  {
+    "alias": "벤제토늄클로라이드",
+    "section": "f",
+    "no": 56,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzethonium Chloride",
+    "cas": "121-54-0"
+  },
+  {
+    "alias": "벤질벤조에이트",
+    "section": "f",
+    "no": 58,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzyl Benzoate",
+    "cas": "120-51-4"
+  },
+  {
+    "alias": "아이소풀렉올",
+    "section": "f",
+    "no": 157,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isopulegol"
+  },
+  {
+    "alias": "칼라민",
+    "section": "f",
+    "no": 161,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calamine"
+  },
+  {
+    "alias": "포타슘아이오다이드",
+    "section": "f",
+    "no": 162,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Iodide"
+  },
+  {
+    "alias": "포타슘클로라이드",
+    "section": "f",
+    "no": 163,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Chloride"
+  },
+  {
+    "alias": "칼슘클로라이드",
+    "section": "f",
+    "no": 168,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calcium Chloride"
+  },
+  {
+    "alias": "클로헥시딘다이하이드로클로라이드",
+    "section": "f",
+    "no": 188,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chlorhexidine Dihydrochloride"
+  },
+  {
+    "alias": "클로로부탄올",
+    "section": "f",
+    "no": 189,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chlorobutanol"
+  },
+  {
+    "alias": "마그네슘나이트레이트",
+    "section": "f",
+    "no": 205,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Magnesium Nitrate",
+    "cas": "10377-60-3"
+  },
+  {
+    "alias": "메나다이온",
+    "section": "f",
+    "no": 210,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Menadione"
+  },
+  {
+    "alias": "미코나졸나이트레이트",
+    "section": "f",
+    "no": 224,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Miconazole Nitrate"
+  },
+  {
+    "alias": "소듐바이카보네이트",
+    "section": "f",
+    "no": 231,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Bicarbonate"
+  },
+  {
+    "alias": "소듐살리실레이트",
+    "section": "f",
+    "no": 234,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Salicylate"
+  },
+  {
+    "alias": "소듐티오설페이트",
+    "section": "f",
+    "no": 235,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Thiosulfate"
+  },
+  {
+    "alias": "살리실아마이드",
+    "section": "f",
+    "no": 280,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Salicylamide"
+  },
+  {
+    "alias": "징크설페이트",
+    "section": "f",
+    "no": 319,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Zinc Sulfate"
+  },
+  {
+    "alias": "망가니즈설페이트",
+    "section": "f",
+    "no": 320,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Manganese Sulfate"
+  },
+  {
+    "alias": "소듐하이드록사이드",
+    "section": "f",
+    "no": 323,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Hydroxide"
+  },
+  {
+    "alias": "소듐메타바이설파이트",
+    "section": "f",
+    "no": 324,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Metabisulfite"
+  },
+  {
+    "alias": "소듐벤조에이트",
+    "section": "f",
+    "no": 325,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Benzoate"
+  },
+  {
+    "alias": "유제놀",
+    "section": "f",
+    "no": 328,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Eugenol"
+  },
+  {
+    "alias": "암모늄카보네이트",
+    "section": "f",
+    "no": 367,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonium Carbonate"
+  },
+  {
+    "alias": "포타슘하이드록사이드",
+    "section": "f",
+    "no": 368,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Hydroxide"
+  },
+  {
+    "alias": "프로필갈레이트",
+    "section": "f",
+    "no": 378,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Propyl Gallate"
+  },
+  {
+    "alias": "소듐바이설파이트",
+    "section": "f",
+    "no": 379,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Bisulfite"
+  },
+  {
+    "alias": "산소",
+    "section": "f",
+    "no": 392,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Oxygen",
+    "cas": "7782-44-7"
+  },
+  {
+    "alias": "캠퍼",
+    "section": "f",
+    "no": 398,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Camphor"
+  },
+  {
+    "alias": "이산화탄소",
+    "section": "f",
+    "no": 399,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Carbon Dioxide"
+  },
+  {
+    "alias": "실버나이트레이트",
+    "section": "f",
+    "no": 401,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Silver Nitrate"
+  },
+  {
+    "alias": "탤크",
+    "section": "f",
+    "no": 405,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Talc",
+    "cas": "14807-96-6"
+  },
+  {
+    "alias": "티메로살",
+    "section": "f",
+    "no": 406,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Thimerosal"
+  },
+  {
+    "alias": "징크클로라이드",
+    "section": "f",
+    "no": 409,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Zinc Chloride"
+  },
+  {
+    "alias": "알파-다마스콘",
+    "section": "f",
+    "no": 459,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Alpha-Damascone"
+  },
+  {
+    "alias": "테트라데케인",
+    "section": "f",
+    "no": 527,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Tetradecane"
+  },
+  {
+    "alias": "터피네올",
+    "section": "f",
+    "no": 544,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Terpineol"
+  },
+  {
+    "alias": "다이아이소프로필세바케이트",
+    "section": "f",
+    "no": 567,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Diisopropyl Sebacate"
+  },
+  {
+    "alias": "사이클로펜타데칸온",
+    "section": "f",
+    "no": 666,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Cyclopentadecanone"
+  },
+  {
+    "alias": "헥실렌글라이콜",
+    "section": "f",
+    "no": 733,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hexylene Glycol"
+  },
+  {
+    "alias": "2-헵틸사이클로펜타논",
+    "section": "f",
+    "no": 751,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "2-Heptylcyclopentanone"
+  },
+  {
+    "alias": "시트랄",
+    "section": "f",
+    "no": 782,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Citral"
+  },
+  {
+    "alias": "사이클로펜타실록세인",
+    "section": "f",
+    "no": 795,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Cyclopentasiloxane",
+    "cas": "541-02-6"
+  },
+  {
+    "alias": "디나토늄벤조에이트",
+    "section": "f",
+    "no": 796,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Denatonium Benzoate"
+  },
+  {
+    "alias": "디에칠아미노하이드록시벤조일헥실벤조에이트",
+    "section": "f",
+    "no": 797,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Diethylamino Hydroxybenzoyl Hexyl Benzoate"
+  },
+  {
+    "alias": "디엠디엠하이단토인",
+    "section": "f",
+    "no": 799,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "DMDM Hydantoin"
+  },
+  {
+    "alias": "도데케인",
+    "section": "f",
+    "no": 800,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dodecane"
+  },
+  {
+    "alias": "에칠헥실메톡시신나메이트",
+    "section": "f",
+    "no": 806,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ethylhexyl Methoxycinnamate"
+  },
+  {
+    "alias": "실리카다이메틸실릴레이트",
+    "section": "f",
+    "no": 810,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Silica Dimethyl Silylate"
+  },
+  {
+    "alias": "데케인",
+    "section": "f",
+    "no": 830,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Decane"
+  },
+  {
+    "alias": "노네인",
+    "section": "f",
+    "no": 831,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Nonane",
+    "cas": "111-84-2"
+  },
+  {
+    "alias": "폴리부텐",
+    "section": "f",
+    "no": 832,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polybutene"
+  },
+  {
+    "alias": "미르센올",
+    "section": "f",
+    "no": 863,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Myrcenol"
+  },
+  {
+    "alias": "클로로자일레놀",
+    "section": "f",
+    "no": 889,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chloroxylenol"
+  },
+  {
+    "alias": "에틸리날룰",
+    "section": "f",
+    "no": 917,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ethyl Linalool"
+  },
+  {
+    "alias": "머스크케톤",
+    "section": "f",
+    "no": 928,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Musk Ketone"
+  },
+  {
+    "alias": "메틸리시놀리에이트",
+    "section": "f",
+    "no": 934,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Methyl Ricinoleate"
+  },
+  {
+    "alias": "자일렌",
+    "section": "f",
+    "no": 935,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Xylene"
+  },
+  {
+    "alias": "1,2-헥산다이올",
+    "section": "f",
+    "no": 965,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "1,2-Hexanediol"
+  },
+  {
+    "alias": "부톡시다이글라이콜",
+    "section": "f",
+    "no": 991,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Butoxydiglycol"
+  },
+  {
+    "alias": "부틸벤조에이트",
+    "section": "f",
+    "no": 996,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Butyl Benzoate"
+  },
+  {
+    "alias": "시트로넬알",
+    "section": "f",
+    "no": 1086,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Citronellal"
+  },
+  {
+    "alias": "소듐티오시아네이트",
+    "section": "f",
+    "no": 1100,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Thiocyanate"
+  },
+  {
+    "alias": "펜타에리스리틸테트라-다이-t-부틸하이드록시하이드로신나메이트",
+    "section": "f",
+    "no": 1103,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Pentaerythrityl Tetra-di-t-butyl Hydroxyhydrocinnamate"
+  },
+  {
+    "alias": "아세틸세드렌",
+    "section": "f",
+    "no": 1155,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Acetyl Cedrene",
+    "cas": "32388-55-9"
+  },
+  {
+    "alias": "세드롤",
+    "section": "f",
+    "no": 1181,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Cedrol"
+  },
+  {
+    "alias": "네오헤스페리딘다이하이드로칼콘",
+    "section": "f",
+    "no": 1183,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Neohesperidin Dihydrochalcone"
+  },
+  {
+    "alias": "운데케인",
+    "section": "f",
+    "no": 1259,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Undecane"
+  },
+  {
+    "alias": "벤조페논-4",
+    "section": "f",
+    "no": 1375,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzophenone-4",
+    "cas": "4065-45-6"
+  },
+  {
+    "alias": "구아이아줄렌",
+    "section": "f",
+    "no": 1403,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Guaiazulene",
+    "cas": "489-84-9"
+  },
+  {
+    "alias": "마그놀올",
+    "section": "f",
+    "no": 1448,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Magnolol"
+  },
+  {
+    "alias": "o-크레졸",
+    "section": "f",
+    "no": 1449,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "o-Cresol"
+  },
+  {
+    "alias": "m-크레졸",
+    "section": "f",
+    "no": 1450,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "m-Cresol"
+  },
+  {
+    "alias": "카바크롤",
+    "section": "f",
+    "no": 1459,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Carvacrol"
+  },
+  {
+    "alias": "4-하이드록시벤조익애씨드",
+    "section": "f",
+    "no": 1476,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "4-Hydroxybenzoic Acid"
+  },
+  {
+    "alias": "o-페닐페놀",
+    "section": "f",
+    "no": 1506,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "o-Phenylphenol"
+  },
+  {
+    "alias": "헥산알",
+    "section": "f",
+    "no": 1576,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hexanal"
+  },
+  {
+    "alias": "옥탄알",
+    "section": "f",
+    "no": 1578,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Octanal",
+    "cas": "124-13-0"
+  },
+  {
+    "alias": "노난알",
+    "section": "f",
+    "no": 1579,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Nonanal",
+    "cas": "124-19-6"
+  },
+  {
+    "alias": "운데카날",
+    "section": "f",
+    "no": 1580,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Undecanal",
+    "cas": "112-44-7"
+  },
+  {
+    "alias": "퍼퓨랄",
+    "section": "f",
+    "no": 1591,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Furfural"
+  },
+  {
+    "alias": "페닐아세트알데하이드",
+    "section": "f",
+    "no": 1621,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenylacetaldehyde"
+  },
+  {
+    "alias": "글루타랄",
+    "section": "f",
+    "no": 1658,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Glutaral"
+  },
+  {
+    "alias": "아세톤",
+    "section": "f",
+    "no": 1693,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Acetone"
+  },
+  {
+    "alias": "라즈베리케톤",
+    "section": "f",
+    "no": 1727,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Raspberry Ketone"
+  },
+  {
+    "alias": "플로레틴",
+    "section": "f",
+    "no": 1798,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phloretin"
+  },
+  {
+    "alias": "피페로닐아세톤",
+    "section": "f",
+    "no": 1804,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Piperonyl Acetone"
+  },
+  {
+    "alias": "포믹애씨드",
+    "section": "f",
+    "no": 1810,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Formic Acid"
+  },
+  {
+    "alias": "아이소부티릭애씨드",
+    "section": "f",
+    "no": 1813,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isobutyric Acid"
+  },
+  {
+    "alias": "레불리닉애씨드",
+    "section": "f",
+    "no": 1822,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Levulinic Acid"
+  },
+  {
+    "alias": "아디픽애씨드",
+    "section": "f",
+    "no": 1824,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Adipic Acid"
+  },
+  {
+    "alias": "제라닉애씨드",
+    "section": "f",
+    "no": 1844,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Geranic acid",
+    "cas": "459-80-3"
+  },
+  {
+    "alias": "페네틸벤조에이트",
+    "section": "f",
+    "no": 1848,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenethyl Benzoate"
+  },
+  {
+    "alias": "벤즈알데하이드",
+    "section": "f",
+    "no": 1865,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzaldehyde",
+    "cas": "100-52-7"
+  },
+  {
+    "alias": "다이부틸세바케이트",
+    "section": "f",
+    "no": 1965,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dibutyl Sebacate"
+  },
+  {
+    "alias": "메틸신나메이트",
+    "section": "f",
+    "no": 1979,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methyl Cinnamate",
+    "cas": "103-26-4"
+  },
+  {
+    "alias": "벤질신나메이트",
+    "section": "f",
+    "no": 1988,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzyl Cinnamate",
+    "cas": "103-41-3"
+  },
+  {
+    "alias": "메틸벤조에이트",
+    "section": "f",
+    "no": 2023,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methyl Benzoate",
+    "cas": "93-58-3"
+  },
+  {
+    "alias": "프로필벤조에이트",
+    "section": "f",
+    "no": 2024,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Propyl Benzoate"
+  },
+  {
+    "alias": "아이소프로필벤조에이트",
+    "section": "f",
+    "no": 2026,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isopropyl Benzoate"
+  },
+  {
+    "alias": "아이소부틸벤조에이트",
+    "section": "f",
+    "no": 2027,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isobutyl Benzoate"
+  },
+  {
+    "alias": "메틸살리실레이트",
+    "section": "f",
+    "no": 2043,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methyl Salicylate",
+    "cas": "119-36-8"
+  },
+  {
+    "alias": "벤질살리실레이트",
+    "section": "f",
+    "no": 2048,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzyl Salicylate",
+    "cas": "118-58-1"
+  },
+  {
+    "alias": "다이메틸아디페이트",
+    "section": "f",
+    "no": 2166,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dimethyl Adipate"
+  },
+  {
+    "alias": "다이프로필아디페이트",
+    "section": "f",
+    "no": 2167,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dipropyl Adipate"
+  },
+  {
+    "alias": "다이아이소프로필아디페이트",
+    "section": "f",
+    "no": 2168,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Diisopropyl Adipate"
+  },
+  {
+    "alias": "다이아이소부틸아디페이트",
+    "section": "f",
+    "no": 2169,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Diisobutyl Adipate"
+  },
+  {
+    "alias": "메틸니코티네이트",
+    "section": "f",
+    "no": 2190,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methyl Nicotinate",
+    "cas": "93-60-7"
+  },
+  {
+    "alias": "아이소프로필아민",
+    "section": "f",
+    "no": 2299,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isopropylamine"
+  },
+  {
+    "alias": "캡사이신",
+    "section": "f",
+    "no": 2326,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Capsaicin"
+  },
+  {
+    "alias": "p-시멘",
+    "section": "f",
+    "no": 2468,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "p-Cymene"
+  },
+  {
+    "alias": "미르센",
+    "section": "f",
+    "no": 2469,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Myrcene",
+    "cas": "123-35-3"
+  },
+  {
+    "alias": "터피놀렌",
+    "section": "f",
+    "no": 2470,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Terpinolene",
+    "cas": "586-62-9"
+  },
+  {
+    "alias": "테오브로민",
+    "section": "f",
+    "no": 2481,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Theobromine",
+    "cas": "83-67-0"
+  },
+  {
+    "alias": "수소",
+    "section": "f",
+    "no": 2486,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydrogen"
+  },
+  {
+    "alias": "질소",
+    "section": "f",
+    "no": 2487,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Nitrogen"
+  },
+  {
+    "alias": "트리클로산",
+    "section": "f",
+    "no": 2512,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Triclosan"
+  },
+  {
+    "alias": "소듐마그네슘플루오로실리케이트",
+    "section": "f",
+    "no": 2517,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Magnesium Fluorosilicate"
+  },
+  {
+    "alias": "마그네슘하이드로젠포스페이트",
+    "section": "f",
+    "no": 2526,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Magnesium Hydrogen Phosphate"
+  },
+  {
+    "alias": "다이포타슘포스페이트",
+    "section": "f",
+    "no": 2527,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dipotassium Phosphate"
+  },
+  {
+    "alias": "트라이소듐에이치이디티에이",
+    "section": "f",
+    "no": 2531,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Trisodium HEDTA"
+  },
+  {
+    "alias": "트라이소듐포스페이트",
+    "section": "f",
+    "no": 2532,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Trisodium Phosphate"
+  },
+  {
+    "alias": "아네솔",
+    "section": "f",
+    "no": 2539,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Anethole"
+  },
+  {
+    "alias": "소듐브로메이트",
+    "section": "f",
+    "no": 2548,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Bromate"
+  },
+  {
+    "alias": "소듐부틸파라벤",
+    "section": "f",
+    "no": 2549,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Butylparaben"
+  },
+  {
+    "alias": "펜틸렌글라이콜",
+    "section": "f",
+    "no": 2550,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Pentylene Glycol"
+  },
+  {
+    "alias": "시트로넬올",
+    "section": "f",
+    "no": 2569,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Citronellol"
+  },
+  {
+    "alias": "소듐몰리브데이트",
+    "section": "f",
+    "no": 2601,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Molybdate"
+  },
+  {
+    "alias": "티에이이디",
+    "section": "f",
+    "no": 2604,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "TAED"
+  },
+  {
+    "alias": "테트라포타슘파이로포스페이트",
+    "section": "f",
+    "no": 2605,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Tetrapotassium Pyrophosphate",
+    "cas": "7320-34-5"
+  },
+  {
+    "alias": "마그네슘포스페이트",
+    "section": "f",
+    "no": 2608,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Magnesium Phosphate"
+  },
+  {
+    "alias": "하이드로브로믹애씨드",
+    "section": "f",
+    "no": 2619,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydrobromic Acid"
+  },
+  {
+    "alias": "테트라소듐파이로포스페이트",
+    "section": "f",
+    "no": 2623,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Tetrasodium Pyrophosphate"
+  },
+  {
+    "alias": "사이클로헥세인",
+    "section": "f",
+    "no": 2624,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Cyclohexane"
+  },
+  {
+    "alias": "메칠렌비스-벤조트리아졸릴테트라메칠부틸페놀",
+    "section": "f",
+    "no": 2638,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methylene Bis-Benzotriazolyl Tetramethylbutylphenol",
+    "cas": "103597-45-1"
+  },
+  {
+    "alias": "메틸안트라닐레이트",
+    "section": "f",
+    "no": 2641,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methyl Anthranilate",
+    "cas": "134-20-3"
+  },
+  {
+    "alias": "아이소도데케인",
+    "section": "f",
+    "no": 2642,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isododecane"
+  },
+  {
+    "alias": "디소듐페닐디벤즈이미다졸테트라설포네이트",
+    "section": "f",
+    "no": 2650,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Disodium Phenyl Dibenzimidazole Tetrasulfonate"
+  },
+  {
+    "alias": "테트라소듐이디티에이",
+    "section": "f",
+    "no": 2653,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Tetrasodium EDTA"
+  },
+  {
+    "alias": "클로페네신",
+    "section": "f",
+    "no": 2654,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chlorphenesin"
+  },
+  {
+    "alias": "펜타에리스리틸테트라에틸헥사노에이트",
+    "section": "f",
+    "no": 2665,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Pentaerythrityl Tetraethylhexanoate"
+  },
+  {
+    "alias": "2-메틸레조시놀",
+    "section": "f",
+    "no": 2667,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "2-Methylresorcinol",
+    "cas": "608-25-3"
+  },
+  {
+    "alias": "멘톡시프로판다이올",
+    "section": "f",
+    "no": 2681,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Menthoxypropanediol",
+    "cas": "87061-04-9"
+  },
+  {
+    "alias": "사이클로헥산온",
+    "section": "f",
+    "no": 2696,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Cyclohexanone"
+  },
+  {
+    "alias": "소듐설파이트",
+    "section": "f",
+    "no": 2711,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Sulfite"
+  },
+  {
+    "alias": "망가니즈다이옥사이드",
+    "section": "f",
+    "no": 2731,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Manganese Dioxide",
+    "cas": "1313-13-9"
+  },
+  {
+    "alias": "2-브로모-2-나이트로프로판-1,3-디올",
+    "section": "f",
+    "no": 2737,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "2-Bromo-2-Nitropropane-1,3-Diol",
+    "cas": "52-51-7"
+  },
+  {
+    "alias": "페닐트라이메티콘",
+    "section": "f",
+    "no": 2739,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenyl Trimethicone"
+  },
+  {
+    "alias": "메타크릴릭애씨드",
+    "section": "f",
+    "no": 2747,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Methacrylic Acid"
+  },
+  {
+    "alias": "나이트릭애씨드",
+    "section": "f",
+    "no": 2748,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Nitric Acid",
+    "cas": "7697-37-2"
+  },
+  {
+    "alias": "소듐나이트라이트",
+    "section": "f",
+    "no": 2763,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Nitrite"
+  },
+  {
+    "alias": "에칠헥실트리아존",
+    "section": "f",
+    "no": 2774,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ethylhexyl Triazone"
+  },
+  {
+    "alias": "아미노메틸프로판올",
+    "section": "f",
+    "no": 2775,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Aminomethyl Propanol"
+  },
+  {
+    "alias": "에틸렌브라실레이트",
+    "section": "f",
+    "no": 2776,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ethylene Brassylate"
+  },
+  {
+    "alias": "아이소헥사데칸",
+    "section": "f",
+    "no": 2777,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isohexadecane"
+  },
+  {
+    "alias": "소듐실리케이트",
+    "section": "f",
+    "no": 2781,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Silicate"
+  },
+  {
+    "alias": "트라넥사믹애씨드",
+    "section": "f",
+    "no": 2782,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Tranexamic Acid"
+  },
+  {
+    "alias": "소듐하이포클로라이트",
+    "section": "f",
+    "no": 2784,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Hypochlorite"
+  },
+  {
+    "alias": "옥토크릴렌",
+    "section": "f",
+    "no": 2800,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Octocrylene"
+  },
+  {
+    "alias": "에칠헥실디메칠파바",
+    "section": "f",
+    "no": 2802,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ethylhexyl Dimethyl PABA"
+  },
+  {
+    "alias": "호모살레이트",
+    "section": "f",
+    "no": 2805,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Homosalate"
+  },
+  {
+    "alias": "벤조페논-5",
+    "section": "f",
+    "no": 2806,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzophenone-5",
+    "cas": "6628-37-1"
+  },
+  {
+    "alias": "벤조페논-3",
+    "section": "f",
+    "no": 2811,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Benzophenone-3",
+    "cas": "131-57-7"
+  },
+  {
+    "alias": "부틸메톡시디벤조일메탄",
+    "section": "f",
+    "no": 2816,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Butyl Methoxydibenzoylmethane",
+    "cas": "70356-09-1"
+  },
+  {
+    "alias": "비스-에칠헥실옥시페놀메톡시페닐트리아진",
+    "section": "f",
+    "no": 2817,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Bis-Ethylhexyloxyphenol Methoxyphenyl Triazine",
+    "cas": "187393-00-6"
+  },
+  {
+    "alias": "트리스-바이페닐트라이아진",
+    "section": "f",
+    "no": 2818,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Tris-Biphenyl Triazine"
+  },
+  {
+    "alias": "산성적색92호",
+    "section": "f",
+    "no": 2854,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Acid Red 92",
+    "cas": "18472-87-2"
+  },
+  {
+    "alias": "클로로펜",
+    "section": "f",
+    "no": 2909,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chlorophene"
+  },
+  {
+    "alias": "벤질헤미포름알",
+    "section": "f",
+    "no": 2910,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Benzylhemiformal"
+  },
+  {
+    "alias": "소듐o-페닐페네이트",
+    "section": "f",
+    "no": 2911,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium o-Phenylphenate"
+  },
+  {
+    "alias": "포타슘o-페닐페네이트",
+    "section": "f",
+    "no": 2912,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium o-Phenylphenate"
+  },
+  {
+    "alias": "엠이에이o-페닐페네이트",
+    "section": "f",
+    "no": 2913,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "MEA o-Phenylphenate"
+  },
+  {
+    "alias": "5-브로모-5-나이트로-1,3-디옥산",
+    "section": "f",
+    "no": 2915,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "5-Bromo-5-Nitro-1,3-Dioxane",
+    "cas": "30007-47-7"
+  },
+  {
+    "alias": "아이소프로필파라벤",
+    "section": "f",
+    "no": 2918,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isopropylparaben"
+  },
+  {
+    "alias": "아이소부틸파라벤",
+    "section": "f",
+    "no": 2919,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Isobutylparaben"
+  },
+  {
+    "alias": "소듐프로필파라벤",
+    "section": "f",
+    "no": 2921,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Propylparaben"
+  },
+  {
+    "alias": "포타슘부틸파라벤",
+    "section": "f",
+    "no": 2922,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Butylparaben"
+  },
+  {
+    "alias": "포타슘프로필파라벤",
+    "section": "f",
+    "no": 2923,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Propylparaben"
+  },
+  {
+    "alias": "소듐아이소부틸파라벤",
+    "section": "f",
+    "no": 2924,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Isobutylparaben"
+  },
+  {
+    "alias": "클로헥시딘",
+    "section": "f",
+    "no": 2925,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chlorhexidine"
+  },
+  {
+    "alias": "메칠이소치아졸리논",
+    "section": "f",
+    "no": 2929,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methylisothiazolinone",
+    "cas": "2682-20-4"
+  },
+  {
+    "alias": "클림바졸",
+    "section": "f",
+    "no": 2930,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Climbazole"
+  },
+  {
+    "alias": "헥사미딘",
+    "section": "f",
+    "no": 2931,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hexamidine"
+  },
+  {
+    "alias": "헥사미딘다이이세티오네이트",
+    "section": "f",
+    "no": 2932,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hexamidine Diisethionate"
+  },
+  {
+    "alias": "헥사미딘파라벤",
+    "section": "f",
+    "no": 2933,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hexamidine Paraben"
+  },
+  {
+    "alias": "7-에틸바이사이클로옥사졸리딘",
+    "section": "f",
+    "no": 2939,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "7-Ethylbicyclooxazolidine"
+  },
+  {
+    "alias": "소듐포메이트",
+    "section": "f",
+    "no": 2940,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Formate"
+  },
+  {
+    "alias": "헥세티딘",
+    "section": "f",
+    "no": 2941,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hexetidine"
+  },
+  {
+    "alias": "포타슘파라벤",
+    "section": "f",
+    "no": 2942,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Paraben"
+  },
+  {
+    "alias": "소듐메틸파라벤",
+    "section": "f",
+    "no": 2943,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Methylparaben"
+  },
+  {
+    "alias": "소듐파라벤",
+    "section": "f",
+    "no": 2945,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Paraben"
+  },
+  {
+    "alias": "포타슘메틸파라벤",
+    "section": "f",
+    "no": 2946,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Methylparaben"
+  },
+  {
+    "alias": "칼슘파라벤",
+    "section": "f",
+    "no": 2947,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calcium Paraben"
+  },
+  {
+    "alias": "피록톤올아민",
+    "section": "f",
+    "no": 2950,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Piroctone Olamine"
+  },
+  {
+    "alias": "암모늄설파이트",
+    "section": "f",
+    "no": 2952,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonium Sulfite"
+  },
+  {
+    "alias": "포타슘메타바이설파이트",
+    "section": "f",
+    "no": 2955,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Metabisulfite"
+  },
+  {
+    "alias": "아이오도프로피닐부틸카바메이트",
+    "section": "f",
+    "no": 2956,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Iodopropynyl Butylcarbamate"
+  },
+  {
+    "alias": "쿼터늄-15",
+    "section": "f",
+    "no": 2958,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Quaternium-15"
+  },
+  {
+    "alias": "페녹시이소프로판올",
+    "section": "f",
+    "no": 2959,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenoxyisopropanol"
+  },
+  {
+    "alias": "페닐머큐릭벤조에이트",
+    "section": "f",
+    "no": 2960,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenyl Mercuric Benzoate"
+  },
+  {
+    "alias": "페닐머큐릭보레이트",
+    "section": "f",
+    "no": 2961,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenyl Mercuric Borate"
+  },
+  {
+    "alias": "페닐머큐릭브로마이드",
+    "section": "f",
+    "no": 2962,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenyl Mercuric Bromide"
+  },
+  {
+    "alias": "페닐머큐릭클로라이드",
+    "section": "f",
+    "no": 2963,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenyl Mercuric Chloride"
+  },
+  {
+    "alias": "칼슘살리실레이트",
+    "section": "f",
+    "no": 2965,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Calcium Salicylate",
+    "cas": "824-35-1"
+  },
+  {
+    "alias": "엠이에이-살리실레이트",
+    "section": "f",
+    "no": 2967,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "MEA-Salicylate",
+    "cas": "59866-70-5"
+  },
+  {
+    "alias": "포타슘살리실레이트",
+    "section": "f",
+    "no": 2968,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Potassium Salicylate",
+    "cas": "578-36-9"
+  },
+  {
+    "alias": "티이에이-살리실레이트",
+    "section": "f",
+    "no": 2969,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "TEA-Salicylate",
+    "cas": "2174-16-5"
+  },
+  {
+    "alias": "실버클로라이드",
+    "section": "f",
+    "no": 2970,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Silver Chloride"
+  },
+  {
+    "alias": "칼슘솔베이트",
+    "section": "f",
+    "no": 2971,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calcium Sorbate"
+  },
+  {
+    "alias": "소듐솔베이트",
+    "section": "f",
+    "no": 2972,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Sorbate"
+  },
+  {
+    "alias": "운데실레닉애씨드",
+    "section": "f",
+    "no": 2974,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Undecylenic Acid"
+  },
+  {
+    "alias": "포타슘운데실레네이트",
+    "section": "f",
+    "no": 2975,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Undecylenate"
+  },
+  {
+    "alias": "소듐운데실레네이트",
+    "section": "f",
+    "no": 2976,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Undecylenate"
+  },
+  {
+    "alias": "칼슘운데실레네이트",
+    "section": "f",
+    "no": 2977,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calcium Undecylenate"
+  },
+  {
+    "alias": "티이에이-운데실레네이트",
+    "section": "f",
+    "no": 2978,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "TEA-Undecylenate"
+  },
+  {
+    "alias": "엠이에이-운데실레네이트",
+    "section": "f",
+    "no": 2979,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "MEA-Undecylenate"
+  },
+  {
+    "alias": "4-아미노-m-크레솔",
+    "section": "f",
+    "no": 2984,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "4-Amino-m-cresol",
+    "cas": "2835-99-6"
+  },
+  {
+    "alias": "m-아미노페놀",
+    "section": "f",
+    "no": 2995,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "m-Aminophenol",
+    "cas": "591-27-5"
+  },
+  {
+    "alias": "m-아미노페놀에이치씨엘",
+    "section": "f",
+    "no": 2996,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "m-Aminophenol HCl"
+  },
+  {
+    "alias": "암모늄플루오로실리케이트",
+    "section": "f",
+    "no": 3002,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonium Fluorosilicate"
+  },
+  {
+    "alias": "다이아미노피리미딘옥사이드",
+    "section": "f",
+    "no": 3016,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Diaminopyrimidine Oxide"
+  },
+  {
+    "alias": "다이하이드록시인돌린",
+    "section": "f",
+    "no": 3018,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Dihydroxyindoline",
+    "cas": "29539-03-5"
+  },
+  {
+    "alias": "글라이옥살",
+    "section": "f",
+    "no": 3026,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Glyoxal"
+  },
+  {
+    "alias": "징크퍼옥사이드",
+    "section": "f",
+    "no": 3029,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Zinc Peroxide"
+  },
+  {
+    "alias": "하이드록시벤조모르폴린",
+    "section": "f",
+    "no": 3030,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydroxybenzomorpholine"
+  },
+  {
+    "alias": "하이드록시에틸-3,4-메틸렌다이옥시아닐린에이치씨엘",
+    "section": "f",
+    "no": 3037,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydroxyethyl-3,4-Methylenedioxyaniline HCl"
+  },
+  {
+    "alias": "4-하이드록시프로필아미노-3-나이트로페놀",
+    "section": "f",
+    "no": 3042,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "4-Hydroxypropylamino-3-Nitrophenol",
+    "cas": "92952-81-3"
+  },
+  {
+    "alias": "하이드록시프로필비스(N-하이드록시에틸-p-페닐렌다이아민)에이치씨엘",
+    "section": "f",
+    "no": 3043,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Hydroxypropyl bis(N-Hydroxyethyl-p-Phenylenediamine) HCl",
+    "cas": "128729-28-2"
+  },
+  {
+    "alias": "6-히드록시인돌",
+    "section": "f",
+    "no": 3044,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "6-Hydroxyindole",
+    "cas": "2380-86-1"
+  },
+  {
+    "alias": "리튬하이드록사이드",
+    "section": "f",
+    "no": 3045,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Lithium Hydroxide"
+  },
+  {
+    "alias": "마그네슘플루오라이드",
+    "section": "f",
+    "no": 3046,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Magnesium Fluoride"
+  },
+  {
+    "alias": "마그네슘플루오로실리케이트",
+    "section": "f",
+    "no": 3047,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Magnesium Fluorosilicate"
+  },
+  {
+    "alias": "6-메톡시-2-메틸아미노-3-아미노피리딘에이치씨엘",
+    "section": "f",
+    "no": 3052,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "6-Methoxy-2-methylamino-3-aminopyridine HCL"
+  },
+  {
+    "alias": "1,5-디히드록시나프탈렌",
+    "section": "f",
+    "no": 3061,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "1,5-Naphthalenediol",
+    "cas": "83-56-7"
+  },
+  {
+    "alias": "p-니트로-o-페닐렌디아민",
+    "section": "f",
+    "no": 3071,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "4-Nitro-o-Phenylenediamine",
+    "cas": "99-56-9"
+  },
+  {
+    "alias": "염산p-페닐렌디아민",
+    "section": "f",
+    "no": 3074,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "p-Phenylenediamine HCl",
+    "cas": "624-18-0"
+  },
+  {
+    "alias": "페닐메틸피라졸론",
+    "section": "f",
+    "no": 3076,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenyl Methyl Pyrazolone"
+  },
+  {
+    "alias": "포타슘플루오로실리케이트",
+    "section": "f",
+    "no": 3079,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Fluorosilicate"
+  },
+  {
+    "alias": "소듐플루오로실리케이트",
+    "section": "f",
+    "no": 3088,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Fluorosilicate"
+  },
+  {
+    "alias": "스태노우스플루오라이드",
+    "section": "f",
+    "no": 3090,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Stannous Fluoride"
+  },
+  {
+    "alias": "스트론튬퍼옥사이드",
+    "section": "f",
+    "no": 3095,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Strontium Peroxide"
+  },
+  {
+    "alias": "톨루엔",
+    "section": "f",
+    "no": 3099,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Toluene"
+  },
+  {
+    "alias": "톨루엔-2,5-디아민",
+    "section": "f",
+    "no": 3100,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Toluene-2,5-Diamine"
+  },
+  {
+    "alias": "클로라민T",
+    "section": "f",
+    "no": 3102,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chloramine T"
+  },
+  {
+    "alias": "징크페놀설포네이트",
+    "section": "f",
+    "no": 3106,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Zinc Phenolsulfonate"
+  },
+  {
+    "alias": "포타슘카보네이트",
+    "section": "f",
+    "no": 3141,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Carbonate"
+  },
+  {
+    "alias": "소듐카보네이트",
+    "section": "f",
+    "no": 3142,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Carbonate"
+  },
+  {
+    "alias": "징크운데실레네이트",
+    "section": "f",
+    "no": 3145,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Zinc Undecylenate"
+  },
+  {
+    "alias": "암모늄벤조에이트",
+    "section": "f",
+    "no": 3262,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonium Benzoate"
+  },
+  {
+    "alias": "칼슘벤조에이트",
+    "section": "f",
+    "no": 3263,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calcium Benzoate"
+  },
+  {
+    "alias": "포타슘벤조에이트",
+    "section": "f",
+    "no": 3264,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Benzoate"
+  },
+  {
+    "alias": "마그네슘벤조에이트",
+    "section": "f",
+    "no": 3265,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Magnesium Benzoate"
+  },
+  {
+    "alias": "엠이에이-벤조에이트",
+    "section": "f",
+    "no": 3267,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "MEA-Benzoate"
+  },
+  {
+    "alias": "페닐벤조에이트",
+    "section": "f",
+    "no": 3268,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenyl Benzoate"
+  },
+  {
+    "alias": "메틸2-옥티노에이트",
+    "section": "f",
+    "no": 3273,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Methyl 2-Octynoate",
+    "cas": "111-12-6"
+  },
+  {
+    "alias": "로즈케톤-5",
+    "section": "f",
+    "no": 3281,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Rose Ketone-5",
+    "cas": "33673-71-1"
+  },
+  {
+    "alias": "5-아미노-4-클로로-o-크레솔에이치씨엘",
+    "section": "f",
+    "no": 3289,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "5-Amino-4-Chloro-o-Cresol HCl"
+  },
+  {
+    "alias": "2-메틸-1-나프톨",
+    "section": "f",
+    "no": 3292,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "2-Methyl-1-Naphthol"
+  },
+  {
+    "alias": "염기성적색51호",
+    "section": "f",
+    "no": 3298,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Basic Red 51"
+  },
+  {
+    "alias": "p-아미노페놀",
+    "section": "f",
+    "no": 3301,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "p-Aminophenol"
+  },
+  {
+    "alias": "염기성황색87호",
+    "section": "f",
+    "no": 3303,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Basic Yellow 87"
+  },
+  {
+    "alias": "염기성등색31호",
+    "section": "f",
+    "no": 3304,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Basic Orange 31"
+  },
+  {
+    "alias": "2,6-디아미노피리딘",
+    "section": "f",
+    "no": 3310,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "2,6-Diaminopyridine",
+    "cas": "141-86-6"
+  },
+  {
+    "alias": "2,5,6-트라이아미노-4-피리미딘올설페이트",
+    "section": "f",
+    "no": 3319,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "2,5,6-Triamino-4-Pyrimidinol Sulfate"
+  },
+  {
+    "alias": "합성왁스",
+    "section": "f",
+    "no": 3349,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Synthetic Wax"
+  },
+  {
+    "alias": "소듐스타네이트",
+    "section": "f",
+    "no": 3350,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Stannate"
+  },
+  {
+    "alias": "비닐다이메티콘/메티콘실세스퀴옥세인크로스폴리머",
+    "section": "f",
+    "no": 3351,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Vinyl Dimethicone/Methicone Silsesquioxane Crosspolymer"
+  },
+  {
+    "alias": "헥사다이메트린클로라이드",
+    "section": "f",
+    "no": 3352,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hexadimethrine Chloride"
+  },
+  {
+    "alias": "테트라소듐에티드로네이트",
+    "section": "f",
+    "no": 3354,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Tetrasodium Etidronate"
+  },
+  {
+    "alias": "폴리쿼터늄-6",
+    "section": "f",
+    "no": 3355,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-6"
+  },
+  {
+    "alias": "소듐메타실리케이트",
+    "section": "f",
+    "no": 3356,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Metasilicate"
+  },
+  {
+    "alias": "트라이메틸실록시페닐다이메티콘",
+    "section": "f",
+    "no": 3357,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Trimethylsiloxyphenyl Dimethicone"
+  },
+  {
+    "alias": "합성플루오르플로고파이트",
+    "section": "f",
+    "no": 3358,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Synthetic Fluorphlogopite"
+  },
+  {
+    "alias": "오조케라이트",
+    "section": "f",
+    "no": 3359,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ozokerite"
+  },
+  {
+    "alias": "사이클로헥사실록세인",
+    "section": "f",
+    "no": 3361,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Cyclohexasiloxane",
+    "cas": "540-97-6"
+  },
+  {
+    "alias": "소듐폴리메타크릴레이트",
+    "section": "f",
+    "no": 3364,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Polymethacrylate"
+  },
+  {
+    "alias": "프로필렌카보네이트",
+    "section": "f",
+    "no": 3365,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Propylene Carbonate"
+  },
+  {
+    "alias": "피이지/피피지-17/18다이메티콘",
+    "section": "f",
+    "no": 3366,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "PEG/PPG-17/18 Dimethicone"
+  },
+  {
+    "alias": "트라이메틸실록시실리케이트",
+    "section": "f",
+    "no": 3367,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Trimethylsiloxysilicate"
+  },
+  {
+    "alias": "폴리프로필실세스퀴옥세인",
+    "section": "f",
+    "no": 3368,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polypropylsilsesquioxane"
+  },
+  {
+    "alias": "다이메티콘크로스폴리머",
+    "section": "f",
+    "no": 3370,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dimethicone Crosspolymer"
+  },
+  {
+    "alias": "폴리아크릴아미도메틸벤질리덴캠퍼",
+    "section": "f",
+    "no": 3372,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyacrylamidomethyl Benzylidene Camphor"
+  },
+  {
+    "alias": "소듐폴리아크릴레이트",
+    "section": "f",
+    "no": 3373,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Polyacrylate"
+  },
+  {
+    "alias": "아크릴레이트코폴리머",
+    "section": "f",
+    "no": 3374,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Acrylates Copolymer"
+  },
+  {
+    "alias": "하이드록시에틸아크릴레이트/소듐아크릴로일다이메틸타우레이트코폴리머",
+    "section": "f",
+    "no": 3379,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydroxyethyl Acrylate/Sodium Acryloyldimethyl Taurate Copolymer"
+  },
+  {
+    "alias": "하이드록시에틸피페라진에탄설포닉애씨드",
+    "section": "f",
+    "no": 3380,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydroxyethylpiperazine Ethane Sulfonic Acid"
+  },
+  {
+    "alias": "하이드록시프로필구아",
+    "section": "f",
+    "no": 3381,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydroxypropyl Guar"
+  },
+  {
+    "alias": "하이드록시프로필구아하이드록시프로필트라이모늄클로라이드",
+    "section": "f",
+    "no": 3382,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydroxypropyl Guar Hydroxypropyltrimonium Chloride"
+  },
+  {
+    "alias": "리튬마그네슘소듐실리케이트",
+    "section": "f",
+    "no": 3384,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Lithium Magnesium Sodium Silicate",
+    "cas": "53320-86-8"
+  },
+  {
+    "alias": "몬모릴로나이트",
+    "section": "f",
+    "no": 3385,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Montmorillonite",
+    "cas": "1318-93-0"
+  },
+  {
+    "alias": "펜타소듐에틸렌다이아민테트라메틸렌포스포네이트",
+    "section": "f",
+    "no": 3386,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Pentasodium Ethylenediamine Tetramethylene Phosphonate"
+  },
+  {
+    "alias": "페닐에틸레조시놀",
+    "section": "f",
+    "no": 3388,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Phenylethyl Resorcinol"
+  },
+  {
+    "alias": "폴리쿼터늄-11",
+    "section": "f",
+    "no": 3390,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-11"
+  },
+  {
+    "alias": "폴리쿼터늄-16",
+    "section": "f",
+    "no": 3391,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-16"
+  },
+  {
+    "alias": "폴리쿼터늄-39",
+    "section": "f",
+    "no": 3392,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-39"
+  },
+  {
+    "alias": "폴리쿼터늄-44",
+    "section": "f",
+    "no": 3394,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-44"
+  },
+  {
+    "alias": "폴리쿼터늄-47",
+    "section": "f",
+    "no": 3395,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-47"
+  },
+  {
+    "alias": "폴리쿼터늄-5",
+    "section": "f",
+    "no": 3396,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-5"
+  },
+  {
+    "alias": "폴리쿼터늄-55",
+    "section": "f",
+    "no": 3397,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Polyquaternium-55"
+  },
+  {
+    "alias": "피티에프이",
+    "section": "f",
+    "no": 3398,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "PTFE"
+  },
+  {
+    "alias": "부석",
+    "section": "f",
+    "no": 3399,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Pumice",
+    "cas": "1332-09-8"
+  },
+  {
+    "alias": "피브이엠/엠에이코폴리머",
+    "section": "f",
+    "no": 3400,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "PVM/MA Copolymer"
+  },
+  {
+    "alias": "소듐데하이드로아세테이트",
+    "section": "f",
+    "no": 3401,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Dehydroacetate"
+  },
+  {
+    "alias": "스타이렌/아크릴레이트코폴리머",
+    "section": "f",
+    "no": 3402,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Styrene/Acrylates Copolymer"
+  },
+  {
+    "alias": "토르말린",
+    "section": "f",
+    "no": 3403,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Tourmaline"
+  },
+  {
+    "alias": "브이피/브이에이코폴리머",
+    "section": "f",
+    "no": 3405,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "VP/VA Copolymer",
+    "cas": "25086-89-9"
+  },
+  {
+    "alias": "4-터피네올",
+    "section": "f",
+    "no": 3406,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "4-Terpineol"
+  },
+  {
+    "alias": "4-부틸레조시놀",
+    "section": "f",
+    "no": 3409,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "4-Butylresorcinol",
+    "cas": "18979-61-8"
+  },
+  {
+    "alias": "알루미나",
+    "section": "f",
+    "no": 3410,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Alumina"
+  },
+  {
+    "alias": "알루미늄클로라이드",
+    "section": "f",
+    "no": 3411,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Aluminum Chloride"
+  },
+  {
+    "alias": "아미노메틸프로판다이올",
+    "section": "f",
+    "no": 3412,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Aminomethyl Propanediol"
+  },
+  {
+    "alias": "암모늄아크릴레이트코폴리머",
+    "section": "f",
+    "no": 3413,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonium Acrylates Copolymer"
+  },
+  {
+    "alias": "암모늄티오글라이콜레이트",
+    "section": "f",
+    "no": 3414,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Ammonium Thioglycolate"
+  },
+  {
+    "alias": "에이엠피-아크릴레이트코폴리머",
+    "section": "f",
+    "no": 3416,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "AMP-Acrylates Copolymer"
+  },
+  {
+    "alias": "비스-아미노프로필다이메티콘",
+    "section": "f",
+    "no": 3420,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Bis-Aminopropyl Dimethicone",
+    "cas": "106214-84-0"
+  },
+  {
+    "alias": "비스-피이지-12다이메티콘",
+    "section": "f",
+    "no": 3421,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Bis-PEG-12 Dimethicone"
+  },
+  {
+    "alias": "보론나이트라이드",
+    "section": "f",
+    "no": 3422,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Boron Nitride",
+    "cas": "10043-11-5"
+  },
+  {
+    "alias": "부틸옥틸살리실레이트",
+    "section": "f",
+    "no": 3424,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Butyloctyl Salicylate",
+    "cas": "190085-41-7"
+  },
+  {
+    "alias": "코카미도프로필다이메틸아민",
+    "section": "f",
+    "no": 3438,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Cocamidopropyl Dimethylamine"
+  },
+  {
+    "alias": "코카미도프로필피지-다이모늄클로라이드",
+    "section": "f",
+    "no": 3439,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Cocamidopropyl PG-Dimonium Chloride"
+  },
+  {
+    "alias": "다이암모늄다이티오다이글라이콜레이트",
+    "section": "f",
+    "no": 3443,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Diammonium Dithiodiglycolate"
+  },
+  {
+    "alias": "다이메틸아이소소바이드",
+    "section": "f",
+    "no": 3448,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dimethyl Isosorbide"
+  },
+  {
+    "alias": "다이메틸메톡시크로만올",
+    "section": "f",
+    "no": 3449,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dimethylmethoxy Chromanol"
+  },
+  {
+    "alias": "구아하이드록시프로필트라이모늄클로라이드",
+    "section": "f",
+    "no": 3456,
+    "source": "MFDS 화장품 원료성분정보",
+    "en": "Guar Hydroxypropyltrimonium Chloride",
+    "cas": "65497-29-2"
+  },
+  {
+    "alias": "하이드로제네이티드폴리사이클로펜타다이엔",
+    "section": "f",
+    "no": 3459,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydrogenated Polycyclopentadiene"
+  },
+  {
+    "alias": "하이드로제네이티드폴리데센",
+    "section": "f",
+    "no": 3460,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Hydrogenated Polydecene"
+  },
+  {
+    "alias": "소듐아이소프로필파라벤",
+    "section": "f",
+    "no": 3487,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Isopropylparaben"
+  },
+  {
+    "alias": "다이메틸올에틸렌티오우레아",
+    "section": "f",
+    "no": 3491,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Dimethylol Ethylene Thiourea"
+  },
+  {
+    "alias": "포타슘나이트레이트",
+    "section": "f",
+    "no": 3516,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Potassium Nitrate"
+  },
+  {
+    "alias": "소듐나이트레이트",
+    "section": "f",
+    "no": 3517,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Nitrate"
+  },
+  {
+    "alias": "칼슘옥사이드",
+    "section": "f",
+    "no": 3531,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calcium Oxide"
+  },
+  {
+    "alias": "소듐페로시아나이드",
+    "section": "f",
+    "no": 3533,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Sodium Ferrocyanide"
+  },
+  {
+    "alias": "칼슘실리케이트",
+    "section": "f",
+    "no": 3537,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Calcium Silicate"
+  },
+  {
+    "alias": "클로린다이옥사이드",
+    "section": "f",
+    "no": 3543,
+    "source": "MFDS 화장품 원료성분정보 (영문 표준명 일치, CAS 미기재)",
+    "en": "Chlorine Dioxide"
   }
 ]
