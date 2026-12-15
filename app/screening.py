@@ -487,6 +487,10 @@ _RE_HIGH1 = re.compile(
     r"\b(?:" + "|".join(re.escape(t).replace(r"\ ", r"\s*") for t in _HIGH1_LATIN)
     + r")\b|" + "|".join(_HIGH1_KOREAN))
 _RE_HIGH2 = re.compile("|".join(_HIGH2_WORDS))
+# Mask only known harmless substrings for HIGH2, retaining plural/compound risks.
+# The 301/1360 audit includes phosphate spellings fosfat/posfat and the OCR forms
+# "Metaf osfat" / "Bulfate". Never mask a whole token or the original HIGH1 input.
+_RE_HIGH2_NONRISK = re.compile(r"sulfat|sulphat|fosfat|posfat|metaf\s+osfat|bulfate|cowberry")
 _RE_MED = re.compile(r"enzyme|microbial|fermentation|flavo[u]?r|glycerin|glycerol|emulsifier|mono|diglyceride|e471|ethanol|alcohol|solvent|oleic|stearic|polysorbate|lecithin|colou?r|carmine|cochineal|코치닐|카민")
 
 
@@ -797,7 +801,8 @@ def _kma_related_rows(text):
 def analyze_text_risk(text, *, kma_name_only=True):
     """v1 analyzeMaterialTextRisk 이식 — 키워드 기반 high/medium/low."""
     keys = _name_keys(text)
-    if any(_RE_HIGH1.search(t) or _RE_HIGH2.search(t) for t in keys):
+    if any(_RE_HIGH1.search(t) or _RE_HIGH2.search(_RE_HIGH2_NONRISK.sub(" ", t))
+           for t in keys):
         return "high"
     # Benzyl Alcohol 등의 정확한 물질명에 들어간 alcohol은 ethanol의 별칭이
     # 아니다. 부가 텍스트가 있거나 이름/CAS가 불일치하면 이 구분을 적용하지 않는다.
@@ -1071,7 +1076,7 @@ def _by_uid(uid):
     for it in (_CACHE.get("items") or []):
         if getattr(it, "ingredient_uid", None) == uid:
             return it
-    for it in (_CACHE.get("by_alias") or {}).values():
+    for it in (*(_CACHE.get("by_alias") or {}).values(), *(_CACHE.get("by_e") or {}).values()):
         if getattr(it, "ingredient_uid", None) == uid:
             return it
     return None

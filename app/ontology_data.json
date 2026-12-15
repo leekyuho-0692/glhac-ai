@@ -5596,7 +5596,8 @@
       ]
     },
     "required_evidence": [
-      "source_declaration"
+      "source_declaration",
+      "halal_cert"
     ],
     "alternatives": [
       "합성 cysteine"
