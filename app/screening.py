@@ -706,10 +706,11 @@ def _load_exempt_catalogue(path, filename, sections, *, blank_names=False, rejec
             seen.add(identity)
             row_names = [row.get(field) or "" for field in ("name_id", "name_en")]
             if (not any(name.strip() for name in row_names)
-                    or (reject_context and any(_EXEMPT_CONTEXT.search(name) for name in row_names))
-                    or any("merged_chemical_names" in name_exclusion_reasons(name) for name in row_names)):
-                # These rows do not identify a single substance. A valid CAS
-                # cannot bypass the same exclusion through the second index.
+                    or (reject_context and any(
+                        _EXEMPT_CONTEXT.search(name) or "merged_chemical_names" in name_exclusion_reasons(name)
+                        for name in row_names))):
+                # The 301 list rejects the entire ambiguous row, including CAS.
+                # KMA1360 retains its historical CAS index; name guards still apply.
                 continue
             if aliases_path is not None:
                 alias_rows[identity] = row

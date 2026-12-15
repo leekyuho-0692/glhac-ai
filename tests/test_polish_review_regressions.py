@@ -30,6 +30,10 @@ def empty_ontology(monkeypatch):
 @pytest.mark.parametrize("no,printed,misread", REVIEWED_NAMES)
 def test_reviewed_printed_name_passes_but_second_ocr_misread_cannot_autofill(
         monkeypatch, no, printed, misread):
+    # Keep the KMA1360 OCR regression; 301 takes precedence even before transition.
+    monkeypatch.setenv("GLHAC_EXEMPT_LIST_DATE", "2026-08-30")
+    monkeypatch.setattr(screening, "_KEPKABAN301_NAMES", {})
+    monkeypatch.setattr(screening, "_KEPKABAN301_CAS", {})
     empty_ontology(monkeypatch)
     assert no in {row["no"] for row in screening._match_kma1360(printed)}
     actual = screening.screen_merged(printed)

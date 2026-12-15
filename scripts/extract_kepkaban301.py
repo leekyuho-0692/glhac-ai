@@ -125,8 +125,9 @@ def extract_document(document):
                     continue
                 number = re.fullmatch(r"([0-9]+)\.", first)
                 if number:
+                    # Extraction scratch data, not reserved DocumentAsset fields.
                     row = {"no": int(number[1]), "section": section, "page": page_no,
-                           "_category": [], "_names": [], "_cas": []}
+                           "category_parts": [], "_names": [], "_cas": []}
                     pending.append(row)
                 else:
                     if first:
@@ -142,7 +143,7 @@ def extract_document(document):
                             audit["page_continuations"].append(location)
                 if section in "ab":
                     if values[1]:
-                        row["_category"].append(_clean(values[1]))
+                        row["category_parts"].append(_clean(values[1]))
                     if section == "a" and row["no"] == 28:
                         cas, detail = values[2:]
                         # Embedded header and its vertically split 'Bahan'.
@@ -175,7 +176,7 @@ def extract_document(document):
     rows = []
     for row in pending:
         if row["section"] in "ab":
-            name = " ".join(row["_category"]) + ": " + "; ".join(row["_names"])
+            name = " ".join(row["category_parts"]) + ": " + "; ".join(row["_names"])
             name_id, name_en = name, None
         else:
             name = join_name(row["_names"])
