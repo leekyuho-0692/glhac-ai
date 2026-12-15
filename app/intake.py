@@ -3959,7 +3959,7 @@ def _material_screening_valid(risk):
 def _material_screening_safe(risk):
     return (_material_screening_valid(risk) and risk["result"] in {"PASS", "CLEARED"}
             and risk["status"] == "halal" and risk["severity"] == "low"
-            and risk.get("decision_by") in ("ontology", "v1_rule", "kma1360") and risk.get("v1_risk", "low") == "low")
+            and risk.get("decision_by") in ("ontology", "v1_rule", "kma1360", "kepkaban301") and risk.get("v1_risk", "low") == "low")
 
 
 def _material_autofill_allowed(name):

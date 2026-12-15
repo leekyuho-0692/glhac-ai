@@ -126,8 +126,9 @@ def test_real_safe_ontology_is_confirmed_without_being_relabelled_as_kma(name):
                                   "Benzyl Alcohol (100-51-6)"])
 def test_acceptance_positive_cases_remain_confirmed(name):
     result = screening.screen_merged(name)
-    assert (result["result"], result["status"], result["severity"]) == ("PASS", "halal", "low")
-    assert result["decision_by"] in {"ontology", "kma1360"}
+    assert (result["result"], result["status"], result["severity"]) == (
+        "PASS", "halal", "low")
+    assert result["decision_by"] in {"ontology", "kepkaban301"}
     assert intake._material_autofill_allowed(name)
 
 
@@ -169,6 +170,7 @@ def test_note_counterexamples_keep_all_four_gates_at_409(api, monkeypatch, phase
         return api(method, path, body, role)
 
     with monkeypatch.context() as setup:
+        setup.setenv("GLHAC_EXEMPT_LIST_DATE", "2026-08-30")  # Snapshot of the former exemption.
         def prior_review(name, *args, **kwargs):
             if name == "1,2-Hexanediol":
                 return real_screen(name)

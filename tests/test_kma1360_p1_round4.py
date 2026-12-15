@@ -39,6 +39,7 @@ def test_cas_dictionary_names_and_aliases_precede_kma_for_every_status(
                 result["severity"], result["matched_uid"]) == (
             "ontology", expected, status, severity, item.ingredient_uid)
         assert result["sources"] == item.sources
+        assert not result.get("kma1360_only")
         assert intake._material_autofill_allowed(name) is (status == "halal")
 
 
@@ -62,7 +63,8 @@ def test_all_cas_numbers_on_direct_peers_are_dictionary_candidates(monkeypatch, 
         "ontology", item.ingredient_uid, "NEEDS_EVIDENCE")
     install_ontology(monkeypatch, "57-55-6")
     result = screening.screen_merged("Matched Compound")
-    assert (result["decision_by"], result["result"]) == ("kma1360", "PASS")
+    assert (result["decision_by"], result["result"]) == ("unmatched_default", "NEEDS_EVIDENCE")
+    assert result["kma1360_only"] is True
 
 
 def test_cas_dictionary_conflict_keeps_the_stricter_named_candidate(monkeypatch):
@@ -148,5 +150,7 @@ def test_normal_suffixes_locants_and_cas_are_not_ocr_noise(name):
 ])
 def test_normal_catalogue_matches_remain_confirmed(name):
     result = screening.screen_merged(name)
-    assert (result["result"], result["status"], result["severity"]) == ("PASS", "halal", "low")
+    assert (result["result"], result["status"], result["severity"]) == (
+        "PASS", "halal", "low")
+    assert not result.get("kma1360_only")
     assert intake._material_autofill_allowed(name)

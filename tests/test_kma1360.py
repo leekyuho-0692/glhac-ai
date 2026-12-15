@@ -32,8 +32,10 @@ def test_exact_name_and_valid_cas_are_confirmed(name, monkeypatch):
     monkeypatch.setattr(screening, "_CACHE", {"by_e": {}, "by_alias": {}, "alias_tok": [], "negated": None})
     result = screening.screen_merged(name)
     assert (result["result"], result["status"], result["severity"], result["decision_by"]) == (
-        "PASS", "halal", "low", "kma1360")
-    assert result["sources"] and all(s.startswith("KMA 1360/2021 Lampiran c.") for s in result["sources"])
+        "PASS", "halal", "low", "kepkaban301")
+    assert result["sources"] and all(s.startswith(
+        "Kepkaban 301/2026 Lampiran ") for s in result["sources"])
+    assert not result.get("kma1360_only")
     assert result["required_evidence"] == []
     assert result["v1_risk"] == "low"
     assert intake._material_autofill_allowed(name)
@@ -66,7 +68,7 @@ def test_catalogue_never_uses_substrings_tokens_or_invalid_cas(name):
 
 def test_legacy_exempt_terms_are_preserved_but_also_match_whole_names():
     assert len(screening.KMA1360_EXEMPT) == 35
-    assert screening.is_kma1360("Water")
+    assert screening.is_kma1360("Water")  # Reviewed 301 d.1 alias, not a legacy-only exemption.
     assert screening.is_kma1360("Sodium-Hydroxide")
     assert not screening.is_kma1360("water-based unknown mixture")
     assert not screening.is_kma1360("Glyceryl Stearate")
