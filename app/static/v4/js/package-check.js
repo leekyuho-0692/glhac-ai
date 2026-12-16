@@ -10,7 +10,7 @@ async function PKG_load(cid){
   try{ const r = await apiFetch('/cases/'+cid+'/package-check'); RS.pkg[cid] = r.ok ? await r.json() : {error:r.status}; }
   catch(e){ RS.pkg[cid] = {error:true}; }
 }
-function PKG_panel(cid){
+function PKG_panel(cid, readOnly=false){
   if(!cid) return '';
   RS.pkg = RS.pkg || {};
   const d = RS.pkg[cid];
@@ -21,7 +21,8 @@ function PKG_panel(cid){
   if(d.error) return '';
   const it = d.items || {};
   const row = (k, ok, detail, btn) => `<tr><td><b>${PKG_LABEL[k]}</b></td><td>${ok?'<span class="badge strong">✓ 확인</span>':'<span class="badge attn">✕ 누락</span>'}</td><td class="muted">${detail||''}</td><td>${ok&&!['material','product'].includes(k)?'':(btn||'')}</td></tr>`;
-  const ed = PKG_canEdit();
+  const ed = !readOnly && PKG_canEdit();
+  const audit = !readOnly && PKG_canAudit();
   const coMiss = ((it.company||{}).missing||[]).map(k=>PKG_CO_LABEL[k]||k).join(', ');
   const unl = ((it.material||{}).unlinked_products||[]);
   const JASA_KO = {penyimpanan:'보관', pengemasan:'포장', pendistribusian:'유통'};
@@ -40,14 +41,14 @@ function PKG_panel(cid){
   const un = d.unreadable || [];
   const unRows = un.map(u=>`<tr><td>${esc(u.filename||'-')}</td><td class="mono">${u.confidence==null?'-':Number(u.confidence).toFixed(2)}</td>
       <td><div class="row-act"><button class="btn btn-sm btn-ghost" onclick="App.docDownload('${jsq(u.document_id)}','${jsq(u.filename||'')}')">원본</button>
-      ${PKG_canAudit()?`<button class="btn btn-sm" onclick="App.pkgDocOk('${cid}','${jsq(u.document_id)}')">수기 확인 완료</button>`:''}</div></td></tr>`).join('');
+      ${audit?`<button class="btn btn-sm" onclick="App.pkgDocOk('${cid}','${jsq(u.document_id)}')">수기 확인 완료</button>`:''}</div></td></tr>`).join('');
   const up = d.unprocessed || [];
-  const canReproc = ['consultant','operator','auditor','admin'].includes(AUTH.role);
+  const canReproc = !readOnly && ['consultant','operator','auditor','admin'].includes(AUTH.role);
   const head = d.complete
     ? `<span class="badge strong">패키지 완비</span>`
     : `<span class="badge attn">확인 필요 ${(d.gaps||[]).length + (un.length?1:0) + (up.length?1:0)}건</span>`;
   return `<section class="panel"><div class="panel-head"><h2>${d.scheme==='logistics' ? '인증 패키지 점검 · 업체·취급 서비스·차량·시설·세척 SOP' : '인증 패키지 점검 · 업체·제품·성분·공장'}</h2>
-      <div class="row-act">${head}${PKG_canAudit() && !d.complete ? `<button class="btn btn-sm" onclick="App.pkgRequest('${cid}')">업체·컨설턴트에 보완 요청</button>`:''}
+      <div class="row-act">${head}${audit && !d.complete ? `<button class="btn btn-sm" onclick="App.pkgRequest('${cid}')">업체·컨설턴트에 보완 요청</button>`:''}
       <button class="btn btn-sm btn-ghost" onclick="App.pkgRefresh('${cid}')" ${RS._pkgRefreshing?.[cid]?'disabled aria-busy="true"':''}>${t(RS._pkgRefreshing?.[cid]?'pkg.checking':'pkg.refresh')}</button></div></div>
     <div class="tbl-wrap"><table><thead><tr><th>항목</th><th>상태</th><th>내용</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
     ${up.length?`<div class="note"><b>미판독 서류 ${up.length}건 — 판독 전</b><p>판독 기능이 돌지 않은 서류입니다(예전 업로드 등). 재처리하면 내용을 읽어 빠진 항목을 자동으로 채웁니다. 끝나면 다시 점검해 통보합니다.</p>
@@ -347,7 +348,7 @@ App.pkgRequestDo = async function(cid){
   closeModal(); toast('업체·컨설턴트에 보완 요청을 보냈습니다.');
 };
 // 화면 연결 — 업체: 홈·신청, 컨설턴트: 업체별 현황, 오디터: 사전심사·업체 상세
-{ const wrap = (v, pick) => { const f = VIEWS[v]; if(typeof f==='function') VIEWS[v] = () => { const h = f(); return PKG_panel(pick()) + h; }; };
+{ const wrap = (v, pick) => { const f = VIEWS[v]; if(typeof f==='function') VIEWS[v] = () => { const h = f(); return PKG_panel(pick(), v==='aud-pre' && (S.role==='adm' || AUTH.role==='admin')) + h; }; };
   const ent = () => ((RS.cases||[])[0]||{}).case_id;
   wrap('ent-home', ent); wrap('ent-apply', ent);
   wrap('cons-status', () => S.selCompany);

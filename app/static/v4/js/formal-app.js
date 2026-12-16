@@ -38,7 +38,7 @@ function FA_statusText(f){
   return '미제출';
 }
 
-function FA_audPanel(cid){
+function FA_audPanel(cid, readOnly=false){
   const e = RS.faElig[cid];
   if(!e){
     if(RS._faELoading!==cid){ RS._faELoading=cid; FA_loadElig(cid).then(()=>{ RS._faELoading=null; render(); }); }
@@ -63,8 +63,8 @@ function FA_audPanel(cid){
     if(bl.length) h += `<p>${bl.map(b=>`<span class="badge attn">${esc(b)}</span>`).join(' ')}</p>`;
     if(m) h += `<p class="muted">원재료 증빙 ${esc(String(m.with_evidence))}/${esc(String(m.total))}</p>`;
   }
-  h += `<button class="btn btn-sm" onclick="once(this, ()=>App.faRunAi2('${jsq(cid)}'))" ${ai2Ready?'':'disabled'}>AI 2차 분석 실행</button>`;
-  if(!ai2Ready) h += `<p class="muted" style="font-size:12px">사전심사 '가능' 판정 후 실행</p>`;
+  if(!readOnly) h += `<button class="btn btn-sm" onclick="once(this, ()=>App.faRunAi2('${jsq(cid)}'))" ${ai2Ready?'':'disabled'}>AI 2차 분석 실행</button>`;
+  if(!readOnly && !ai2Ready) h += `<p class="muted" style="font-size:12px">사전심사 '가능' 판정 후 실행</p>`;
   h += `</div>`;
   // 판정
   h += `<div><strong>인증 가능 판정</strong>`;
@@ -76,7 +76,7 @@ function FA_audPanel(cid){
     h += `<p><span class="badge strong">${e.verdict==='eligible'?'인증 가능':'인증 불가'}</span></p>`;
     if(e.reason) h += `<p class="muted">${esc(e.reason)}</p>`;
     if(e.gen_doc_id) h += `<button class="btn btn-sm" onclick="App.genPdf('${jsq(e.gen_doc_id)}','D-05_인증가능판정통지서.pdf')">D-05 통지서 PDF</button>`;
-  } else {
+  } else if(!readOnly) {
     const canV = e.ai2_probability!=null;
     h += `<button class="btn btn-sm btn-primary" onclick="App.faVerdict('${jsq(cid)}','eligible')" ${canV?'':'disabled'}>인증 가능</button> `;
     h += `<button class="btn btn-sm" onclick="App.faVerdict('${jsq(cid)}','not_eligible')" ${canV?'':'disabled'}>인증 불가</button>`;
@@ -94,7 +94,7 @@ function FA_audPanel(cid){
 }
 
 const FA_origPreDetail = (typeof _audPreDetail!=='undefined') ? _audPreDetail : null;
-if(FA_origPreDetail){ _audPreDetail = (cur, d) => FA_origPreDetail(cur, d) + FA_audPanel(cur); }
+if(FA_origPreDetail){ _audPreDetail = (cur, d, readOnly=S.role==='adm' || AUTH.role==='admin') => FA_origPreDetail(cur, d, readOnly) + FA_audPanel(cur, readOnly); }
 
 App.faRunAi2 = async function(cid){
   try{

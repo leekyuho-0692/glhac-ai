@@ -747,8 +747,14 @@ def test_report_problem_reasons(name, fields, measurements, wanted):
 @pytest.mark.parametrize('name,fields,text,wanted', GROUPS['certificate_verification'])
 def test_report_certificate_trust(name, fields, text, wanted):
     doc = {'doc_type': 'halal_certificate', 'filename': 'Halal certificate.txt', 'fields': fields,
-           'text': text, 'review_status': 'approved'}
+           'text': text, 'review_status': 'pending'}
     assert (cert_verify.verify(fields['cert_no'], [doc])['verdict'] == 'VERIFIED') is wanted
+    doc['review_status'] = 'approved'
+    doc['review_actor'] = 'auditor'
+    accepted = name not in ('ocr_error', 'evidence_opt_out')
+    assert (cert_verify.verify(fields['cert_no'], [doc])['verdict'] == 'VERIFIED') is accepted
+    if not wanted:
+        assert cert_verify.certificate_evidence_issues(doc, honor_review=False)
 
 
 @pytest.mark.parametrize('route', ['parse-file', 'intake-zip'])
@@ -778,12 +784,18 @@ def test_retest_xlsx_blocks_issue(api, route):
 
 
 @pytest.mark.parametrize('extra,allowed', [('Void if altered', True), ('Status: REVOKED', False), ('Status: DRAFT', False), ('', True)])
-def test_evidence_status_issue(api, extra, allowed):
+@pytest.mark.parametrize('approved', [False, True])
+def test_evidence_status_issue(api, extra, allowed, approved):
     cid = new_case(api)
     mid = ok(api('POST', f'/cases/{cid}/materials', {'name': 'Gelatin'}))['material_id']
-    evidence(api, cid, mid, CERT_BODY + '\n' + extra)
+    did = evidence(api, cid, mid, CERT_BODY + '\n' + extra, review=approved)
+    if not allowed:
+        problems = ok(api('GET', f'/cases/{cid}/problem-documents', actor='operator1'))
+        assert any(d['document_id'] == did and any(r['code'] == 'CERT_NOT_VALID' for r in d['reasons'])
+                   for d in problems['documents'])
     ready(api, cid, [mid])
-    issue(api, cid, allowed)
+    # Invalid originals are classified as quality_cert; that type has no auditor override.
+    issue(api, cid, approved and allowed)
 
 
 @pytest.mark.parametrize('same_number', [False, True])
@@ -887,16 +899,21 @@ def test_partial_llm_window_never_claims_full_verification(long_fields):
 @pytest.mark.parametrize('change', [{'expiry_date': None}, {'expiry_date': 'bad'},
                                   {'_verify': {'verdict': 'warn', 'field_issues': [{'field': 'cert_no', 'issue': 'lot'}]}},
                                   {'_verify': {'verdict': 'unknown', 'llm_error': 'TIMEOUT'}}, {'_counts_as_evidence': False}])
-def test_certificate_incomplete_or_warn_cannot_promote(change):
+def test_approved_certificate_warn_follows_auditor_but_explicit_exclusion_remains(change):
     fields = {'cert_no': 'HC-666666', 'expiry_date': '2099-12-31', **change}
-    doc = {'doc_type': 'halal_certificate', 'fields': fields, 'text': CERT_BODY, 'review_status': 'approved'}
-    assert (cert_verify.verify('HC-666666', [doc])['verdict'] == 'VERIFIED') is ('expiry_date' in change)
+    doc = {'doc_type': 'halal_certificate', 'fields': fields, 'text': CERT_BODY,
+           'review_status': 'approved', 'review_actor': 'auditor'}
+    assert (cert_verify.verify('HC-666666', [doc])['verdict'] == 'VERIFIED') is ('_counts_as_evidence' not in change)
+    if '_verify' in change:
+        assert 'verification' in cert_verify.certificate_evidence_issues(doc, honor_review=False)
+        doc['review_status'] = 'pending'
+        assert cert_verify.verify('HC-666666', [doc])['verdict'] != 'VERIFIED'
 
 
-def test_certificate_unapproved_cannot_promote():
+def test_clean_certificate_pending_review_can_count_as_evidence():
     doc = {'doc_type': 'halal_certificate', 'fields': {'cert_no': 'HC-666666', 'expiry_date': '2099-12-31'},
            'text': CERT_BODY, 'review_status': 'pending'}
-    assert cert_verify.verify('HC-666666', [doc])['verdict'] != 'VERIFIED'
+    assert cert_verify.verify('HC-666666', [doc])['verdict'] == 'VERIFIED'
 
 
 def test_intake_standalone_geocoding_is_opt_in():
@@ -908,7 +925,7 @@ def test_intake_standalone_geocoding_is_opt_in():
 
 
 @pytest.mark.parametrize('label', ['Lot No', 'Batch No', 'Reference No', 'Application No'])
-def test_fresh_zip_llm_number_role_cannot_promote(api, monkeypatch, label):
+def test_fresh_zip_number_warning_blocks_until_review_and_remains_visible(api, monkeypatch, label):
     fields = {'cert_no': 'HC-888888', 'issuer': 'BPJPH', 'expiry_date': '2099-12-31'}
     monkeypatch.setattr(intake.ai_local, 'llm_json', lambda system, *a, **kw:
                         dict(OK) if '접수 검수자' in system else
@@ -921,12 +938,17 @@ def test_fresh_zip_llm_number_role_cannot_promote(api, monkeypatch, label):
         d = db.query(models.DocumentAsset).filter_by(case_id=cid).one()
         did = d.document_id
         m._verify_doc(db, d, db.get(models.CaseApplication, cid))
-    ok(api('PATCH', f'/documents/{did}/review', {'review_status': 'approved'}, 'auditor1'))
     changed = ok(api('PATCH', f'/materials/{mid}', {'cert_no': 'HC-888888'}))
     assert not changed.get('cert_no')
     assert changed.get('cert_promoted') is not True
+    ok(api('PATCH', f'/documents/{did}/review', {'review_status': 'approved'}, 'auditor1'))
+    changed = ok(api('PATCH', f'/materials/{mid}', {'cert_no': 'HC-888888'}))
+    assert changed['cert_no'] == 'HC-888888' and changed['screen']['cert_promoted']
+    problems = ok(api('GET', f'/cases/{cid}/problem-documents', actor='operator1'))
+    assert any(d['document_id'] == did for d in problems['documents'])
+    ok(api('PATCH', f'/documents/{did}/review', {'review_status': 'approved'}, 'auditor1'))
     ready(api, cid, [mid])
-    issue(api, cid, False)
+    issue(api, cid, True)
 
 
 def test_approval_rechecks_new_document_version(api):
@@ -981,7 +1003,7 @@ def test_title_and_explicit_certificate_number_are_separate(title):
     assert intake._deterministic_fields('halal_certificate', text, explicit_only=True)['cert_no'] == 'HC-666666'
 
 
-def test_reviewed_hallucinated_certificate_cannot_support_issue(api):
+def test_reviewed_number_warning_can_support_issue_after_auditor_approval(api):
     cid = new_case(api)
     mid = ok(api('POST', f'/cases/{cid}/materials', {'name': 'Gelatin'}))['material_id']
     did = evidence(api, cid, mid)
@@ -990,8 +1012,11 @@ def test_reviewed_hallucinated_certificate_cannot_support_issue(api):
         doc.text_full = doc.text_excerpt = CERT_BODY.replace('Certificate No:', 'Lot No:')
         doc.fields = {'cert_no': 'HC-666666', 'expiry_date': '2099-12-31'}
         db.commit()
+    ok(api('PATCH', f'/documents/{did}/review', {'review_status': 'approved'}, 'auditor1'))
+    problems = ok(api('GET', f'/cases/{cid}/problem-documents', actor='operator1'))
+    assert any(d['document_id'] == did for d in problems['documents'])
     ready(api, cid, [mid])
-    issue(api, cid, False)
+    issue(api, cid, True)
 
 
 def test_reviewed_replacement_resolves_superseded_guidance(api):

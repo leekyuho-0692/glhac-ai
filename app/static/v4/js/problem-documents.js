@@ -39,7 +39,7 @@ async function PDN_load(cid){
   finally { PDN_loading.delete(key); }
 }
 
-function PDN_panel(cid){
+function PDN_panel(cid, readOnly=false){
   if(!cid || !PDN_allowed()) return '';
   const d = RS.problemDocs[PDN_key(cid)], safe = jsq(cid);
   const refresh = `<button class="btn btn-sm btn-ghost" onclick="App.problemDocsRefresh('${safe}')">${esc(t('pdn.refresh'))}</button>`;
@@ -50,7 +50,7 @@ function PDN_panel(cid){
   if(d.error) return `<div class="note attn" role="status">${esc(t('pdn.error'))} ${refresh}</div>`;
   return `<div class="note ${d.count?'attn':''}" aria-live="polite">
     <div class="row-act"><span class="badge ${d.count?'attn':''}">${esc(t('pdn.count').replace('{count}',d.count))}</span>
-      <button class="btn btn-sm" ${!d.count||d.closed||PDN_sending.has(cid)?'disabled':''} onclick="App.problemDocsNotify('${safe}')">${esc(t('pdn.resend'))}</button>${refresh}</div>
+      ${readOnly?'':`<button class="btn btn-sm" ${!d.count||d.closed||PDN_sending.has(cid)?'disabled':''} onclick="App.problemDocsNotify('${safe}')">${esc(t('pdn.resend'))}</button>`}${refresh}</div>
     <p class="muted">${d.last_notified_at ? esc(t('pdn.last')+': '+d.last_notified_at+' · '+t('pdn.'+d.last_recipient_type)) : esc(t('pdn.none'))}</p>
     ${(d.documents||[]).map(doc=>`<details><summary><b>${esc(doc.filename)}</b> · ${esc(t('pdn.uploaded'))}: ${esc(doc.uploaded_at)}</summary>
       <ul>${(doc.reasons||[]).map(r=>`<li>${esc(r.explanation)}</li>`).join('')}</ul></details>`).join('')}

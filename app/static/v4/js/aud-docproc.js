@@ -26,15 +26,17 @@ async function AUDD_loadPend(cid){
   RS.auddPend[cid] = res.ok ? res.data : { error: true, status: res.status };
 }
 
-function AUDD_docTable(cid, rows, mode){
-  const problems = typeof PDN_panel === 'function' ? PDN_panel(cid) : '';
+function AUDD_docTable(cid, rows, mode, readOnly=false){
+  const problems = typeof PDN_panel === 'function' ? PDN_panel(cid, readOnly) : '';
   if(!rows.length) return problems + '<section class="panel"><p class="empty">제출 서류가 없습니다.</p></section>';
   const body = rows.map(d => {
     const kind = esc(d.doc_type_ko || d.doc_type || '');
     const st = AUDD_DOC_STATUS[d.review_status || 'pending'] || esc(d.review_status || '');
     const open = `<button class="link" onclick="App.docDownload('${d.document_id}','${jsq(d.filename||'')}')">열기</button>`;
     let act;
-    if(mode === 'aiq'){
+    if(readOnly){
+      act = '';
+    } else if(mode === 'aiq'){
       // 재처리(consultant·operator main.py:5318)·재분류(applicant·consultant·operator 5039) — 오디터는 403 이라 숨김
       act = `<div class="row-act">
         ${canCall('POST','/documents/{}/reprocess')?`<button class="btn btn-sm" onclick="App.auddRepro('${cid}','${d.document_id}')">재처리</button>`:''}
@@ -86,10 +88,11 @@ function AUDD_aiqPanel(cid){
 }
 
 function AUDD_prePanel(cid){
+  const readOnly = S.role==='adm' || AUTH.role==='admin';
   let docs = RS.auddDocs && RS.auddDocs[cid];
   if(!docs){ if(RS._auddDocLoad !== cid){ RS._auddDocLoad = cid; AUDD_loadDocs(cid).then(()=>{ RS._auddDocLoad=null; render(); }); } return '<section class="panel"><p class="empty">불러오는 중…</p></section>'; }
   if(docs.error) return `<section class="panel"><p class="empty">${docs.status===403?'이 화면을 볼 권한이 없습니다.':'불러오지 못했습니다.'}</p></section>`;
-  return `<section class="panel"><div class="panel-head"><h2>제출 서류 검토</h2><span class="count">${docs.rows.length}건</span></div>${AUDD_docTable(cid, docs.rows, 'pre')}</section>`;
+  return `<section class="panel"><div class="panel-head"><h2>제출 서류 검토</h2><span class="count">${docs.rows.length}건</span></div>${AUDD_docTable(cid, docs.rows, 'pre', readOnly)}</section>`;
 }
 
 const AUDD_f = (fn) => { const x = VIEWS[fn]; if(typeof x === 'function'){ VIEWS[fn] = () => {

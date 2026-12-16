@@ -2017,9 +2017,11 @@ def _problem_document_reasons(document, measurements=()):
                if not (supplier_certificate and key == "expiry_date")]
     if missing:
         reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(missing)}})
-    from .cert_verify import certificate_evidence_issues
+    from .cert_verify import certificate_evidence_issues, evidence_verification
     cert_issues = certificate_evidence_issues({"fields": fields, "text": text,
-        "filename": getattr(document, "filename", ""), "doc_type": getattr(document, "doc_type", None)})
+        "text_excerpt": document.text_excerpt,
+        "filename": getattr(document, "filename", ""), "doc_type": getattr(document, "doc_type", None),
+        "review_status": getattr(document, "review_status", None)}, honor_review=False)
     if "invalid_status" in cert_issues:
         reasons.append({"code": "CERT_NOT_VALID", "params": {}})
     for issue, code in (("expired", "CERT_EXPIRED"), ("expiry_unknown", "CERT_EXPIRY_UNKNOWN")):
@@ -2027,10 +2029,14 @@ def _problem_document_reasons(document, measurements=()):
             reasons.append({"code": code, "params": {}})
     if "identifier" in cert_issues:
         reasons.append({"code": "VERIFY_WARN", "params": {"fields": "cert_no"}})
+    if "issuer" in cert_issues:
+        reasons.append({"code": "VERIFY_WARN", "params": {"fields": "issuer"}})
     if fields.get("_scope_pending"):
         reasons.append({"code": "VERIFY_WARN", "params": {"fields": "material_names / product_names (scope pending)"}})
     # 추출/AI 입력 상한은 시스템 제약이다. 업체 보완 요청 사유로 쓰지 않는다.
     verify = fields.get("_verify") or {}
+    if supplier_certificate and getattr(document, "review_status", None) != "approved":
+        verify = evidence_verification({"doc_type": document.doc_type, "fields": fields})
     if verify.get("llm_error"):
         reasons.append({"code": "VERIFY_ERROR", "params": {}})
     issues = [x for x in (verify.get("field_issues") or []) if isinstance(x, dict)
@@ -6390,12 +6396,7 @@ def _material_certificate_input(db, case_id, cert_no, declared_cert_no=None, mat
         docs = db.query(models.DocumentAsset).filter_by(case_id=case_id).all()
         linked = {v.document_id for v in db.query(models.MaterialEvidenceLink).filter_by(
             case_id=case_id, material_id=material_id)} if material_id else set()
-        latest = {}
-        for ev in (db.query(models.WorkflowEvent).filter(
-                models.WorkflowEvent.case_id == case_id,
-                models.WorkflowEvent.action.in_(("documents.review", "documents.reprocess")))
-                .order_by(models.WorkflowEvent.created_at.desc(), models.WorkflowEvent.event_id.desc())):
-            latest.setdefault((ev.payload or {}).get("document_id"), ev)
+        latest = sm.document_review_events(db, case_id)
         candidates = []
         for d in docs:
             if (d.doc_type != "halal_certificate" or d.review_status != "approved" or not d.content_b64
@@ -6415,6 +6416,7 @@ def _material_certificate_input(db, case_id, cert_no, declared_cert_no=None, mat
                 continue
             candidates.append({"document_id": d.document_id, "doc_type": d.doc_type,
                                "filename": d.filename, "review_status": d.review_status,
+                               "review_actor": sm.document_review_actor(recent),
                                "fields": d.fields or {}, "text_excerpt": d.text_excerpt or "",
                                "text_full": d.text_full or ""})
         verification = cert_verify.verify(candidate, candidates)
@@ -6474,7 +6476,7 @@ def _collect_certificate_changes(db, flush_context, instances, *, rows=None):
             previous = inspect(row).attrs.doc_type.history.deleted
             if row.doc_type == "halal_certificate" or "halal_certificate" in previous:
                 db.info.setdefault("certificate_changes", set()).add(row.case_id)
-        elif isinstance(row, models.WorkflowEvent) and row.action == "documents.reprocess":
+        elif isinstance(row, models.WorkflowEvent) and row.action in ("documents.reprocess", "documents.reclassify"):
             db.info.setdefault("certificate_changes", set()).add(row.case_id)
 
 
@@ -15621,7 +15623,7 @@ def pathway_confirm(case_id: str, body: schemas.PathwayConfirm,
         target = "self_declare_eligible"
     else:
         target = ("supplementation_required"
-                  if a["critical_ingredient_count"] > 0 or not a["evidence_complete"]
+                  if a["preassessment_blockers"]
                   else "consultant_review")
     ok, blockers = sm.can_transition(db, c, target)
     if not ok:

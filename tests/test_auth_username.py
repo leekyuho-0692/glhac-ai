@@ -188,15 +188,68 @@ def test_signup_keeps_stored_username_case(api):
         assert db.get(models.User, auth.verify_token(response.json()["token"])["uid"]).username == username
 
 
-def test_creation_preserves_stored_format_and_rejects_space_duplicates(api, admin_headers):
+def test_creation_preserves_case_trims_spaces_and_rejects_duplicates(api, admin_headers):
     username = "SpacedCase" + uuid4().hex[:8]
     body = {"username": " " + username + " ", "password": "ConsultantSecret123!"}
     response = api.post("/admin/consultants", headers=admin_headers, json=body)
     assert response.status_code == 200, response.text
-    assert response.json()["username"] == body["username"]
+    assert response.json()["username"] == username
+    assert login(api, "/auth/login", username.lower(), body["password"]).status_code == 200
     duplicate = api.post("/admin/consultants", headers=admin_headers,
                          json={**body, "username": username.lower()})
     assert duplicate.status_code == 409
     assert duplicate.json()["detail"]["code"] == "DUPLICATE_ACCOUNT"
     available = api.get("/auth/check-username", params={"username": username.upper()})
     assert available.json()["duplicate"] is True
+
+
+@pytest.mark.parametrize("route", LOGIN_ROUTES)
+def test_legacy_spaced_username_can_login_with_normalized_input(api, route):
+    username = " LegacyCase" + uuid4().hex[:8] + " "
+    uid = add_user(username, "LegacySecret123!")
+    response = login(api, route, username.strip().lower(), "LegacySecret123!")
+    assert response.status_code == 200, response.text
+    assert auth.verify_token(response.json()["token"])["uid"] == uid
+    with SessionLocal() as db:
+        assert db.get(models.User, uid).username == username
+
+
+@pytest.mark.parametrize("route", LOGIN_ROUTES)
+def test_legacy_spaces_are_included_when_resolving_case_collisions(api, route):
+    base = "spacecollision" + uuid4().hex[:8]
+    first = add_user(base, "FirstSecret123!")
+    second = add_user(" " + base.upper() + " ", "SecondSecret123!")
+    for name, password, uid in [(base, "FirstSecret123!", first), (base.upper(), "SecondSecret123!", second)]:
+        response = login(api, route, name, password)
+        assert response.status_code == 200, response.text
+        assert auth.verify_token(response.json()["token"])["uid"] == uid
+    assert login(api, route, base.title(), "FirstSecret123!").status_code == 401
+    assert login(api, route, base.title(), "SecondSecret123!").status_code == 401
+    assert login(api, route, base.upper(), "FirstSecret123!").status_code == 401
+
+
+def test_multiple_trimmed_exact_usernames_remain_ambiguous(api):
+    base = "ambiguous" + uuid4().hex[:8]
+    first = add_user(" " + base + " ", "FirstSecret123!")
+    add_user("  " + base + "  ", "SecondSecret123!")
+    with SessionLocal() as db:
+        assert auth.find_user_by_username(db, base) is None
+        assert auth.find_user_by_username(db, " " + base + " ").user_id == first
+
+
+def test_bootstrap_trims_username_without_changing_password(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.db import Base
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    monkeypatch.setattr(auth, "dev_mode", lambda: False)
+    monkeypatch.setenv("GLHAC_ADMIN_USER", "  BootAdmin  ")
+    monkeypatch.setenv("GLHAC_ADMIN_PASSWORD", " BootSecret123! ")
+    with Session(engine) as db:
+        auth.seed_users(db)
+        user = auth.find_user_by_username(db, "bootadmin")
+        assert user.username == "BootAdmin"
+        assert auth.verify_pw(" BootSecret123! ", user.password_hash)
+        assert not auth.verify_pw("BootSecret123!", user.password_hash)
+    engine.dispose()

@@ -241,6 +241,28 @@ def superseding_evidence(db, document, all_docs=None):
             and other.created_at > document.created_at and same_family(other)]
 
 
+def document_review_events(db, case_id):
+    """Latest review or invalidation per document; a type change requires a new review."""
+    events = db.query(WorkflowEvent).filter(
+        WorkflowEvent.case_id == case_id,
+        WorkflowEvent.action.in_(("documents.review", "documents.reprocess", "documents.reclassify")))
+    latest = {}
+    for event in events.order_by(WorkflowEvent.created_at.desc(), WorkflowEvent.event_id.desc()):
+        did = (event.payload or {}).get("document_id")
+        previous = latest.get(did)
+        if did and (previous is None or (event.created_at == previous.created_at
+                                        and event.action != "documents.review")):
+            latest[did] = event
+    return latest
+
+
+def document_review_actor(event):
+    if (event is not None and event.action == "documents.review"
+            and (event.payload or {}).get("review_status") == "approved"):
+        return event.actor_type
+    return None
+
+
 def approved_material_evidence(db, material, today=None):
     """발급 요청/승인 공통: 현 원료·최신 문서로 승인 증빙을 재검증(공급사 만료일 제외)."""
     from .models import DocumentAsset, MaterialEvidenceLink, CertificateScopeItem, normalize_material_name
@@ -253,21 +275,15 @@ def approved_material_evidence(db, material, today=None):
     docs = [d for d in all_docs if d.material_id == material.material_id or d.document_id in linked]
     if not docs:
         return False
-    events = db.query(WorkflowEvent).filter(
-        WorkflowEvent.case_id == material.case_id,
-        WorkflowEvent.action.in_(("documents.review", "documents.reprocess"))).order_by(
-            WorkflowEvent.created_at.desc(), WorkflowEvent.event_id.desc()).all()
-    latest_reviews, reprocessed = {}, {}
-    for ev in events:
-        did = (ev.payload or {}).get("document_id")
-        target = latest_reviews if ev.action == "documents.review" else reprocessed
-        target.setdefault(did, ev)
+    latest = document_review_events(db, material.case_id)
     identity = material_identity(material)
     for d in docs:
         fields = d.fields or {}
+        ev = latest.get(d.document_id)
         if (d.review_status != "approved" or not d.content_b64 or certificate_evidence_issues({
                 "doc_type": d.doc_type, "filename": d.filename, "fields": fields,
-                "text": d.text_full or d.text_excerpt, "review_status": d.review_status}, today=today)):
+                "text_full": d.text_full, "text_excerpt": d.text_excerpt,
+                "review_status": d.review_status, "review_actor": document_review_actor(ev)}, today=today)):
             continue
         if superseding_evidence(db, d, all_docs):
             continue
@@ -285,11 +301,7 @@ def approved_material_evidence(db, material, today=None):
                               normalize_material_name(s.scope_value) == normalize_material_name(material.name)
                               for s in scopes):
             continue
-        ev = latest_reviews.get(d.document_id)
-        if ev is None:
-            continue
-        changed = reprocessed.get(d.document_id)
-        if changed and changed.created_at >= ev.created_at:
+        if ev is None or ev.action != "documents.review":
             continue
         payload = ev.payload or {}
         if (ev.actor_type in REVIEWER_ROLES and payload.get("review_status") == "approved"
@@ -814,7 +826,12 @@ def _non_positive_reason(m):
 
 
 def assess_pathway(db, case):
+    from . import material_tiers
     mats = materials(db, case.case_id)
+    index = material_tiers.ontology_index(db)
+    preassessment_blockers = [{"material_id": m.material_id, "name": m.name, "identities": identities}
+                             for m in mats if (identities := material_tiers.preassessment_restrictions(
+                                 db, m, ontology_index=index))]
     crit = critical_materials(db, case.case_id)
     has_haram = any(m.screen_status == "haram" for m in mats)
     has_mush_high = any(m.screen_status == "mushbooh" and m.screen_severity == "high"
@@ -841,6 +858,7 @@ def assess_pathway(db, case):
                            "limit": SELF_DECLARE_MAX_OUTLETS})
     return {"suggested_pathway": suggested, "risk_category": risk, "is_msme": bool(case.is_msme),
             "unverified": unverified,
+            "preassessment_blockers": preassessment_blockers,
             "critical_ingredient_count": len(crit), "evidence_complete": ev,
             "positive_listed_count": sum(1 for m in mats if positive_listed(m)),
             "non_positive_count": len(non_positive),

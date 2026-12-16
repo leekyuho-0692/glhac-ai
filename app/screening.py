@@ -166,13 +166,20 @@ def _negation_pattern():
     prefix = (r"free[\s-]*from[\s-]+|without\s+|no\s+(?:added\s+)?|"
               r"(?:does\s+not|do\s+not|(?:is\s+|are\s+)?not)\s+contain(?:ing)?\s+|contains?\s+no\s+|"
               r"bebas\s+(?:dari\s+)?|tanpa\s+|tidak\s+mengandung\s+")
-    suffix = (r"[\s-]*free(?!\w)|"
+    suffix = (r"[\s-]*(?:free|프리)(?!\w)|"
               r"\s+(?:(?:is|are)\s+)?(?:not\s+(?:present|contained|included)|absent)(?!\w)|"
               r"(?:[이가은는을를])?\s*(?:유래\s*)?(?:성분\s*)?(?:전혀\s*)?(?:무첨가|불포함|미함유|"
               r"(?:함유하|포함하|들어\s*있)지\s*않(?:는다|음|는|다)|"
               r"없(?:지\s*않(?:은|다|음)|다는|음|는|다))(?!\w)")
+    beverages = sorted({alias for alias, item in _CACHE["by_alias"].items()
+                        if item.ingredient_uid == "ing.ethanol_beverage"}, key=lambda s: (-len(s), s))
+    nonalcohol_beverage = (
+        r"(?:non[\s-]*alcoholic|alcohol[\s-]*free|무\s*알(?:코올|콜)|알(?:코올|콜)\s*프리)"
+        r"\s*(?P<beverage>" + "|".join(re.escape(alias) for alias in beverages) + r")(?!\w)"
+        if beverages else r"(?!)")
     return re.compile(
-        r"(?<!\w)(?:(?P<narrow>non[\s-]*|[무無비][\s-]*)(?P<narrow_risk>" + short + r")(?!\w)|"
+        r"(?<!\w)(?:(?P<nonalcohol_beverage>" + nonalcohol_beverage + r")|"
+        r"(?P<narrow>non[\s-]*|[무無비][\s-]*)(?P<narrow_risk>" + short + r")(?!\w)|"
         r"(?P<prefix>" + prefix + r")(?P<risks>" + listed + r")|"
         r"(?P<suffix_risk>" + long + r")(?P<suffix>" + suffix + r"))")
 
@@ -191,6 +198,8 @@ def _without_negated_risks(key):
         # not free from / not pork-free / tidak bebas 는 함유 쪽으로 남긴다.
         # 바로 앞의 부정만 확인하므로 다른 구의 not은 영향을 주지 않는다.
         if _double_negation(key, match):
+            if match.group("nonalcohol_beverage"):
+                return match.group("beverage")
             return (match.group("narrow_risk") or match.group("risks")
                     or match.group("suffix_risk"))
         return " "
@@ -214,7 +223,9 @@ def _punctuation_key(key):
 _NONRISK_HOMONYMS = re.compile(
     r"\bindigo\s+carmine\b|인디고\s*카민|돼지(?:감자|호박)|(?:코|글루)카민|우지\s*녹차|"
     r"그라햄|그래햄|햄프|소시지나무|아포크린|포크\s*레인|포크베리|포크위드|리포크림|"
-    r"비프로폴리스|비프로스트|비프리|치킨무(?=$|[\s,;()/]|절임|피클|즙|국|우|액|채)", re.I)
+    r"비프로폴리스|비프로스트|비프리|치킨무(?=$|[\s,;()/]|절임|피클|즙|국|우|액|채)|"
+    r"(?:와인|맥주|주정)(?=\s*식초)|맥주(?=\s*효모)|"
+    r"\b(?:wine|beer|spirit)(?=\s+vinegar\b)|\b(?:beer|brewer'?s?)(?=\s+yeast\b)", re.I)
 _NON_ETHANOL_PREFIX = (
     r"cetyl|stearyl|cetearyl|lauryl|myristyl|behenyl|oleyl|isostearyl|benzyl|phenethyl|"
     r"isopropyl|polyvinyl|c\d+(?:-\d+)?")
@@ -224,9 +235,10 @@ _NON_ETHANOL_ALCOHOLS = re.compile(
     r"\b(?:phenoxy|butoxy|amino)-?ethanol\b|\b(?:mono|di|tri)?ethanolamine\b", re.I)
 _ETHANOL_MODIFIER = re.compile(
     r"(?:ethyl|denat(?:ured)?\.?|sd|grain|absolute|anhydrous|fermented|"
-    r"에틸|(?:특수)?변성|무수|발효|곡물|식용|주정|\d+(?:\.\d+)?\s*%)", re.I)
+    r"에틸|(?:특수)?변성|무수|발효|곡물|식용|음용|추출용|주정|\d+(?:\.\d+)?\s*%)", re.I)
 _MODIFIED_ALCOHOL = re.compile(
-    r"(?<!\w)(?P<modifier>[\w.-]+(?:\s*%)?)\s*(?:\(\s*)?"
+    # Do not restart inside a long hyphenated/dotted modifier on a failed match.
+    r"(?<![\w.-])(?P<modifier>[\w.-]+(?:\s*%)?)\s*(?:\(\s*)?"
     r"(?P<alcohol>alcohol\b|알(?:코올|콜)(?!\w))", re.I)
 _KOREAN_ETHANOL = re.compile(
     r"(?<![\w-])(?:(?:무수|발효|식물성?|바이오|합성|곡물|식용|사탕수수|주정)\s*)?에탄올(?!아민)|"
@@ -237,7 +249,8 @@ def _without_non_ethanol_alcohols(key):
     key = _NON_ETHANOL_ALCOHOLS.sub(" ", key)
 
     def replace(match):
-        if _ETHANOL_MODIFIER.fullmatch(match["modifier"].rstrip("-")):
+        if (match["modifier"].lower() in _STOPWORDS
+                or _ETHANOL_MODIFIER.fullmatch(match["modifier"].rstrip("-"))):
             return match[0]
         # Mask only the alcohol suffix: animal/tallow/wine and other independent
         # risks in the modifier must still reach their own screening rules.
@@ -258,10 +271,10 @@ def _name_keys(name, *, ethanol_aliases=False):
                                          or word in _CACHE["by_alias"]) else match.group()
     spelled = _SPELLED_WORD_RE.sub(restore, folded)
     for text in {folded, spelled}:
-        for one in ("i", "l"):
-            key = _norm_key(text, one)
+        # Most inputs have identical spelling/punctuation variants; mask each only once.
+        for key in {_norm_key(text, one) for one in ("i", "l")}:
             # 구두점 제거로 L.A.R.D-free가 lardfree가 된 뒤에도 부정을 먼저 해석한다.
-            for variant in (key, _punctuation_key(key)):
+            for variant in {key, _punctuation_key(key)}:
                 variant = _NONRISK_HOMONYMS.sub(" ", _without_negated_risks(variant))
                 if ethanol_aliases:
                     # Disambiguate before splitting parentheses so a modifier
@@ -317,8 +330,7 @@ def _match(name, e_number, *, kma_name_only=True):
     def non_ethanol_alias(alias, it):
         # Only disambiguate the generic ethanol aliases. Exact ontology entries,
         # E numbers and additional source/note context retain their precedence.
-        return (kma_name_only and alias in {"alcohol", "ethanol", "ethyl alcohol", "에탄올", "에틸알코올"}
-                and it.ingredient_uid == "ing.ethanol" and it.default_status == "mushbooh"
+        return (kma_name_only and it.ingredient_uid == "ing.ethanol" and it.default_status == "mushbooh"
                 and ((specific_kma_name and specific_kma_name != _kma_key(alias))
                      or not any(_contains_alias(part, alias, it) for part in ethanol_keys)))
     # KMA와 동일한 정규화로 원래 사전 이름/별칭을 조회한다. _norm_key의
@@ -356,7 +368,7 @@ def _match(name, e_number, *, kma_name_only=True):
         for alias, it in _CACHE["by_alias"].items():
             if non_ethanol_alias(alias, it):
                 continue
-            if (len(alias) >= 4 or it.default_status == "haram" or alias == "에탄올"
+            if (len(alias) >= 4 or it.default_status == "haram" or it.ingredient_uid == "ing.ethanol"
                     or alias in _KOREAN_RISK_STEMS) and _contains_alias(key, alias, it):
                 cands.append((*_item_rank(it), 2, -len(alias), it))
     if cands:
@@ -481,10 +493,17 @@ def scan_text(text):
     다중어 별칭(citric acid)은 substring, 짧은 별칭(향료/물)은 토큰 경계로 매칭.
     반환: [(ingredient_uid, item)]."""
     keys = _name_keys(text)
+    ethanol_keys = None
     hits = {}
     for alias, it in _CACHE["by_alias"].items():
-        if any(_contains_alias(key, alias, it) for key in keys):
-            hits.setdefault(it.ingredient_uid, it)
+        if not any(_contains_alias(key, alias, it) for key in keys):
+            continue
+        if it.ingredient_uid == "ing.ethanol":
+            if ethanol_keys is None:
+                ethanol_keys = _name_keys(text, ethanol_aliases=True)
+            if not any(_contains_alias(key, alias, it) for key in ethanol_keys):
+                continue
+        hits.setdefault(it.ingredient_uid, it)
     for enum in extract_e_numbers(_without_negated_risks(_norm_key(text))):
         it = _CACHE["by_e"].get(enum)
         if it:

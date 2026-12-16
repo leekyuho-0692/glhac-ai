@@ -1058,6 +1058,11 @@ const UIV4_I18N = {
   "nav.ent-contract": ["계약 관리", "Contracts", "Manajemen Kontrak"],
   "nav.ent-pre": ["AI 사전심사", "AI Pre-assessment", "Pra-audit AI"],
   "nav.ent-docs": ["서류 관리", "Documents", "Manajemen Dokumen"],
+  "nav.adm-pre": ["AI 사전심사 현황", "AI Pre-assessment Status", "Status Pra-audit AI"],
+  "preassess.read_only": ["읽기 전용", "Read only", "Hanya baca"],
+  "preassess.supplement": ["보완 필요", "Supplementation required", "Perlu pelengkapan"],
+  "preassess.supplement_reason": ["돼지·알코올 원료 또는 오디터가 요청한 보완 사항을 확인해 주세요.", "Please check pork or alcohol ingredients and any supplementation requested by the auditor.", "Periksa bahan babi atau alkohol dan pelengkapan yang diminta auditor."],
+  "preassess.requirements_error": ["요청 서류를 불러오지 못했습니다.", "Could not load the requested documents.", "Dokumen yang diminta tidak dapat dimuat."],
   "nav.aud-pre": ["02 AI 사전심사 검토", "AI Pre-assessment Review", "Peninjauan Pra-audit AI 02"],
   "nav.aud-detail": ["업체 상세", "Company Detail", "Detail Perusahaan"],
   "nav.aud-inbox": ["01 접수 · 배정함", "01 Intake · Assignments", "Kotak Penerimaan · Penugasan 01"],
@@ -1765,7 +1770,7 @@ function consSignup(){
    APP SHELL
    ========================================================= */
 const NAV = {ent:['ent-home','ent-flow','ent-pre','ent-apply','ent-contract','ent-docs','ent-consultant'], cons:['cons-home','cons-new','cons-status','cons-flow','cons-contract','cons-docs','cons-qna'],
-  aud:['aud-home','aud-flow','aud-dossier','aud-inbox','aud-pre','aud-contract','aud-schedule','aud-mock','aud-report','aud-final','aud-cert','aud-eval','aud-materials','aud-aiq','aud-resubmit'], sha:['sha-home','sha-review','sha-history'], adm:['adm-home','adm-flow','adm-members','adm-experts','adm-assign','adm-price','adm-contract','adm-docs','adm-kb','adm-cert'], pen:['pen-home']};
+  aud:['aud-home','aud-flow','aud-dossier','aud-inbox','aud-pre','aud-contract','aud-schedule','aud-mock','aud-report','aud-final','aud-cert','aud-eval','aud-materials','aud-aiq','aud-resubmit'], sha:['sha-home','sha-review','sha-history'], adm:['adm-home','adm-flow','adm-pre','adm-members','adm-experts','adm-assign','adm-price','adm-contract','adm-docs','adm-kb','adm-cert'], pen:['pen-home']};
 const NAV_GROUP = {aud:{'aud-home':'개요','aud-inbox':'인증 프로세스','aud-eval':'심사 도구'}};
 
 
@@ -2007,6 +2012,7 @@ async function enterRole(ui){
   if(typeof loadRbac==='function') await loadRbac();   // 권한 매트릭스 먼저 — 실패해도 진행(js/rbac.js)
   if(ui==='pen'){ if(typeof loadPen==='function') await loadPen(); }
   else if(ui==='aud'){ await loadAud(); } else if(ui==='ent'){ await loadEnt(); } else if(ui==='cons'){ await loadCons(); } else if(ui==='sha'){ await loadSha(); } else if(ui==='adm'){ await loadAdm(); }
+  if(ui==='adm' && new URLSearchParams(location.search).get('view')==='adm-pre' && NAV.adm.includes('adm-pre')) S.view='adm-pre';
   render(); window.scrollTo(0,0);
 }
 /* 새로고침 — 저장된 토큰이 아직 유효하면(/auth/me, 필요 시 refresh) 다시 로그인시키지 않는다 */
@@ -2252,7 +2258,7 @@ const S8_LABELS = ['접수','사전심사','계약','모의심사','현장심사
 const NAVC = {};
 /* 오디터 업무 큐 — nav8(step8·owner)+상태머신 기준. 목록과 배지가 같은 조건을 쓴다(v4 연결 4) */
 const AUDQ = {
-  pre:   c => c.step8===1 && c.owner==='auditor',                       // supplementation_submitted → 검토 ready
+  pre:   c => c.status==='supplementation_required' || (c.step8===1 && c.owner==='auditor'),                       // supplementation_submitted → 검토 ready
   mock:  c => c.step8===3 && c.owner==='auditor',                       // document_pre_audit_requested(결제 정리)/in_review
   sched: c => (c.step8===3 && c.owner==='auditor') || ['lph_assignment','onsite_audit_scheduled'].includes(c.status),
   report:c => ['onsite_audit_scheduled','onsite_audit_in_progress','corrective_action_submitted'].includes(c.status),
@@ -2330,20 +2336,22 @@ App.audDoDecline = async function(cid){
 
 /* ===== P3 슬라이스3: aud-pre(사전심사 검토) 실데이터 ===== */
 async function loadPre(cid){
+  const lang=S.lang, cache=RS.pre;
   try{
-    const [rd, rv] = await Promise.all([apiFetch('/cases/'+cid+'/preassess/dossier'),
+    const [rd, rv] = await Promise.all([apiFetch('/cases/'+cid+'/preassess/dossier?lang='+lang),
                                         apiFetch('/cases/'+cid+'/preassess/review')]);
-    RS.pre[cid] = { dossier: rd.ok ? await rd.json() : {error:true}, review: rv.ok ? await rv.json() : null };
-  }catch(e){ RS.pre[cid] = {dossier:{error:true}, review:null}; }
+    const data = { dossier: rd.ok ? await rd.json() : {error:true}, review: rv.ok ? await rv.json() : null };
+    if(lang===S.lang && cache===RS.pre) cache[cid]=data;
+  }catch(e){ if(lang===S.lang && cache===RS.pre) cache[cid] = {dossier:{error:true}, review:null}; }
 }
-function _audPreDetail(cur, d){
+function _audPreDetail(cur, d, readOnly=S.role==='adm' || AUTH.role==='admin'){
   const ds = d.dossier || {};
   if(ds.error) return '<section class="panel"><p class="empty">사전심사 자료를 불러오지 못했습니다.</p></section>';
   const smy = ds.summary||{}, dc = ds.doc_counts||{}, rev = ds.review, mats = ds.materials||[], reqs = ds.doc_requests||[];
   const vb = m => `<span class="badge ${m.verdict==='CLEARED'?'strong':(/BLOCK/.test(m.verdict||'')?'attn':'')}">${esc(m.verdict_ko||m.verdict||'')}</span>`;
   return `
   <section class="panel"><div class="panel-head"><div><h2 style="font-size:20px">${esc((ds.company&&ds.company.name)||'')} 사전심사</h2><div class="muted" style="margin-top:4px">원재료 ${smy.total||0}종 · 문서 ${dc.total||0}건</div></div>
-    <div class="row-act"><button class="btn" onclick="App.preDocReq('${cur}')">보완 서류 요청</button><button class="btn btn-ghost" onclick="App.preReview('${cur}','supplement')">보완 필요</button><button class="btn btn-primary" onclick="App.preReview('${cur}','ready')">검토 완료</button></div></div>
+    ${readOnly?`<span class="badge">${t('preassess.read_only')}</span>`:`<div class="row-act"><button class="btn" onclick="App.preDocReq('${cur}')">보완 서류 요청</button><button class="btn btn-ghost" onclick="App.preReview('${cur}','supplement')">보완 필요</button><button class="btn btn-primary" onclick="App.preReview('${cur}','ready')">검토 완료</button></div>`}</div>
     <section class="summary" style="margin-top:4px">
       <div><span class="k">원재료</span><span class="v mono">${smy.total||0}</span></div>
       <div><span class="k">적합</span><span class="v mono">${smy.cleared||0}</span></div>
@@ -2354,23 +2362,30 @@ function _audPreDetail(cur, d){
   </section>
   <section class="panel"><div class="panel-head"><h2>원재료 판정</h2><span class="muted">승인 ${dc.approved||0} · 대기 ${dc.pending||0} · 부적합 ${dc.negative||0}</span></div>
     <div class="tbl-wrap"><table><thead><tr><th>원재료</th><th>E번호</th><th>판정</th><th>필요 증빙</th><th>증빙</th></tr></thead><tbody>
-    ${mats.map(m=>`<tr><td><b>${esc(m.name||'')}</b>${m.najis?' <span class="badge attn">najis</span>':''}</td><td class="mono">${esc(m.e_number||'-')}</td><td>${vb(m)}</td><td class="muted">${esc((m.required_evidence||[]).join(', ')||'-')}</td><td class="mono">${m.evidence_count||0}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">원재료 없음</td></tr>'}
+    ${mats.map(m=>`<tr><td><b>${esc(m.name||'')}</b> ${materialTierBadge(m)}${m.najis?' <span class="badge attn">najis</span>':''}</td><td class="mono">${esc(m.e_number||'-')}</td><td>${vb(m)}</td><td class="muted">${esc((m.required_evidence||[]).join(', ')||'-')}</td><td class="mono">${m.evidence_count||0}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">원재료 없음</td></tr>'}
     </tbody></table></div></section>
   ${reqs.length?`<section class="panel"><div class="panel-head"><h2>보완 요청 이력</h2></div><ul class="rows">${reqs.map(r=>`<li class="row"><div><b>${r.round||''}차</b> <span class="muted">${esc((r.items||[]).map(it=>typeof it==='string'?it:(it.doc_type||it.note||'')).join(', '))}</span>${r.message?`<div class="muted">${esc(r.message)}</div>`:''}</div></li>`).join('')}</ul></section>`:''}`;
 }
-VIEWS['aud-pre'] = () => {
-  const list = (RS.cases||[]).filter(AUDQ.pre);
+function _renderPreView(readOnly=false){
+  const list = (RS.cases||[]).filter(readOnly ? c=>c.step8>=1 : AUDQ.pre);
   if(!list.length) return `<section class="panel"><p class="empty">검토할 사전심사가 없습니다.</p></section>`;
   let cur = (S.selPre && list.find(c=>c.case_id===S.selPre)) ? S.selPre : list[0].case_id;
   S.selPre = cur;
-  const nav = `<nav class="mlist" aria-label="사전심사 목록"><div class="mh">사전심사 ${list.length}건</div>${list.map(c=>`<button class="mitem ${c.case_id===cur?'on':''}" onclick="App.selPre('${c.case_id}')"><span class="t"><span>${esc(c.company_name)}</span><span class="badge">${esc(_s8label(c))}</span></span><span class="muted mono" style="font-size:11px">${esc(c.status||'')}</span></button>${INTAKE_button(c.case_id)}`).join('')}</nav>`;
+  const nav = `<nav class="mlist" aria-label="사전심사 목록"><div class="mh">사전심사 ${list.length}건</div>${list.map(c=>`<button class="mitem ${c.case_id===cur?'on':''}" onclick="App.selPre('${c.case_id}')"><span class="t"><span>${esc(c.company_name)}</span><span class="badge">${esc(c.status==='supplementation_required'?t('preassess.supplement'):_s8label(c))}</span></span><span class="muted mono" style="font-size:11px">${esc(c.status||'')}</span></button>${readOnly?'':INTAKE_button(c.case_id)}`).join('')}</nav>`;
   const d = (RS.pre||{})[cur]; let body;
   if(!d){
-    if(RS._preLoading!==cur){ RS._preLoading=cur; loadPre(cur).then(()=>{ RS._preLoading=null; render(); }); }
+    if(RS._preLoading?.cid!==cur || RS._preLoading?.lang!==S.lang){
+      const request={cid:cur,lang:S.lang}; RS._preLoading=request;
+      loadPre(cur).then(()=>{ if(RS._preLoading===request){ RS._preLoading=null; render(); } });
+    }
     body = '<section class="panel"><p class="empty">사전심사 자료를 불러오는 중…</p></section>';
-  } else { body = _audPreDetail(cur, d); }
-  return `<div class="md">${nav}<div style="display:flex;flex-direction:column;gap:22px;min-width:0">${INTAKE_button(cur)}${body}</div></div>`;
-};
+  } else { body = _audPreDetail(cur, d, readOnly); }
+  return `<div class="md">${nav}<div style="display:flex;flex-direction:column;gap:22px;min-width:0">${readOnly?'':INTAKE_button(cur)}${body}</div></div>`;
+}
+VIEWS['aud-pre'] = (readOnly=S.role==='adm' || AUTH.role==='admin') => _renderPreView(readOnly);
+// 관리자 조회는 aud-pre에 뒤늦게 붙는 쓰기 확장 패널을 거치지 않는다.
+VIEWS['adm-pre'] = () => AUTH.role==='admin' ? _renderPreView(true)
+  : `<section class="panel"><p class="empty">${t('upload.text_038')}</p></section>`;
 App.selPre = async function(id){ S.selPre=id; if(!(RS.pre||{})[id]) await loadPre(id); render(); };
 App.preReview = async function(cid, verdict){
   if(verdict==='supplement'){
@@ -2904,29 +2919,52 @@ VIEWS['ent-home'] = () => {
 
 /* ===== P4 슬라이스2: 기업 사전심사 결과 수령·보완 제출(ent-pre) 실데이터 ===== */
 async function loadEntPre(cid){
-  try{ const r=await apiFetch('/cases/'+cid+'/preassess/review'); RS.entPre[cid]=r.ok?await r.json():{}; }
-  catch(e){ RS.entPre[cid]={}; }
+  const lang=S.lang, cache=RS.entPre;
+  const needsSupplement=(RS.cases||[]).some(c=>c.case_id===cid && c.status==='supplementation_required');
+  try{
+    const r=await apiFetch('/cases/'+cid+'/preassess/review');
+    const d=r.ok?await r.json():{};
+    if(needsSupplement){
+      try{
+        const rs=await apiFetch('/cases/'+cid+'/document-requests?lang='+lang+'&all_materials=true');
+        d.requirements=rs.ok?await rs.json():{error:true};
+      }catch(e){ d.requirements={error:true}; }
+    }
+    if(lang===S.lang && cache===RS.entPre) cache[cid]=d;
+  }catch(e){ if(lang===S.lang && cache===RS.entPre) cache[cid]={requirements:{error:true}}; }
 }
 VIEWS['ent-pre'] = () => {
   if(RS.cases && RS.cases.error) return `<section class="panel"><p class="empty">불러오지 못했습니다.<br><button type="button" class="btn-link" onclick="${jsq('loadEnt().then(()=>render())')}" style="margin-top:1rem;">다시 시도</button></p></section>`;
   const c=(Array.isArray(RS.cases)?RS.cases:[])[0];
   if(!c) return `<section class="panel"><p class="empty">진행 중인 인증 신청이 없습니다.</p></section>`;
   const cid=c.case_id, d=(RS.entPre||{})[cid];
-  if(!d){ if(RS._entPreLoading!==cid){ RS._entPreLoading=cid; loadEntPre(cid).then(()=>{RS._entPreLoading=null; render();}); } return '<section class="panel"><p class="empty">불러오는 중…</p></section>'; }
+  if(!d || (c.status==='supplementation_required' && !d.requirements)){
+    if(RS._entPreLoading?.cid!==cid || RS._entPreLoading?.lang!==S.lang){
+      const request={cid,lang:S.lang}; RS._entPreLoading=request;
+      loadEntPre(cid).then(()=>{ if(RS._entPreLoading===request){ RS._entPreLoading=null; render(); } });
+    }
+    return '<section class="panel"><p class="empty">불러오는 중…</p></section>';
+  }
   const rev=d.review, dr=d.doc_request, hist=d.doc_request_history||[], resub=d.resubmit;
+  const needsSupplement=c.status==='supplementation_required', requirements=d.requirements||{};
+  const groups=needsSupplement ? (requirements.groups||[]) : [];
   const verdictKo = v => v==='ready'?'인증 가능(통과)':v==='supplement'?'보완 필요':(v||'검토 중');
-  const reqItems = (dr&&dr.items||[]).map(it=>typeof it==='string'?it:(it.doc_type||it.note||''));
+  const reqItems = (dr&&dr.items||[]).map(it=>typeof it==='string'?it:[it.doc_type,it.note].filter(Boolean).join(' · '));
   return `
   <section class="panel"><div class="panel-head"><h2>AI 사전심사 결과</h2><span class="muted mono">${esc(c.status||'')}</span></div>
     ${c.status==='pathway_determination'?`<div class="note"><b>${t('preassess.pathway_wait')}</b><p>${t('preassess.pathway_hint')}</p></div>`
+         :needsSupplement?`<div class="note attn"><b>${t('preassess.supplement')}</b><p>${esc((rev&&rev.note)||(dr&&dr.message)||t('preassess.supplement_reason'))}</p></div>`
          :rev?`<div class="note ${rev.verdict==='ready'?'':'attn'}"><b>오디터 검토 결과: ${verdictKo(rev.verdict)}</b>${rev.note?`<p>${esc(rev.note)}</p>`:''}<span class="muted">${esc((rev.at||'').slice(0,19))}</span></div>`
          :`<div class="note"><b>오디터 검토 대기 중</b><p>제출하신 서류를 오디터가 검토하고 있습니다.</p></div>`}
   </section>
-  ${dr&&reqItems.length?`<section class="panel"><div class="panel-head"><h2>추가 요청 서류 ${dr.round?('· '+dr.round+'차'):''}</h2><span class="badge attn">${reqItems.length}건</span></div>
-    ${dr.message?`<div class="note"><p>${esc(dr.message)}</p></div>`:''}
+  ${needsSupplement||reqItems.length?`<section class="panel"><div class="panel-head"><h2>추가 요청 서류 ${dr&&dr.round?('· '+dr.round+'차'):''}</h2><span class="badge attn">${reqItems.length+groups.length}건</span></div>
+    ${dr&&dr.message?`<div class="note"><p>${esc(dr.message)}</p></div>`:''}
     <ul class="rows">${reqItems.map(x=>`<li class="row"><div><b>${esc(x)}</b></div></li>`).join('')}</ul>
+    ${groups.length?`<ul class="rows">${groups.map(g=>`<li class="row"><div><b>${esc(g.label||g.code)}</b><p>${esc((g.materials||[]).map(m=>m.name).join(', '))}</p><p>${esc(g.reason_text||'')}</p><span class="muted">${esc((g.accepted_doc_types||[]).map(x=>x.label||x.doc_type).join(' / '))}</span></div></li>`).join('')}</ul>`:''}
+    ${requirements.error?`<div class="note attn">${t('preassess.requirements_error')} <button class="btn" onclick="loadEntPre('${cid}').then(()=>render())">${t('members.retry')}</button></div>`:''}
     <div class="note"><p>요청 서류를 <b>문서함</b>에서 업로드한 뒤 아래 [보완 완료 제출]을 눌러 주세요.</p></div>
-    ${canCall('POST','/cases/{}/preassess/resubmit')?`<div class="row-act" style="justify-content:flex-end"><button class="btn btn-primary" onclick="App.entResubmit('${cid}')">보완 완료 제출</button></div>`:''}
+    <button class="btn" onclick="App.go('ent-docs')">${t('application.open_docs')}</button>
+    ${(needsSupplement || (reqItems.length && c.status!=='supplementation_submitted')) && canCall('POST','/cases/{}/preassess/resubmit')?`<div class="row-act" style="justify-content:flex-end"><button class="btn btn-primary" onclick="App.entResubmit('${cid}')">보완 완료 제출</button></div>`:''}
   </section>`:''}
   ${resub?`<div class="note"><b>보완 재제출 완료</b> <span class="muted">${esc((resub.note||''))} · ${esc((resub.at||'').slice(0,19))}</span></div>`:''}
   ${hist.length>1?`<section class="panel"><div class="panel-head"><h2>요청 이력</h2></div><ul class="rows">${hist.map(r=>`<li class="row"><div><b>${r.round||''}차</b> <span class="muted">${esc((r.items||[]).map(it=>typeof it==='string'?it:(it.doc_type||'')).join(', '))}</span></div></li>`).join('')}</ul></section>`:''}`;
@@ -2939,7 +2977,7 @@ App.entDoResubmit = async function(cid){
   const note=(($('#er-note')||{}).value||'').trim();
   const r=await apiFetch('/cases/'+cid+'/preassess/resubmit',{method:'POST',body:JSON.stringify({note})});
   if(!r.ok) return toast(await apiErr(r, '보완 제출에 실패했습니다.'));
-  closeModal(); delete RS.entPre[cid]; await loadEntPre(cid); await loadEnt(); render();
+  closeModal(); delete RS.entPre[cid]; await loadEnt(); await loadEntPre(cid); render();
   toast('보완 제출을 완료했습니다. 오디터에게 알림이 전달됩니다.');
 };
 
@@ -4326,6 +4364,7 @@ function navCount(v){
     if(v==='sha-review') n = Array.isArray(RS.fatwaQ) ? RS.fatwaQ.length : 0;
   } else if(S.role==='adm'){
     if(v==='adm-members') n = cnt.staff_signup_pending||0;
+    else if(v==='adm-pre') n = cs.filter(c=>c.step8>=1).length;
     else if(v==='adm-assign') n = live.filter(c=>c.step8>=1 && !c.main_auditor).length;
     else if(v==='adm-cert') n = live.filter(c=>c.step8===6).length;
     else if(v==='adm-kb') n = Array.isArray(RS.admQna) ? RS.admQna.filter(q=>q.status==='open').length : 0;

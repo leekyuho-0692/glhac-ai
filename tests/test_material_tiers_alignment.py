@@ -116,7 +116,7 @@ def certificate_doc(expiry):
     number = "ID00410000500391022"
     return {"doc_type": "halal_certificate", "review_status": "approved",
             "fields": {"cert_no": number, "issuer": "BPJPH", "expiry_date": expiry},
-            "text_full": "HALAL CERTIFICATE\nCertificate No: " + number}
+            "text_full": "HALAL CERTIFICATE\nCertificate No: " + number + "\nIssuer: BPJPH"}
 
 
 @pytest.mark.parametrize("doc_type", ["supplier_declaration", "coa_msds", "halal_certificate"])
@@ -391,7 +391,8 @@ def test_pass_without_evidence_still_requests_source_documents(db, name, fields)
     {"filename": "VOID halal certificate.txt"}, {"text_excerpt": "DRAFT"},
     {"text_full": "HALAL CERTIFICATE\nVOID"},
     {"fields": {"cert_no": None}, "text_full": "HALAL CERTIFICATE\nIssuer: BPJPH"},
-    {"fields": {"issuer": None}}, {"fields": {"issuer": " "}},
+    {"fields": {"issuer": None}, "text_full": "HALAL CERTIFICATE\nCertificate No: ID00410000500391022"},
+    {"fields": {"issuer": " "}},
     {"fields": {"cert_no": "OTHER-123456"}},
     {"review_status": "rejected"}, {"review_status": "rework"},
 ])
@@ -399,7 +400,7 @@ def test_pass_without_evidence_still_requests_source_documents(db, name, fields)
 def test_ineligible_certificate_never_exempts_or_satisfies_material(db, change, binding):
     material = add_material(db, "Unlisted ingredient QZX")
     material.screen_result = "PASS"
-    values = {"filename": "certificate.txt", **certificate_doc("2000-01-01")}
+    values = {"filename": "certificate.txt", **certificate_doc("2000-01-01"), "review_status": "pending"}
     for key, value in change.items():
         values[key] = {**values[key], **value} if key == "fields" else value
     doc = models.DocumentAsset(case_id="tiers",
@@ -442,6 +443,7 @@ def test_certificate_links_preserve_binding_type_in_cached_and_db_paths(db, link
 def test_eligible_receipt_link_does_not_require_expiry_or_approval(db, expiry, review_status):
     material = add_material(db, "Unlisted ingredient QZX")
     values = {**certificate_doc(expiry), "review_status": review_status}
+    values["text_full"] += "\nBPJPH"
     db.add(models.DocumentAsset(case_id="tiers", material_id=material.material_id,
         filename="certificate.txt", **values))
     db.commit()
@@ -490,6 +492,7 @@ def test_expanded_negation_keeps_separate_risks_and_double_negation(db, preasses
 def test_supplier_certificate_expiry_does_not_block_evidence(db, monkeypatch, expiry):
     monkeypatch.setenv("GLHAC_CERT_VERIFY", "strict")
     doc = certificate_doc(expiry)
+    doc["text_full"] += "\nBPJPH"
     number = doc["fields"]["cert_no"]
     assert cert_verify.certificate_evidence_issues(doc) == []
     result = cert_verify.verify(number, [doc], today=date(2100, 1, 1))
@@ -515,12 +518,13 @@ def test_supplier_certificate_expiry_does_not_block_evidence(db, monkeypatch, ex
 @pytest.mark.parametrize("change,issue", [
     ({"text_excerpt": "DRAFT"}, "invalid_status"),
     ({"fields": {"cert_no": "OTHER-123456"}}, "identifier"),
-    ({"review_status": "pending"}, "unapproved"),
+    ({"review_status": "rejected"}, "unapproved"),
     ({"fields": {"_ocr_error": "CORRUPT"}}, "unreadable"),
     ({"fields": {"_verify": {"verdict": "warn"}}}, "verification"),
 ])
 def test_non_expiry_certificate_issues_are_preserved(change, issue):
     doc = certificate_doc("2000-01-01")
+    doc["review_status"] = "pending"
     for key, value in change.items():
         doc[key] = {**doc[key], **value} if key == "fields" else value
     assert issue in cert_verify.certificate_evidence_issues(doc)

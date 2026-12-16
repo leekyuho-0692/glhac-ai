@@ -185,6 +185,7 @@ function I18D_start(){
       S.lang = l;
       RS.entaCheck=null; RS.entDocs={}; RS.auddDocs={}; RS.auddPend={};
       RS.sjb={}; RS.mats={}; RS.__csj={};
+      RS.pre={}; RS.entPre={}; RS._preLoading=null; RS._entPreLoading=null;
       if(RS.opsa) RS.opsa.notifs=undefined;
       RS._entaChkLoading=null; RS._entDocsLoading=null;
       render();
