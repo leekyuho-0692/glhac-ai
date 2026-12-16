@@ -56,20 +56,23 @@ NON_ETHANOL_ALCOHOLS = [
         "Benzyl", "Phenethyl", "Isopropyl", "Polyvinyl")
 ] + [prefix + separator + suffix for prefix in (
     "세틸", "세테아릴", "스테아릴", "베헤닐", "라우릴", "미리스틸", "올레일", "이소스테아릴",
-    "벤질", "페네틸", "이소프로필", "폴리비닐", "메틸", "기타물질")
+    "벤질", "페네틸", "이소프로필", "폴리비닐")
     for separator in ("", " ") for suffix in ("알코올", "알콜")]
 ETHANOL_NAMES = [
     "Ethanol", "Alcohol", " alcohol ", "Ethyl alcohol", "Alcohol Denat", "Alcohol Denat.",
     "Denatured alcohol", "SD alcohol", "SD Alcohol 40-B", "Grain alcohol", "Alcohol 96%",
     "Alcohol (CAS 64-17-5)", "(Alcohol)", "에탄올", "에틸알코올", "에틸 알코올", "에틸알콜",
     "알코올", "알콜", "주정", "주류",
+    # Unregistered modifiers no longer imply a non-ethanol chemical identity.
+    *[prefix + separator + suffix for prefix in ("메틸", "기타물질")
+      for separator in ("", " ") for suffix in ("알코올", "알콜")],
 ]
 LIVE_ANIMAL_MATERIALS = ["Beeswax", "밀랍", "Chitosan", "키토산", "Lanolin", "라놀린"]
 
 
 @pytest.mark.parametrize("name", NON_ETHANOL_ALCOHOLS + ["Benzyl (Alcohol)", "Benzyl Alcohol 99%"])
 def test_non_ethanol_alcohols_do_not_require_certificate(name):
-    assert not pm._CERTIFICATE_CHECK.search(name)
+    assert not pm._certificate_name_risk(name)
     assert pm.classify_row({"name": name, "original_names": [name], "group": "product"})[2] in {
         "source_documents", "none"}
 

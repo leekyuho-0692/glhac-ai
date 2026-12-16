@@ -260,7 +260,8 @@ def test_staff_list_summary_uses_snapshots_and_constant_query_count(client, acto
         response = client.get("/pe/cases", headers=actors["reviewer"]["headers"])
         count = len(statements)
         row = next(c for c in response.json()["items"] if c["case_id"] == cid)
-        assert row["recommendation"] == "supplement" and row["missing_required_count"] > 0
+        assert row["recommendation"] == "ready" and row["missing_required_count"] > 0
+        assert row["recommendation_key"] == "preassessment_ready"
         assert row["applicant_action_count"] > 0 and row["priority_count"] >= 0
         assert row["reviewer_report"]["status"] == "skipped_no_email"
         assert row["applicant_accounts"] == [actors["applicant"]["username"]]

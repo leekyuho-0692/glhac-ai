@@ -3,12 +3,13 @@ import hashlib
 import hmac
 import re
 from html import escape
+from types import SimpleNamespace
 from typing import Literal
 
 from fastapi import HTTPException
 from pydantic import ConfigDict, Field, StrictBool, field_validator, model_validator
 
-from . import auth, mail_delivery, models, preassess_materials, screening
+from . import auth, mail_delivery, material_tiers, models, preassess_materials, screening
 from .mail_features import EmailRequest
 
 
@@ -193,16 +194,28 @@ def _classify_name(name):
 
 def _analyze_ingredient(parsed):
     decision = _classify_name(parsed["input_name"])
+    restrictions = {r["uid"]: r for r in material_tiers.preassessment_restrictions(None, SimpleNamespace(
+        name=parsed["input_name"], note="", matched_uid=None, e_number=None))}
     sub_results = []
-    if decision["tier"] != "none":
-        outer = _classify_name(parsed["name"]) if parsed["name"] != parsed["input_name"] else decision
+    # Only a complete whitelisted chemical name owns its parenthesized suffix.
+    # Unknown modifiers and a separate ingredient list must still be recursed.
+    folded = screening._fold_unicode(parsed["input_name"])
+    chemical_suffix = (len(parsed["children"]) == 1
+                       and screening._fold_unicode(parsed["children"][0]) in {"alcohol", "alkohol", "알코올", "알콜"}
+                       and screening._NON_ETHANOL_ALCOHOLS.fullmatch(folded.strip()) is not None)
+    if decision["tier"] != "none" and parsed["children"] and not chemical_suffix:
+        outer = _analyze_ingredient({"input_name": parsed["name"], "name": parsed["name"],
+                                     "original_names": [], "children": []})
         for child in parsed["children"]:
             name, children = _ingredient_parts(child)
             sub_results.append(_analyze_ingredient({"input_name": child, "name": name,
                                                    "original_names": [], "children": children}))
+        for row in [outer, *sub_results]:
+            restrictions.update((r["uid"], r) for r in row["restrictions"])
         rank = {"none": 0, "source_documents": 1, "certificate": 2}
         decision = max([decision, outer, *sub_results], key=lambda row: rank[row["tier"]])
     return {**parsed, **{key: decision[key] for key in ("tier", "status", "reason_codes", "document_key", "basis")},
+            "preassessment_verdict": "supplement" if restrictions else "ready", "restrictions": list(restrictions.values()),
             "sub_results": sub_results}
 
 
@@ -212,7 +225,9 @@ def analyze(raw):
     for row in rows:
         counts[row["tier"]] += 1
     counts["total"] = len(rows)
-    return {"counts": counts, "rows": rows}
+    recommendation = "supplement" if any(row["restrictions"] for row in rows) else "ready"
+    return {"counts": counts, "rows": rows, "recommendation": recommendation,
+            "recommendation_key": "preassessment_" + recommendation}
 
 
 def normalized_mail_recipient(email):
@@ -236,17 +251,21 @@ def render_mail(record, tr):
         category += " (" + record.category_other + ")"
     summary = [(tr["qc_" + key], getattr(record, key)) for key in ("company", "email", "phone", "product")]
     summary += [(tr["qc_category"], category), (tr["qc_ingredients"], record.ingredients_raw)]
-    headers = [tr[key] for key in ("qc_input_name", "qc_judgment", "intake_mail_required", "qc_basis")]
-    rows = [[row["input_name"], tr["qc_tier_" + row["tier"]], tr[row["document_key"]],
+    headers = [tr[key] for key in ("qc_input_name", "qc_judgment", "material_evidence_tier", "intake_mail_required", "qc_basis")]
+    rows = [[row["input_name"], tr["preassessment_" + row["preassessment_verdict"]] if row.get("preassessment_verdict") else "—",
+             tr["qc_tier_" + row["tier"]], tr[row["document_key"]],
              " / ".join(translated(item["key"], **{k: v for k, v in item.items() if k != "key"})
                         for item in row["basis"])] for row in record.result["rows"]]
     counts = " / ".join(translated("qc_count_" + key, count=value) for key, value in record.result["counts"].items())
     title, disclaimer = tr["qc_result_title"], tr["qc_disclaimer"]
-    text = "\n".join([title, counts, *[" | ".join(row) for row in [headers, *rows]],
+    conclusion = tr[record.result["recommendation_key"]] if record.result.get("recommendation_key") else ""
+    hint = tr["preassessment_evidence_hint"]
+    text = "\n".join([title, conclusion, hint, counts, *[" | ".join(row) for row in [headers, *rows]],
                       tr["qc_request_summary"], *[f"{key}: {value}" for key, value in summary], disclaimer])
     table = "<table><thead><tr>" + "".join("<th>" + escape(v) + "</th>" for v in headers) + "</tr></thead><tbody>"
     table += "".join("<tr>" + "".join("<td>" + escape(v) + "</td>" for v in row) + "</tr>" for row in rows)
-    markup = ("<!doctype html><html><body><h1>" + escape(title) + "</h1><p>" + escape(counts) + "</p>"
+    markup = ("<!doctype html><html><body><h1>" + escape(title) + "</h1><p>" + escape(conclusion)
+              + "</p><p>" + escape(hint) + "</p><p>" + escape(counts) + "</p>"
               + table + "</tbody></table><h2>" + escape(tr["qc_request_summary"]) + "</h2><dl>"
               + "".join("<dt>" + escape(key) + "</dt><dd>" + escape(value) + "</dd>" for key, value in summary)
               + "</dl><p>" + escape(disclaimer) + "</p></body></html>")

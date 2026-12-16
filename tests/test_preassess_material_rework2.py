@@ -93,6 +93,15 @@ def test_e1_equal_time_source_documents_keep_event_or_document_order(client, act
 
 
 @pytest.mark.parametrize("name", [
+    "Phenethyl Alcohol", "Benzyl Alcohol", "Isopropyl Alcohol", "Behenyl Alcohol", "Fatty Alcohol",
+])
+def test_e3_registered_non_ethanol_modifiers_use_general_screening(name):
+    result = screening.screen_merged(name)
+    assert result["matched_uid"] != "ing.ethanol", (name, result)
+    assert classify(name)[2] == ("none" if result["result"] == "PASS" else "source_documents")
+
+
+@pytest.mark.parametrize("name", [
     "발효에탄올", "식물성에탄올", "식물에탄올", "바이오에탄올", "합성에탄올", "곡물에탄올", "식용에탄올",
     "사탕수수에탄올", "주정에탄올", "발효 에탄올", "무수에탄올",
     "95% 알코올", "70% 알콜", "99.5% 알코올", "95 % 알코올", "95%알코올", "(70% 알콜)",
@@ -102,14 +111,13 @@ def test_e2_korean_ethanol_and_leading_concentration_require_certificate(name):
 
 
 @pytest.mark.parametrize("name", [
-    "Fatty Alcohol", "Lanolin Alcohol", "Octyldodecyl Alcohol", "Batyl Alcohol", "Caprylic Alcohol",
+    "Lanolin Alcohol", "Octyldodecyl Alcohol", "Batyl Alcohol", "Caprylic Alcohol",
     "Novelmodifier Alcohol", "Novelmodifier (Alcohol)", "지방알코올", "라놀린 알코올", "새수식어알콜",
-    "공업용 알코올", "Phenethyl Alcohol", "Benzyl Alcohol", "Isopropyl Alcohol", "Behenyl Alcohol",
+    "공업용 알코올",
 ])
-def test_e3_non_ethanol_modifiers_use_general_screening(name):
-    result = screening.screen_merged(name)
-    assert result["matched_uid"] != "ing.ethanol", (name, result)
-    assert classify(name)[2] == ("none" if result["result"] == "PASS" else "source_documents")
+def test_e3_unregistered_alcohol_modifiers_require_certificate(name):
+    # Review 2 policy: an unregistered modifier cannot mask generic alcohol.
+    assert classify(name)[2] == "certificate"
 
 
 @pytest.mark.parametrize("name", [

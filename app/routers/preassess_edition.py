@@ -31,7 +31,7 @@ from starlette.routing import get_route_path
 
 from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
 from .. import preassess_mail, preassess_cases, preassess_reviewer_mail, preassess_facility
-from .. import mail_features, preassess_quick_check as quick_check
+from .. import mail_features, material_tiers, preassess_quick_check as quick_check
 
 
 def enabled():
@@ -127,6 +127,8 @@ def list_quick_checks(user=Depends(_m.auth.get_current_user), db=Depends(_m.get_
                              _m.models.PreassessQuickCheck.id.desc()).limit(50).all()
     return {"total": total, "items": [{"id": record.id, "company": record.company,
             "product": record.product, "category": record.category, "category_other": record.category_other,
+            "recommendation": record.result.get("recommendation"),
+            "recommendation_key": record.result.get("recommendation_key"),
             "counts": record.result["counts"], "created_at": record.created_at.isoformat() + "Z"}
             for record in records]}
 
@@ -626,6 +628,7 @@ def _intake_sources(db, c, docs):
 
 def _build_draft(db, c, docs, *, sources=None):
     """Read existing deterministic verdicts; keep all conclusions staff-only."""
+    ontology_index = material_tiers.build_ontology_index(db)
     sources = sources or _intake_sources(db, c, docs)
     docs = sources["docs"]
     aggregate, pending = sources["aggregate"], sources["pending"]
@@ -694,7 +697,33 @@ def _build_draft(db, c, docs, *, sources=None):
         reasons.append({**_ground("documents", "PRODUCTION_FACILITY_ADDRESS_REVIEW", "production_facility_review"),
                         "doc_type": "factory_registration", "priority": "high", "blocking": False})
     reasons.append(_ground("documents", "DOCUMENTS_ANALYZED", "documents_analyzed", count=len(docs)))
-    blocked = any(row.get("blocked") for row in material_rows)
+    # Evidence tiers and stored main-assessment BLOCKs remain advisory here.
+    registered = {m.material_id: m for m in sources.get("materials", [])}
+    restrictions = []
+    for row in material_rows:
+        matches = {}
+        candidates = [registered[mid] for mid in row.get("material_ids", []) if mid in registered]
+        candidates += [SimpleNamespace(name=name, note="", matched_uid=None, e_number=None)
+                       for name in dict.fromkeys([row.get("name", ""), *row.get("original_names", [])]) if name]
+        for material in candidates:
+            matches.update((r["uid"], r) for r in material_tiers.preassessment_restrictions(
+                db, material, ontology_index=ontology_index))
+        row["preassessment_verdict"] = "supplement" if matches else "ready"
+        row["restrictions"] = list(matches.values())
+        restrictions.extend({**r, "name": row.get("name", ""), "material_ids": row.get("material_ids", [])}
+                            for r in matches.values())
+    # Only reproduced source evidence can restrict a case; stale keywords,
+    # negative declarations and unrelated SDS contexts stay informational.
+    for finding in presentation["risk_keywords"]:
+        if finding.get("disposition") != "risk_keyword":
+            continue
+        evidence = finding.get("evidence") or []
+        text = "; ".join(evidence) if isinstance(evidence, list) else evidence
+        for restriction in material_tiers.preassessment_restrictions(db, SimpleNamespace(
+                name=text, note="", matched_uid=finding.get("uid"), e_number=None), ontology_index=ontology_index):
+            restrictions.append({**restriction, "name": finding.get("name", ""),
+                                 "document_id": finding.get("document_id"), "filename": finding.get("filename"),
+                                 "evidence": evidence})
     measurements = _edition_measurements(db, c.case_id, docs)
     halal_parameters = {"ethanol_pct", "pork_dna"}
     exclusions = []
@@ -716,7 +745,6 @@ def _build_draft(db, c, docs, *, sources=None):
                 item = measurement_context.exclusion(row.param_key, {"value": row.value}, source, source["filename"])
                 measurement_context.append_exclusion(exclusions, {**item, "document_id": row.document_id})
     halal_reviews.extend(item for item in exclusions if item["param_key"] in halal_parameters)
-    quant = max((_edition_measurement_verdict(db, r) for r in measurements.values()), key=_m._QUANT_RANK.get, default="unknown")
     # 측정값으로는 부적합을 자동 확정하지 않는다(사용자 결정 2026-12-11). 수치상 할랄
     # 기준 초과 의심은 맨 앞 근거로 드러내고, 확정은 담당자가 한다.
     # Every stored row, not only the per-parameter representative: several
@@ -737,14 +765,13 @@ def _build_draft(db, c, docs, *, sources=None):
                                   evidence=source.get("evidence") or "-"),
                         "document_id": row.document_id, "measurement_id": row.measurement_id,
                         "param_key": key, "value": row.value, "priority": "high",
-                        "filename": doc.filename if doc else None})
-    material_verdict = "reject" if blocked else "ready"
-    if material_verdict == "ready" and (not material_rows or presentation["suspects"] or
-            halal_reviews or suspected or any(r["needs_confirmation"] or r.get("certificate_review_required")
-                for r in material_rows + presentation["risk_keywords"]) or quant in ("review", "fail")):
-        material_verdict = "supplement"
-    if material_verdict != "ready":
-        reasons.append(_ground("materials", "MATERIAL_BLOCKED" if blocked else "MATERIAL_REVIEW", "material_review"))
+                        "filename": doc.filename if doc else None, "blocking": source["strong_evidence"]})
+    material_verdict = "supplement" if restrictions or any(
+        r.get("blocking") for r in reasons if r["code"] == "HALAL_MEASUREMENT_SUSPECTED_FAIL") else "ready"
+    reasons.append({**_ground("materials", "PREASSESSMENT_RESTRICTED" if material_verdict == "supplement"
+                              else "PREASSESSMENT_PASSED", "preassessment_" + material_verdict),
+                    "blocking": material_verdict == "supplement", "restrictions": restrictions})
+    reasons.append(_ground("materials", "PREASSESSMENT_EVIDENCE_GUIDANCE", "preassessment_evidence_hint"))
     seen_reviews = set()
     for item in halal_reviews:
         signature = tuple(item.get(k) for k in ("document_id", "param_key", "value", "evidence"))
@@ -799,8 +826,9 @@ def _build_draft(db, c, docs, *, sources=None):
         reasons.append(_ground("process", "PROCESS_EXTRACTED", "process_extracted", count=len(process_steps)))
     else:
         reasons.append(_ground("process", "PROCESS_ATTACHED", "intake_doc_attached"))
-    verdicts = {"documents": "supplement" if doc_issues or registration_missing else "ready",
-                "materials": material_verdict, "process": "ready" if process_ok else "supplement"}
+    for reason in reasons:
+        reason.setdefault("blocking", False)
+    verdicts = {"documents": "ready", "materials": material_verdict, "process": "ready"}
     sections = {key: {"verdict": verdicts[key], "ok": verdicts[key] == "ready", "note": "",
                       "grounds": [r for r in reasons if r["section"] == key]}
                 for key in _m.PREASSESS_SECTIONS}
@@ -815,9 +843,11 @@ def _build_draft(db, c, docs, *, sources=None):
             for row in db.query(_m.models.MaterialMeasurement).filter_by(case_id=c.case_id)
             if row.param_key not in halal_parameters and (not row.document_id or row.document_id in source_ids)])
     sections["process"].update(process_steps=process_steps, document_ids=process_docs)
-    overall = "reject" if "reject" in verdicts.values() else (
-        "supplement" if "supplement" in verdicts.values() else "ready")
+    sections["documents"]["review_required"] = bool(doc_issues or registration_missing)
+    sections["process"]["review_required"] = not process_ok
+    overall = material_verdict
     return {"draft_status": "draft", "sections": sections, "recommendation": overall,
+            "recommendation_key": "preassessment_" + overall,
             "grounds": reasons, "source_revision": _revision(db, c.case_id, docs),
             "document_ids": [d.document_id for d in docs],
             "extracted_material_names": aggregate.get("materials", [])}
@@ -1810,7 +1840,7 @@ def build_report_pdf(db, c, lang, *, draft=None, draft_only=False, result=...):
     blocks += [{"type": "heading", "text": tr["report"]},
                {"type": "para", "text": tr["company_pending"] if company_name_pending(
                    company := data.get("report_company_name", c.company_name)) else company},
-               {"type": "kv", "label": tr["result"], "value": tr[verdict]},
+               {"type": "kv", "label": tr["result"], "value": tr[data.get("recommendation_key") or verdict] if not final else tr[verdict]},
                {"type": "kv", "label": tr["finalized_by"], "value": data.get("finalized_by") or tr["ai_draft"]},
                {"type": "kv", "label": tr["date"], "value": formatted_time}]
     # Empty comments are blank cells, with no orphan '-' paragraph or comment row.
@@ -1829,12 +1859,25 @@ def build_report_pdf(db, c, lang, *, draft=None, draft_only=False, result=...):
             for item in section.get("materials", []):
                 reasons = [tr["risk_" + code] for code in item.get("risk_reasons", [])]
                 blocks.append({"type": "para", "text": " · ".join([item["name"],
-                    tr["needs_confirmation"] if item["needs_confirmation"] else "PASS", *reasons,
+                    tr["preassessment_" + item["preassessment_verdict"]] if item.get("preassessment_verdict")
+                    else tr["needs_confirmation"] if item["needs_confirmation"] else "PASS",
+                    *([tr["material_evidence_" + item["evidence_tier"]]] if item.get("evidence_tier") else []), *reasons,
                     *item.get("certificate_numbers", [])])})
             for item in section.get("confirmation_needed", []):
                 blocks.append({"type": "para", "text": " · ".join([str(item.get("value", "")),
-                    tr["needs_confirmation"], *[tr["risk_" + code] for code in item.get("risk_reasons", [])],
+                    tr["preassessment_" + item["preassessment_verdict"]] if item.get("preassessment_verdict") else tr["needs_confirmation"],
+                    *([tr["material_evidence_" + item["evidence_tier"]]] if item.get("evidence_tier") else []),
+                    *[tr["risk_" + code] for code in item.get("risk_reasons", [])],
                     *item.get("certificate_numbers", [])])})
+            if section.get("risk_keywords"):
+                blocks.append({"type": "heading", "text": tr["risk_keywords"], "level": 2})
+                for finding in section["risk_keywords"]:
+                    evidence = finding.get("evidence") or []
+                    if not isinstance(evidence, list):
+                        evidence = [evidence]
+                    blocks.append({"type": "para", "text": " · ".join(filter(None, [
+                        finding.get("name"), finding.get("filename"),
+                        tr.get("keyword_" + finding.get("disposition", ""), ""), *evidence]))})
             if section.get("suspect_candidates"):
                 blocks.append({"type": "heading", "text": tr["suspect_candidates"], "level": 2})
                 for item in section["suspect_candidates"]:

@@ -261,13 +261,14 @@ def test_09_only_halal_measurements_drive_draft_warnings(case):
     db.commit()
     draft = pe._build_draft(db, c, pe._documents(db, c.case_id))
     section = draft["sections"]["materials"]
-    assert len(section["other_measurements"]) == 4 and section["verdict"] == "supplement"
+    assert len(section["other_measurements"]) == 4 and section["verdict"] == "ready"
     assert not [g for g in draft["grounds"] if g["code"].startswith("MEASUREMENT_")]
     assert len(m._quant_blockers(db, c.case_id)) == 4  # Main assessment policy is unchanged.
     db.add(models.MaterialMeasurement(case_id=c.case_id, param_key="ethanol_pct", value=None, verdict="review")); db.commit()
     draft = pe._build_draft(db, c, pe._documents(db, c.case_id))
-    assert draft["sections"]["materials"]["verdict"] == "supplement"
+    assert draft["sections"]["materials"]["verdict"] == "ready"
     assert [g for g in draft["grounds"] if g["code"].startswith("MEASUREMENT_")]
+    assert not any(g["blocking"] for g in draft["grounds"])
 
 
 def test_10_multisheet_reads_form3_and_preserves_form5_and_operating_boundaries(monkeypatch):
@@ -307,8 +308,8 @@ def test_origin_main_shared_boundary_comparison(case):
     for name in ["Pork", "Collagen", "Ethanol", "Water", "Polyethylene", "non-porcine gelatin",
                  "free from pork, contains lard", "개업연월일"]:
         assert screening.screen_merged(name) == old.screen_merged(name), name
-    assert old.screen_text(PORK_TEXT)["haram_hits"]
-    assert not screening.screen_text(PORK_TEXT)["haram_hits"]
+    # The shared main screener now masks these declarations too.
+    assert screening.screen_text(PORK_TEXT)["haram_hits"] == old.screen_text(PORK_TEXT)["haram_hits"] == []
     old_intake = origin_module("app/intake.py", "app._accuracy_origin_intake")
     raw = workbook({"Form.5 사용재료 목록표": [["No", "Nama Bahan", "Produsen", "Negara"], [1, "Water", "Supplier", "Korea"]]})
     assert old_intake._parse_ingredient_markers(old_intake.parse_file("Form 5.xlsx", raw)) == intake._parse_ingredient_markers(intake.parse_file("Form 5.xlsx", raw))

@@ -1681,12 +1681,80 @@ test('quick-check staff section is only fetched and rendered for auditors and ad
   }
 });
 
+for (const lang of ['ko', 'en', 'id']) {
+  for (const role of ['auditor', 'admin']) {
+    for (const [name, verdict] of [['젤라틴', 'ready'], ['베이컨', 'supplement'], ['소금', null]]) {
+      test(`recent quick checks show saved ${verdict || 'legacy'} proposal in ${lang} for ${role}`, async () => {
+        const request = {company: name, product: 'Product', category: 'food', category_other: '',
+          counts: {none: 1, source_documents: 2, certificate: 3}, created_at: '2026-12-16T00:00:00Z'};
+        if (verdict) Object.assign(request, {recommendation: verdict, recommendation_key: 'preassessment_' + verdict});
+        const app = await appHarness(role, lang, 20, {responses: [['/pe/quick-checks', {
+          status: 200, body: JSON.stringify({total: 1, items: [request]})
+        }]]});
+        const section = app.all().find(node => node.className === 'qc qc-requests');
+        const headers = section.querySelectorAll('th').map(node => node.textContent);
+        assert.equal(headers[3], dict[lang].qc_judgment);
+        const cells = section.querySelectorAll('td').map(node => node.textContent);
+        assert.equal(cells[0], name);
+        assert.equal(cells[3], verdict ? dict[lang]['preassessment_' + verdict] : '—');
+        assert.deepEqual(cells.slice(4, 7), ['1', '2', '3']);
+        if (verdict !== 'supplement') assert.ok(!section.textContent.includes(dict[lang].preassessment_supplement));
+      });
+    }
+  }
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  for (const [name, verdict] of [['소스(알코올)', 'supplement'], ['향료(알콜)', 'supplement'],
+    ['가공식품(알코올 2%)', 'supplement'], ['혼합물(1,3-Butylene Glycol; 소스(알코올, 정제수))', 'supplement'],
+    ['Sauce (Alcohol, Water)', 'supplement'], ['Benzyl (Alcohol)', 'ready'], ['Novelmodifier (Alcohol)', 'supplement']]) {
+    test(`quick-check result keeps ${name} parent and child proposals consistent in ${lang}`, async () => {
+      const tr = dict[lang], restricted = verdict === 'supplement';
+      const child = {input_name: '알코올', tier: 'certificate', preassessment_verdict: 'supplement',
+        document_key: 'intake_mail_halal_document', basis: []};
+      const row = {input_name: name, tier: restricted ? 'certificate' : 'source_documents',
+        preassessment_verdict: verdict, document_key: restricted ? 'intake_mail_halal_document' : 'intake_mail_source_document',
+        basis: [], sub_results: restricted ? [child] : []};
+      const app = await appHarness(null, lang, 20, {responses: [['/pe/quick-check', {status: 200,
+        body: JSON.stringify({id: 'compound', mail_status: 'not_configured', result: {
+          recommendation: verdict, recommendation_key: 'preassessment_' + verdict,
+          counts: {total: 1, none: 0, source_documents: restricted ? 0 : 1, certificate: restricted ? 1 : 0}, rows: [row]
+        }})}]]});
+      await fillQuickCheck(app, name).fire('submit'); await tick();
+      const section = app.all().find(node => node.className === 'qc-result');
+      assert.ok(section.textContent.includes(tr['preassessment_' + verdict]));
+      assert.ok(!section.textContent.includes(tr['preassessment_' + (restricted ? 'ready' : 'supplement')]));
+    });
+  }
+}
+
 function fillQuickCheck(app, ingredients, changes = {}) {
   for (const [key, value] of Object.entries({company: 'Company', email: 'contact@example.com',
     phone: '010-1234-5678', product: 'Product', ingredients, ...changes})) app.get('qc-' + key).value = value;
   app.all().find(node => node.type === 'radio' && node.value === 'food').checked = true;
   app.get('qc-consent').checked = true;
   return app.all().find(node => node.tagName === 'form');
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  for (const [ingredient, verdict] of [['젤라틴', 'ready'], ['베이컨', 'supplement']]) {
+    test(`quick-check separates ${verdict} from certificate guidance in ${lang}`, async () => {
+      const tr = dict[lang];
+      const app = await appHarness(null, lang, 20, {responses: [['/pe/quick-check', {status: 200,
+        body: JSON.stringify({id: 'policy', mail_status: 'not_configured', result: {
+          recommendation: verdict, recommendation_key: 'preassessment_' + verdict,
+          counts: {total: 1, none: 0, source_documents: 0, certificate: 1},
+          rows: [{input_name: ingredient, tier: 'certificate', preassessment_verdict: verdict,
+            document_key: 'intake_mail_halal_document', basis: [{key: 'qc_basis_risk', name: ingredient}]}]
+        }})}]]});
+      await fillQuickCheck(app, ingredient).fire('submit'); await tick();
+      const text = app.get('main').textContent;
+      assert.ok(text.includes(tr['preassessment_' + verdict]));
+      assert.ok(text.includes(tr.preassessment_evidence_hint));
+      assert.ok(text.includes(tr.material_evidence_tier));
+      assert.ok(text.includes(tr.qc_tier_certificate));
+    });
+  }
 }
 
 for (const ingredients of ['복합조미료(정제수, 포크엑기스)', '소시지(염화나트륨, 베이컨)', '막걸리(정제수)',

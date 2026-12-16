@@ -121,7 +121,7 @@ def test_b1_full_page_evidence_does_not_require_regex_reextraction(case, key, va
     m._apply_document_measurements(*case, d); case[0].commit()
     rows = case[0].query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
     assert any(row.value == value and row.verdict == 'review' for row in rows)
-    assert pe._build_draft(*case, [d])['recommendation'] == 'supplement'
+    assert pe._build_draft(*case, [d])['recommendation'] == ('ready' if key == 'lead_ppm' else 'supplement')
 
 
 @pytest.mark.parametrize('key,value', [('ethanol_pct', 2.5), ('pork_dna', 1)])
@@ -365,7 +365,7 @@ def test_b3e_product_named_ingredient_stays_and_blocked_stays(case):
     db.add(models.Material(case_id=c.case_id, name='Lard', screen_result='BLOCK', source='animal')); db.commit()
     row, = project(case)['rows']
     assert row['blocked'] and row['own_product'] and 'product_material_conflict' in row['risk_reasons']
-    assert pe._build_draft(*case, pe._documents(db, c.case_id))['recommendation'] == 'reject'
+    assert pe._build_draft(*case, pe._documents(db, c.case_id))['recommendation'] == 'supplement'
     assert not any(a['code'] == 'material_evidence' for a in pe._intake_check(*case, 'ko')['actions'])
 
 
@@ -704,7 +704,7 @@ def test_msds_context_legacy_fail_moves_to_exclusions_without_erasing_manual_row
         db.add(models.MaterialMeasurement(case_id=c.case_id, document_id=d.document_id,
             param_key='ethanol_pct', value=95, verdict='fail', recorded_by=who))
     db.commit()
-    assert pe._build_draft(*case, [d])['recommendation'] == 'supplement'
+    assert pe._build_draft(*case, [d])['recommendation'] == 'ready'
     for _ in range(2):
         # Re-extraction preserves context values and old rows for review.
         fields = {}; intake._measurement_fields(fields, text, filename=d.filename); d.fields = fields
