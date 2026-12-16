@@ -14,6 +14,7 @@ import base64
 import hashlib
 import secrets
 from fastapi import Depends, HTTPException, Header
+from sqlalchemy import func
 from . import models
 from .db import get_db
 from .change_context import set_authenticated_actor
@@ -98,6 +99,27 @@ def verify_pw(pw, stored) -> bool:
 def needs_rehash(stored) -> bool:
     """레거시(비-pbkdf2) 해시면 로그인 성공 시 재해시 필요."""
     return not (stored or "").startswith("pbkdf2_sha256$")
+
+
+def normalize_username(username):
+    """조회·중복검사·로그인 제한에만 쓰는 키. 저장값과 비밀번호는 바꾸지 않는다."""
+    return (username or "").strip().lower()
+
+
+def find_user_by_username(db, username):
+    """대소문자를 무시하되, 여러 계정이면 정확 일치만 허용한다."""
+    matches = db.query(models.User).filter(
+        func.lower(models.User.username) == normalize_username(username)).all()
+    if len(matches) == 1:
+        return matches[0]
+    exact = (username or "").strip()
+    return next((u for u in matches if u.username == exact), None)
+
+
+def username_exists(db, username):
+    # 조회 결과가 모호해도 중복이다 — find_user_by_username의 None과 구별한다.
+    return db.query(models.User).filter(
+        func.lower(func.trim(models.User.username)) == normalize_username(username)).first() is not None
 
 
 # ---- 로그인 레이트리밋 (인메모리 슬라이딩 윈도; 단일 프로세스 가정) ----

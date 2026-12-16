@@ -80,6 +80,37 @@ def test_temp_password_mail_then_login_once(setup):
         assert not mf.redeem_temp_password(db, u, pw)               # 한 번만 '임시'로 인정
 
 
+@pytest.mark.parametrize("email,expected", [
+    (" client@example.com ", ["client@example.com"]),
+    (" Client@example.com ", ["Client@example.com"]),
+    (" CLIENT@example.com ", []),
+    (" cLiEnT@example.com ", []),
+])
+def test_reset_username_collision_requires_exact_match(setup, email, expected):
+    c, sessions, _, _, _, sent, *_ = setup
+    with sessions() as db:
+        db.add(models.User(username="Client@example.com", password_hash=auth.hash_pw("OtherSecret123!"),
+                           role="applicant", org_id="org_demo"))
+        db.commit()
+    response = c.post("/auth/password-reset/request", json={"email": email})
+    assert response.status_code == 200
+    assert len(sent) == len(expected)
+    for message, username in zip(sent, expected):
+        assert "아이디: " + username + "\n" in message[2]
+
+
+def test_reset_trims_email_and_preserves_contact_email_targets(setup):
+    c, sessions, _, _, _, sent, *_ = setup
+    with sessions() as db:
+        db.add(models.User(username="other_contact", password_hash=auth.hash_pw("OtherSecret123!"),
+                           role="applicant", org_id="org_demo", contact_email="Client@example.com"))
+        db.commit()
+    assert c.post("/auth/password-reset/request", json={"email": " CLIENT@example.com "}).status_code == 200
+    assert len(sent) == 2
+    assert any("아이디: client@example.com\n" in message[2] for message in sent)
+    assert any("아이디: other_contact\n" in message[2] for message in sent)
+
+
 def test_temp_password_expires(setup, monkeypatch):
     c, sessions, uid, _, _, sent, *_ = setup
     c.post("/auth/password-reset/request", json={"email": "client@example.com"})

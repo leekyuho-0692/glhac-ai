@@ -183,7 +183,7 @@ input:focus,textarea:focus{outline:2px solid var(--gold-soft);outline-offset:-1p
       <h2>담당자 로그인</h2>
       <p class="sub">컨설턴트·오디터 등 담당자만 문의를 확인하고 답변할 수 있습니다.</p>
       <div class="row">
-        <div class="field"><label>아이디</label><input id="s-user" autocomplete="username"></div>
+        <div class="field"><label>아이디</label><input id="s-user" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username"></div>
         <div class="field"><label>비밀번호</label><input id="s-pw" type="password" autocomplete="current-password"></div>
       </div>
       <div class="btnrow"><button class="btn" id="s-submit">로그인</button></div>
@@ -726,7 +726,7 @@ function staffUI(on, who){
 $("s-submit").onclick = async function(){
   try{
     var j = await api("/auth/login", {method:"POST", body: JSON.stringify(
-      {username:$("s-user").value, password:$("s-pw").value})});
+      {username:$("s-user").value.trim(), password:$("s-pw").value})});
     localStorage.setItem(TK, j.token);
     localStorage.setItem("glhac_home_role", j.role||"");
     localStorage.setItem("glhac_home_user", j.username||"");

@@ -1667,7 +1667,7 @@ function loginForm(){
         <div class="role-group"><span class="eyebrow">${t('grp.ext')}</span><div class="seg" role="group">${rb('enterprise')}${rb('consultant')}</div></div>
         <div class="role-group"><span class="eyebrow">${t('grp.int')}</span><div class="seg seg-3" role="group">${rb('auditor')}${rb('sharia')}${rb('admin')}</div></div>
       </div></div>
-    <div class="field"><label for="lg-email">${t(R.label)} ${t('id')}</label><input class="in" id="lg-email" type="text" required value="${esc(email)}" autocomplete="username"></div>
+    <div class="field"><label for="lg-email">${t(R.label)} ${t('id')}</label><input class="in" id="lg-email" type="text" required value="${esc(email)}" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username"></div>
     <div class="field"><label for="lg-pw">${t('pw')}</label><input class="in" id="lg-pw" type="password" required></div>
     <button class="btn btn-primary btn-lg btn-block" type="submit">${t('login')}</button>
     <button class="link" type="button" onclick="App.emailReset()">비밀번호를 잊으셨나요?</button>
