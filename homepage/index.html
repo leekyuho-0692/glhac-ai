@@ -774,6 +774,7 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
    기존 연락처 정렬 스크립트는 연락처와 문의하기가 DOM에서 이웃이어야 한다.
    그 관계를 보존하고 flex order로 화면에서 연락처 → 사전심사 → 주요 활동 → 문의하기로 보인다. */
 (function(){
+  const KEGIATAN_ENABLED = false;
   var LABEL = {ko:'주요 활동', en:'Activities', id:'Kegiatan'};
   var PRE_LABEL = {ko:'사전심사', en:'Pre-assessment', id:'Pra-penilaian'};
   var style = document.createElement('style');
@@ -814,6 +815,9 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
     button.setAttribute('aria-expanded','false');
   }
   function sync(){
+    if(!KEGIATAN_ENABLED){
+      document.querySelectorAll('header a[data-kegiatan-menu]').forEach(function(link){ link.remove(); });
+    }
     // 번들의 실제 앵커로 식별한다. 본문 섹션 링크는 기존 동작을 유지한다.
     document.querySelectorAll('header a[href="#process"], header a[href="#services"], header a[data-certification-page]').forEach(function(link){
       var href = link.getAttribute('href');
@@ -828,19 +832,21 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
       if(!board) return;
       setAttribute(menu,'data-kegiatan-nav','1');
       setAttribute(board,'data-kegiatan-board','1');
+      var contact = menu.querySelector('a[data-contact-menu]');
       var link = menu.querySelector('a[data-kegiatan-menu]');
-      if(!link){
-        link = document.createElement('a');
-        link.setAttribute('data-kegiatan-menu','1');
-        var contact = menu.querySelector('a[data-contact-menu]');
-        board.parentNode.insertBefore(link,contact && contact.parentNode === board.parentNode ? contact : board);
+      if(KEGIATAN_ENABLED){
+        if(!link){
+          link = document.createElement('a');
+          link.setAttribute('data-kegiatan-menu','1');
+          board.parentNode.insertBefore(link,contact && contact.parentNode === board.parentNode ? contact : board);
+        }
+        setAttribute(link,'href','./kegiatan/');
+        if(link.className !== board.className) link.className = board.className;
+        if(board.hasAttribute('style')) setAttribute(link,'style',board.getAttribute('style'));
+        else if(link.hasAttribute('style')) link.removeAttribute('style');
+        var label = LABEL[pageLang()];
+        if(link.textContent !== label) link.textContent = label;
       }
-      setAttribute(link,'href','./kegiatan/');
-      if(link.className !== board.className) link.className = board.className;
-      if(board.hasAttribute('style')) setAttribute(link,'style',board.getAttribute('style'));
-      else if(link.hasAttribute('style')) link.removeAttribute('style');
-      var label = LABEL[pageLang()];
-      if(link.textContent !== label) link.textContent = label;
 
       var pre = menu.querySelector('a[data-pre-assessment-menu]');
       if(!pre){
@@ -848,12 +854,13 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
         pre.setAttribute('data-pre-assessment-menu','1');
         // 이 링크는 기존 인증 인계 및 ref 귀속 처리에서 제외한다.
         pre.setAttribute('data-handoff','1');
-        link.parentNode.insertBefore(pre,link);
+        var anchor = link || (contact && contact.parentNode === board.parentNode ? contact : board);
+        anchor.parentNode.insertBefore(pre,anchor);
       }
       setAttribute(pre,'href','https://pre.glhac.co.kr/');
       if(pre.hasAttribute('target')) pre.removeAttribute('target');
-      if(pre.className !== link.className) pre.className = link.className;
-      if(link.hasAttribute('style')) setAttribute(pre,'style',link.getAttribute('style'));
+      if(pre.className !== board.className) pre.className = board.className;
+      if(board.hasAttribute('style')) setAttribute(pre,'style',board.getAttribute('style'));
       else if(pre.hasAttribute('style')) pre.removeAttribute('style');
       var preLabel = PRE_LABEL[pageLang()];
       if(pre.textContent !== preLabel) pre.textContent = preLabel;
