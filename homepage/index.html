@@ -770,17 +770,18 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
 
 
 <script id="glhac-kegiatan-menu">
-/* 행사 소개 메뉴. 이 script 블록만 제거하면 원래 홈페이지로 돌아간다.
+/* 행사 소개 및 사전심사 메뉴. 이 script 블록만 제거하면 원래 홈페이지로 돌아간다.
    기존 연락처 정렬 스크립트는 연락처와 문의하기가 DOM에서 이웃이어야 한다.
-   그 관계를 보존하고 flex order로 화면에서 연락처 → 주요 활동 → 문의하기로 보인다. */
+   그 관계를 보존하고 flex order로 화면에서 연락처 → 사전심사 → 주요 활동 → 문의하기로 보인다. */
 (function(){
   var LABEL = {ko:'주요 활동', en:'Activities', id:'Kegiatan'};
+  var PRE_LABEL = {ko:'사전심사', en:'Pre-assessment', id:'Pra-penilaian'};
   var style = document.createElement('style');
   style.setAttribute('data-kegiatan-style','1');
   style.textContent =
     'header [data-kegiatan-nav]{gap:clamp(12px,1.4vw,22px)}' +
     'header [data-kegiatan-nav] a{white-space:nowrap}' +
-    'header [data-kegiatan-menu]{order:1}' +
+    'header [data-pre-assessment-menu],header [data-kegiatan-menu]{order:1}' +
     'header [data-kegiatan-board]{order:2}' +
     '@media(max-width:1240px){' +
       'header .mobile-toggle[data-kegiatan-toggle]{display:block}' +
@@ -840,6 +841,22 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
       else if(link.hasAttribute('style')) link.removeAttribute('style');
       var label = LABEL[pageLang()];
       if(link.textContent !== label) link.textContent = label;
+
+      var pre = menu.querySelector('a[data-pre-assessment-menu]');
+      if(!pre){
+        pre = document.createElement('a');
+        pre.setAttribute('data-pre-assessment-menu','1');
+        // 이 링크는 기존 인증 인계 및 ref 귀속 처리에서 제외한다.
+        pre.setAttribute('data-handoff','1');
+        link.parentNode.insertBefore(pre,link);
+      }
+      setAttribute(pre,'href','https://pre.glhac.co.kr/');
+      if(pre.hasAttribute('target')) pre.removeAttribute('target');
+      if(pre.className !== link.className) pre.className = link.className;
+      if(link.hasAttribute('style')) setAttribute(pre,'style',link.getAttribute('style'));
+      else if(pre.hasAttribute('style')) pre.removeAttribute('style');
+      var preLabel = PRE_LABEL[pageLang()];
+      if(pre.textContent !== preLabel) pre.textContent = preLabel;
 
       // 원본 SPA에는 모바일 버튼의 열기 동작이 없어 같은 nav를 펼쳐 쓴다.
       var button = menu.closest('header').querySelector('.mobile-toggle');
