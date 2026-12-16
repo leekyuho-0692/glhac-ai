@@ -214,7 +214,7 @@ def identity(name):
 _SOURCE_CHECK = re.compile(r"collagen|콜라겐|gelatin|젤라틴|stear|스테아|glycer|글리세|\bebs\b|"
     r"acrawax|아크라왁스|zn[ -]?st|peptone|펩톤|배지|배양|유산균|lacto|ferment|발효|"
     r"ethanol|ethyl\s*alcohol|\balcohol\b|에탄올|알코올|주정|animal|동물|porcine|pork|돼지|"
-    r"tallow|beef|bovine|blood|혈액|hemoglobin|casein|카제인|enzyme|효소|"
+    r"tallow|beef|bovine|turkey|duck|mutton|lamb|blood|혈액|hemoglobin|casein|카제인|enzyme|효소|"
     r"lard|돈지|라드|우지|swine|rennet|레넷|whey|유청|유당|cysteine|시스테인|"
     r"chondroitin|콘드로이틴|squalane|스쿠알란|lanolin|라놀린|keratin|케라틴|"
     r"carmine|카민|cochineal|코치닐|wine|와인|shellac|셸락|쉘락|erucamide|oleamide|에루카|올레아|"
@@ -229,7 +229,6 @@ _SOURCE_CHECK = re.compile(r"collagen|콜라겐|gelatin|젤라틴|stear|스테�
 # chemical (Benzyl Alcohol, 세틸 알코올). Only ethanol aliases are critical.
 _CERTIFICATE_CHECK = re.compile(
     r"(?:^|[;,/+])\s*[\[(]?\s*(?:\d+(?:\.\d+)?\s*%\s*)?(?:alcohol|알코올|알콜)"
-    r"(?!\s*,\s*(?:" + screening._NON_ETHANOL_PREFIX + r")\b)"
     r"(?=\s*(?:$|[)\];,/+(])|\s+\d+(?:\.\d+)?\s*%)|"
     r"\b(?:ethyl\s+alcohol|alcohol\s+denat(?:ured)?|denatured\s+alcohol|sd\s+alcohol|grain\s+alcohol)\b|"
     + screening._KOREAN_ETHANOL.pattern + r"|(?<![\w-])ethanol\b|"
@@ -237,7 +236,7 @@ _CERTIFICATE_CHECK = re.compile(
     r"tallow|beef|bovine|blood|ha?emoglobin|casein(?:ates?)?|enzymes?|peptone|"
     r"lard|rennet|renin|whey|lactose|cysteine|chondroitin|squalane|keratin|"
     r"carmine|cochineal(?!\s+cactus)|wine|beer|khamr|shellac|bone|"
-    r"pepsin|lipase|canine|dog|human|chicken|poultry|lamb|mutton|goat|duck|meat|suet|elastin|cystine|squalene)\b|"
+    r"pepsin|lipase|canine|dog|human|chicken|turkey|poultry|lamb|mutton|goat|duck|meat|suet|elastin|cystine|squalene)\b|"
     r"콜라겐|젤라틴|주정|주류|동물|돼지|혈액|헤모글로빈|"
     r"카제인|효소|펩톤|돈지|라드|우지|레넷|레닛|유청|유당|시스테인|콘드로이틴|"
     r"스쿠알란|케라틴|카민|코치닐(?!\s*선인장)|와인|맥주|셸락|쉘락|"

@@ -197,7 +197,7 @@ ONTOLOGY = [
     # 돼지·혈액·사체·비할랄도축·사람유래·khamr는 출처 확인 대상이 아니라 '항상 하람'이다.
     _e("ing.pork", "Pork (swine)", "animal_protein", "haram", "high", ["animal"],
        {"id": ["babi", "daging babi"],
-        "ko": ["돼지고기", "돼지", "돈육", "베이컨", "포크", "돈까스", "돈가스", "돈피", "삼겹살"],
+        "ko": ["돼지고기", "돼지", "돈육", "베이컨", "포크", "돈까스", "돈가스", "돈피", "돈골", "삼겹살"],
         "en": ["pork", "swine", "pig meat", "bacon", "ham (pork)", "pig", "hog", "ham",
                "prosciutto", "pancetta", "pepperoni", "chorizo", "gammon"]},
        najis=True, evidence=["reformulation"], alts=["beef (halal slaughtered)", "chicken (halal)"]),
