@@ -10,9 +10,9 @@
 # 핵심 규칙 — **실패하면 되돌린다.** 배포 후 헬스체크가 통과해야 끝난 것으로 본다.
 #
 # 사용:
-#   bash scripts/deploy.sh                 # 코드+홈페이지 배포
+#   bash scripts/deploy.sh                 # 코드+레포 homepage/ 배포
 #   bash scripts/deploy.sh --app-only      # 코드만
-#   bash scripts/deploy.sh --home-only     # 홈페이지만
+#   bash scripts/deploy.sh --home-only     # 레포 homepage/만 (기본 원본)
 #   bash scripts/deploy.sh --dry-run       # 뭘 보낼지만 보여 준다
 #   bash scripts/deploy.sh --rollback      # 직전 백업으로 되돌린다
 #   bash scripts/deploy.sh --check-deps    # (선택) requirements.lock 과 운영 venv 차이를 경고만 한다(배포는 그대로)
@@ -20,6 +20,9 @@
 #
 # 환경변수(없으면 아래 기본값):
 #   GLHAC_SSH_KEY  GLHAC_SSH_HOST  GLHAC_HOME_SRC  GLHAC_DEPLOY_KEEP
+#   GLHAC_HOME_SRC: 스크립트가 있는 레포의 homepage/ 절대경로 (실행 위치와 무관)
+#   레포 homepage/ 배포 전 git fetch origin 후 origin/main 일치 및 미커밋·미추적 변경 없음을 확인.
+#   GLHAC_HOME_ALLOW_DIFF=1: 위 일치 검사를 건너뛰고 강제 배포 (--app-only/--rollback은 검사 안 함)
 set -euo pipefail
 
 if [ -n "${GLHAC_SSH_KEY:-}" ]; then
@@ -32,8 +35,8 @@ else
   KEY="$HOME/Downloads/SSH_KeyPair-260908134815.pem"
 fi
 HOST="${GLHAC_SSH_HOST:-rocky@1.201.116.174}"
-HOME_SRC="${GLHAC_HOME_SRC:-$HOME/Downloads/GLHAC_홈페이지_인트로적용}"
 APP_SRC="$(cd "$(dirname "$0")/.." && pwd)"
+HOME_SRC="${GLHAC_HOME_SRC:-$APP_SRC/homepage}"
 
 REMOTE_APP=/opt/glhac/app
 REMOTE_HOME=/var/www/glhac-home
@@ -49,7 +52,7 @@ for a in "$@"; do
     --dry-run)   DRY=1 ;;
     --rollback)  ROLLBACK=1 ;;
     --check-deps) CHECK_DEPS=1 ;;
-    -h|--help)   sed -n '2,27p' "$0"; exit 0 ;;
+    -h|--help)   sed -n '2,/^set -euo pipefail/{ /^#/p; }' "$0"; exit 0 ;;
     *) echo "모르는 옵션: $a"; exit 2 ;;
   esac
 done
@@ -62,6 +65,29 @@ say() { printf '  %s\n' "$*"; }
 case "$KEY" in
   "$HOME/Downloads/"*) say "경고: SSH 키가 Downloads 폴더에 있습니다 (~/.ssh/glhac_prod.pem 이전 권장)" ;;
 esac
+
+# ── 홈페이지 원본 점검 — 의존성 점검을 포함한 모든 원격 접근보다 먼저 ──────────
+if [ "$DO_HOME" = 1 ] && [ "$ROLLBACK" = 0 ]; then
+  [ -d "$HOME_SRC" ] || { echo "홈페이지 소스가 없습니다: $HOME_SRC"; exit 1; }
+  # 같은 디렉터리를 가리키는 상대경로·심볼릭 링크·끝의 /도 검사한다.
+  if [ "$HOME_SRC" -ef "$APP_SRC/homepage" ]; then
+    if [ "${GLHAC_HOME_ALLOW_DIFF:-0}" = 1 ]; then
+      say "경고: GLHAC_HOME_ALLOW_DIFF=1 — 레포 homepage/ origin/main 일치 검사를 건너뜁니다"
+    else
+      say "레포 homepage/ 확인: $HOME_SRC (origin/main 및 작업 트리)"
+      if ! git -C "$APP_SRC" fetch origin; then
+        echo "git fetch origin 실패: 레포 homepage/ 최신 상태를 확인할 수 없어 홈페이지 배포를 중단합니다"
+        exit 1
+      fi
+      if ! git -C "$APP_SRC" diff --quiet origin/main -- homepage \
+        || ! HOME_STATUS="$(git -C "$APP_SRC" status --porcelain --untracked-files=all -- homepage)" \
+        || [ -n "$HOME_STATUS" ]; then
+        echo "레포 homepage/ 가 origin/main 과 다릅니다(오래된 브랜치이거나 미커밋 변경). 홈페이지 배포를 중단합니다"
+        exit 1
+      fi
+    fi
+  fi
+fi
 
 # ── (선택) 의존성 점검 — 경고만, 배포 흐름·종료코드에 영향 없음 ──────────────────
 if [ "$CHECK_DEPS" = 1 ]; then
@@ -103,13 +129,10 @@ fi
 
 # ── 사전 점검 ─────────────────────────────────────────────────────────────
 [ -f "$KEY" ] || { echo "SSH 키가 없습니다: $KEY"; exit 1; }
-if [ "$DO_HOME" = 1 ] && [ ! -d "$HOME_SRC" ]; then
-  echo "홈페이지 소스가 없습니다: $HOME_SRC"; exit 1
-fi
 
 say "대상 $HOST"
 say "코드 $([ $DO_APP = 1 ] && echo "$APP_SRC/app → $REMOTE_APP" || echo '(건너뜀)')"
-say "홈  $([ $DO_HOME = 1 ] && echo "$HOME_SRC → $REMOTE_HOME" || echo '(건너뜀)')"
+say "홈페이지 원본 (기본: 레포 homepage/) $([ $DO_HOME = 1 ] && echo "$HOME_SRC → $REMOTE_HOME" || echo '(건너뜀)')"
 
 # 보낼 것이 뭔지 먼저 보여 준다(--dry-run 이면 여기서 끝)
 RS_EXCL=(--exclude '__pycache__' --exclude '*.bak-*' --exclude '*.pyc'
@@ -180,8 +203,11 @@ if [ "$DO_APP" = 1 ]; then
     "$APP_SRC/app/" "$HOST:/tmp/dep-app-$TS/"
 fi
 if [ "$DO_HOME" = 1 ]; then
-  say "홈페이지 전송"
-  rsync -az -e "$RSYNC_SSH" --exclude '.DS_Store' --exclude '*.py' --exclude '*.json' \
+  say "홈페이지 전송: $HOME_SRC"
+  rsync -az -e "$RSYNC_SSH" \
+    --exclude 'tools/' --exclude 'tests/' --exclude 'docs/' --exclude 'README*' \
+    --exclude '.gitignore' --exclude '*.py' --exclude '*.md' \
+    --exclude '.DS_Store' --exclude '__pycache__' \
     "$HOME_SRC/" "$HOST:/tmp/dep-home-$TS/"
 fi
 
