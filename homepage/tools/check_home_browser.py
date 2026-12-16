@@ -14,9 +14,10 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright, expect
 
 
-PAGES = ("/", "/keunggulan/", "/berita/", "/cakupan/", "/prosedur/")
+PAGES = ("/",)
 LANGUAGES = ("ko", "en", "id")
-PENDING = ("auditor", "struktur", "halal-haram", "ketentuan-logo",
+PENDING = ("keunggulan", "berita", "cakupan", "prosedur",
+           "auditor", "struktur", "halal-haram", "ketentuan-logo",
            "biaya", "regulasi", "layanan-kontak", "kegiatan")
 
 
@@ -38,38 +39,26 @@ def assert_no_pending(page):
     assert not pending, pending
 
 
-def menu_check(page, home, width):
-    prefix = '#root header' if home else '.g-head'
-    burger = page.locator(prefix + (' .mobile-toggle' if home else ' .g-burger'))
-    menu = page.locator(prefix + (' .menu' if home else ' .g-menu'))
+def menu_check(page):
+    burger = page.locator('#root header .mobile-toggle')
+    menu = page.locator('#root header .menu')
     mobile = burger.is_visible()
     if mobile:
         burger.click()
         expect(burger).to_have_attribute('aria-expanded', 'true')
     expect(menu).to_be_visible()
-    groups = menu.locator('[data-home-nav-group]' if home else '.g-item')
-    expect(groups).to_have_count(5)
-    for group in groups.all():
-        toggle = group.locator('.home-sub-toggle' if home else '.g-sub-toggle')
-        sub = group.locator('.submenu' if home else '.g-sub')
-        if mobile:
-            toggle.click()
-        else:
-            group.hover()
-        expect(sub).to_be_visible()
-        assert sub.locator('a[href]').count() > 0
-        assert_no_pending(page)
-        if mobile:
-            toggle.click()
-            expect(sub).not_to_be_visible()
-        else:
-            group.locator(':scope > a').focus()
-            page.keyboard.press('ArrowDown')
-            assert sub.evaluate('(s) => s.contains(document.activeElement)')
-            page.keyboard.press('Escape')
-            expect(sub).not_to_be_visible()
+    expect(menu).to_have_attribute('data-home-dropdowns', 'false')
+    expect(menu.locator('[data-home-nav-group], .submenu, .home-sub-toggle')).to_have_count(0)
+    for key, href in {'navAbout': '#about', 'navHalal': '#halal', 'navProcess': '#process',
+                      'navServices': '#services', 'nav_contact': '#contact'}.items():
+        link = menu.locator(f'a[data-i18n="{key}"]')
+        expect(link).to_be_visible()
+        expect(link).to_have_attribute('href', href)
+    expect(menu.locator('[data-i18n="nav_news"], [data-kegiatan-menu]')).to_have_count(0)
+    expect(menu.locator('[data-pre-assessment-menu]')).to_be_visible()
+    expect(menu.locator('a[data-board]')).to_be_visible()
+    assert_no_pending(page)
     if mobile:
-        # Move focus away from a group so Escape closes the whole mobile menu.
         burger.focus()
         page.keyboard.press('Escape')
         expect(menu).not_to_be_visible()
@@ -79,41 +68,18 @@ def menu_check(page, home, width):
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth + 1'), 'horizontal overflow'
 
 
-def interaction_check(page, route, language, width):
-    home = route == '/'
-    buttons = '.language-switcher' if home else '.g-lang'
+def interaction_check(page, language):
+    buttons = '.language-switcher'
     for target in LANGUAGES:
         page.locator(f'{buttons} button[data-lang="{target}"]').click()
         expect(page.locator('html')).to_have_attribute('lang', target)
         assert page.evaluate("localStorage.getItem('glhac-language')") == target
         assert_no_pending(page)
     page.locator(f'{buttons} button[data-lang="{language}"]').click()
-    menu_check(page, home, width)
-    if home:
-        expect(page.locator('[data-home-more="process_more"]')).to_have_count(1)
-        expect(page.locator('[data-home-more="scope_more"]')).to_have_count(1)
-        expect(page.locator('[data-pre-assessment-menu]')).to_have_attribute('href', 'https://pre.glhac.co.kr/')
-        assert page.locator('[data-home-nav-group]').count() == 5, 'duplicate menu after language changes'
-    if route in ('/prosedur/', '/berita/'):
-        for tab in page.locator('[data-tab]').all():
-            tab.click()
-            expect(tab).to_have_attribute('aria-selected', 'true')
-            panel = page.locator('[data-panel="' + tab.get_attribute('data-tab') + '"]')
-            expect(panel).to_be_visible()
-        page.locator('[data-tab]').first.click()
-    if route == '/prosedur/':
-        flow = page.locator('.g-flow picture img')
-        expected = ('flow_mobile_' if width < 641 else 'flow_pc_') + language + '.svg'
-        expect(flow).to_have_js_property('complete', True)
-        assert flow.evaluate('(img) => img.currentSrc').endswith(expected)
-        page.locator('input[name=dtype][value=brand]').check()
-        assert page.locator('.g-doc[data-type=maker]:visible').count() == 0
-        page.locator('input[name=dtype][value=all]').check()
-        page.locator('#step-01 summary').click()
-        expect(page.locator('#step-01')).to_have_attribute('open', '')
-        page.locator('#step-01 summary').click()
-    if route == '/cakupan/':
-        expect(page.locator('a[data-board="1"]')).to_have_count(4)
+    menu_check(page)
+    expect(page.locator('[data-home-more="process_more"]:visible, [data-home-more="scope_more"]:visible')).to_have_count(0)
+    expect(page.locator('[data-home-more][href]')).to_have_count(0)
+    expect(page.locator('[data-pre-assessment-menu]')).to_have_attribute('href', 'https://pre.glhac.co.kr/')
     # Trigger lazy images before checking their load status and taking a screenshot.
     for img in page.locator('img[loading=lazy]').all():
         if img.is_visible():
@@ -133,21 +99,13 @@ def language_and_ref_check(browser, base):
             context = context_for(browser, width, language)
             try:
                 page = context.new_page()
-                for route in PAGES[1:]:
-                    page.goto(base + '/', wait_until='load')
-                    page.locator(f'.language-switcher button[data-lang="{language}"]').click()
-                    link = page.locator(f'#root header a[data-page-href="{route}"]').first
-                    if page.locator('#root header .mobile-toggle').is_visible():
-                        page.locator('#root header .mobile-toggle').click()
-                        parent = link.locator('xpath=..')
-                        if parent.get_attribute('class') == 'submenu':
-                            parent.locator('xpath=..').locator('.home-sub-toggle').click()
-                    elif not link.is_visible():
-                        link.locator('xpath=../..').hover()
-                    link.click()
-                    expect(page.locator('html')).to_have_attribute('lang', language)
-                    assert page.evaluate("localStorage.getItem('glhac-language')") == language
-                    checks += 1
+                page.goto(base + '/?preview=1', wait_until='load')
+                page.locator(f'.language-switcher button[data-lang="{language}"]').click()
+                page.reload(wait_until='load')
+                expect(page.locator('html')).to_have_attribute('lang', language)
+                assert page.evaluate("localStorage.getItem('glhac-language')") == language
+                assert_no_pending(page)
+                checks += 1
             finally:
                 context.close()
     context = context_for(browser, 1366, 'en')
@@ -182,7 +140,7 @@ def language_and_ref_check(browser, base):
 
 
 def run(base, screenshots):
-    report = {'planned_cases': 30, 'cases': [], 'environment_error': None,
+    report = {'planned_cases': len(PAGES) * len(LANGUAGES) * 2, 'cases': [], 'environment_error': None,
               'language_transitions': 0, 'ref_and_mock_handoff_passed': False}
     screenshots.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
@@ -207,7 +165,7 @@ def run(base, screenshots):
                             page.on('requestfailed', lambda request: row['request_failures'].append([request.url, request.failure]))
                             page.goto(base + route, wait_until='load')
                             expect(page.locator('html')).to_have_attribute('lang', language)
-                            interaction_check(page, route, language, width)
+                            interaction_check(page, language)
                             name = f'home1216_{route.strip("/") or "home"}_{width}_{language}.png'
                             page.screenshot(path=str(screenshots / name), full_page=True)
                             row['screenshot'] = name
@@ -243,7 +201,7 @@ def main():
         print('Browser unavailable: ' + report['environment_error'].splitlines()[0], file=sys.stderr)
         return 2
     failures = sum(any(row[k] for k in ('console_errors', 'page_errors', 'http_errors', 'request_failures', 'assertion_error')) for row in report['cases'])
-    print(f'Cases: {len(report["cases"])}/30, failed: {failures}, language transitions: {report["language_transitions"]}/24')
+    print(f'Cases: {len(report["cases"])}/{report["planned_cases"]}, failed: {failures}, language transitions: {report["language_transitions"]}/{len(LANGUAGES) * 2}')
     return int(bool(failures or report.get('integration_error')))
 
 

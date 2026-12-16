@@ -372,7 +372,8 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
 @media(prefers-reduced-motion:reduce){body.hslides main{scroll-behavior:auto}}
 </style>
 <style id="glhac-home-nav">
-/* GL HAC 홈 드롭다운 메뉴 CSS — 홈 스타일시트 맨 끝에 추가 */
+/* 하위 메뉴는 glhac-kegiatan-menu의 DROPDOWN_ENABLED가 켜진 경우만 표시한다. */
+.menu:not([data-home-dropdowns="true"]) .submenu,.menu:not([data-home-dropdowns="true"]) .home-sub-toggle{display:none!important}
 .menu .menu-item{position:relative;display:inline-flex;align-items:center}
 .menu .submenu{position:absolute;top:calc(100% + 12px);left:50%;transform:translateX(-50%);min-width:220px;padding:8px 0;background:#fff;
   border:1px solid rgba(23,33,31,.12);border-radius:10px;box-shadow:0 14px 30px rgba(0,0,0,.08);opacity:0;visibility:hidden;transition:opacity .18s,visibility .18s;z-index:60}
@@ -820,12 +821,15 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
 <script id="glhac-home-nav-i18n" type="application/json">{"ko": {"navAbout": "센터소개", "nav_about_main": "센터소개", "nav_why": "GL HAC의 특징", "nav_org": "조직도", "nav_auditor": "할랄 심사원", "nav_activity": "주요 활동·대외협력", "navHalal": "할랄정보", "nav_halal_main": "인도네시아 할랄 제도", "nav_halalharam": "할랄·하람의 이해", "nav_regulation": "관련 법규", "navProcess": "인증절차", "nav_procedure": "인증절차", "nav_fee": "인증비용", "nav_logo": "인증마크·로고 사용 규정", "navServices": "서비스", "nav_scope": "인증범위", "nav_svcinq": "물류·포장·프로세스 문의", "nav_news": "소식", "nav_news_all": "뉴스·보도", "nav_news_act": "행사·활동", "nav_pre": "사전심사", "nav_contact": "연락처", "navContact": "문의하기", "process_more": "상세 절차 보기 →", "scope_more": "인증범위 상세 보기 →"}, "en": {"navAbout": "About", "nav_about_main": "About GL HAC", "nav_why": "Why GL HAC", "nav_org": "Organization", "nav_auditor": "Halal Auditors", "nav_activity": "Activities \u0026 Partners", "navHalal": "Halal Info", "nav_halal_main": "Indonesian Halal System", "nav_halalharam": "Halal \u0026 Haram", "nav_regulation": "Regulations", "navProcess": "Process", "nav_procedure": "Certification Procedure", "nav_fee": "Certification Fees", "nav_logo": "Mark \u0026 Logo Rules", "navServices": "Services", "nav_scope": "Certification Scope", "nav_svcinq": "Logistics · Packaging · Process Inquiry", "nav_news": "News", "nav_news_all": "News \u0026 Press", "nav_news_act": "Events", "nav_pre": "Pre-assessment", "nav_contact": "Contact", "navContact": "Inquiry", "process_more": "View full procedure →", "scope_more": "View certification scope →"}, "id": {"navAbout": "Tentang Kami", "nav_about_main": "Tentang GL HAC", "nav_why": "Keunggulan GL HAC", "nav_org": "Struktur Organisasi", "nav_auditor": "Auditor Halal", "nav_activity": "Kegiatan \u0026 Kerja Sama", "navHalal": "Info Halal", "nav_halal_main": "Sistem Halal Indonesia", "nav_halalharam": "Halal \u0026 Haram", "nav_regulation": "Regulasi", "navProcess": "Prosedur", "nav_procedure": "Prosedur Sertifikasi", "nav_fee": "Biaya Sertifikasi", "nav_logo": "Ketentuan Logo", "navServices": "Layanan", "nav_scope": "Ruang Lingkup", "nav_svcinq": "Pertanyaan Logistik · Pengemasan · Proses", "nav_news": "Berita", "nav_news_all": "Berita \u0026 Liputan", "nav_news_act": "Kegiatan", "nav_pre": "Pra-penilaian", "nav_contact": "Kontak", "navContact": "Pertanyaan", "process_more": "Lihat prosedur lengkap →", "scope_more": "Lihat ruang lingkup →"}}</script>
 <script id="glhac-kegiatan-menu">
 /* 빌드된 홈 바깥에서 메뉴를 보정한다. 기존 문의/인증 인계 이벤트는 보존한다.
-   승인 목록은 assets/glhac-sub.js와 동일하게 유지한다. */
+   새 페이지는 docs/homepage_pending에 보관한다. 승인 후에만 페이지를 복원하고
+   PUBLISHED에 추가한 뒤 DROPDOWN_ENABLED를 켠다. */
 (function(){
+  const DROPDOWN_ENABLED = false;
   const KEGIATAN_ENABLED = false;
-  var PUBLISHED = ['/keunggulan/','/berita/','/cakupan/','/prosedur/'];
+  const PUBLISHED = [];
   var KEY = 'glhac-language';
   var LABELS = JSON.parse(document.getElementById('glhac-home-nav-i18n').textContent);
+  var HOME_ANCHORS = {navAbout:'#about',navHalal:'#halal',navProcess:'#process',navServices:'#services'};
   var GROUPS = [
     ['navAbout','#about',[
       ['nav_about_main','#about'],['nav_why','/keunggulan/'],['nav_org','/struktur/'],
@@ -934,6 +938,19 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
     group.querySelectorAll('.submenu [data-page-href]').forEach(function(a){ linkState(a,a.dataset.pageHref); });
     group.hidden = !allowed(definition[1]);
   }
+  function restoreHomeMenu(menu){
+    // 기존 SPA 링크 노드를 그대로 사용해 앵커 이동 이벤트를 보존한다.
+    menu.querySelectorAll('[data-home-nav-group]').forEach(function(group){
+      var top = group.querySelector('[data-home-nav-top]');
+      if(top && HOME_ANCHORS[top.dataset.i18n]) menu.insertBefore(top,group);
+      group.remove();
+    });
+    menu.querySelectorAll('[data-i18n="nav_news"]').forEach(function(a){ a.remove(); });
+    Object.keys(HOME_ANCHORS).forEach(function(key){
+      var a = menu.querySelector('a[data-i18n="' + key + '"]');
+      if(a) linkState(a,HOME_ANCHORS[key]);
+    });
+  }
   function sync(){
     var language = pageLang(), labels = LABELS[language] || LABELS.ko;
     if(!KEGIATAN_ENABLED){
@@ -943,12 +960,17 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
       var board = menu.querySelector('a[data-board], a[data-i18n="navContact"]');
       if(!board) return;
       attr(menu,'data-kegiatan-nav','1'); attr(menu,'id','glhac-main-nav');
+      attr(menu,'data-home-dropdowns',String(DROPDOWN_ENABLED));
       attr(board,'data-kegiatan-board','1');
       // Preserve the original board node and its event handlers. Contact stays
       // immediately before board, as required by the older contact adapter.
       var contact = menu.querySelector('[data-contact-menu]');
-      if(contact) attr(contact,'data-i18n','nav_contact');
-      GROUPS.forEach(function(definition,index){ buildGroup(menu,board,definition,index); });
+      if(contact){ attr(contact,'data-i18n','nav_contact'); attr(contact,'href','#contact'); }
+      if(DROPDOWN_ENABLED){
+        GROUPS.forEach(function(definition,index){ buildGroup(menu,board,definition,index); });
+      } else {
+        restoreHomeMenu(menu);
+      }
       var pre = menu.querySelector('[data-pre-assessment-menu]');
       if(!pre){
         pre = document.createElement('a'); pre.dataset.preAssessmentMenu = '1';
@@ -982,6 +1004,10 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
       var wrap = document.querySelector('#' + entry[0] + ' .wrap');
       if(!wrap) return;
       var a = wrap.querySelector('[data-home-more="' + entry[1] + '"]');
+      if(!DROPDOWN_ENABLED || !allowed(entry[2])){
+        if(a){ a.hidden = true; a.removeAttribute('href'); }
+        return;
+      }
       if(!a){
         a = document.createElement('a'); a.dataset.homeMore = entry[1];
         a.dataset.i18n = entry[1]; a.className = 'glhac-home-more'; wrap.appendChild(a);
