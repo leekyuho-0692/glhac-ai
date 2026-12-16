@@ -50,7 +50,7 @@ table{width:100%;border-collapse:separate;border-spacing:0;overflow:hidden;borde
       <h2 data-i="loginTitle"></h2>
       <p class="hint" data-i="loginSub"></p>
       <div class="auth-form">
-        <div><label data-i="username"></label><input id="u" placeholder="consultant1"/></div>
+        <div><label data-i="username"></label><input id="u" placeholder="consultant1" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username"/></div>
         <div><label data-i="password"></label><input id="p" type="password" placeholder="pw"/></div>
         <button class="btn primary" onclick="doLogin()" data-i="loginBtn"></button>
         <div class="err" id="loginErr"></div>
@@ -113,7 +113,7 @@ async function api(path,opt={}){opt.headers=Object.assign({"Content-Type":"appli
 
 function quickLogin(u,p){document.getElementById("u").value=u;document.getElementById("p").value=p;doLogin();}
 function renderDemo(){const el=document.getElementById("demoBtns");el.innerHTML="";DEMO.forEach(([u,p,r])=>{const b=document.createElement("button");b.className="btn small";b.textContent=r;b.title=u+" / "+p;b.onclick=()=>quickLogin(u,p);el.appendChild(b);});}
-async function doLogin(){try{const j=await api("/auth/login",{method:"POST",body:JSON.stringify({username:u.value,password:p.value})});TOK=j.token;localStorage.setItem("tok",TOK);await boot();}catch(e){document.getElementById("loginErr").textContent="로그인 실패 / login failed"}}
+async function doLogin(){try{const j=await api("/auth/login",{method:"POST",body:JSON.stringify({username:u.value.trim(),password:p.value})});TOK=j.token;localStorage.setItem("tok",TOK);await boot();}catch(e){document.getElementById("loginErr").textContent="로그인 실패 / login failed"}}
 function logout(){TOK=null;localStorage.removeItem("tok");ME=null;location.reload();}
 async function boot(){try{ME=await api("/auth/me");authScreen.classList.add("auth-hidden");appShell.classList.remove("auth-hidden");
   document.getElementById("who").textContent=ME.username+" · "+ME.role;document.getElementById("sidebarNote").textContent=t("sidenote");

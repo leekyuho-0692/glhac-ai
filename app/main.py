@@ -2953,7 +2953,7 @@ def system_capabilities():
 
 @app.post("/auth/login")
 def login(body: schemas.LoginReq, request: Request, db: Session = Depends(get_db)):
-    rl_key = (body.username or "").lower()
+    rl_key = auth.normalize_username(body.username)
     ip = _extract_real_ip(request)
 
     # username 단위 제한 확인
@@ -2964,7 +2964,7 @@ def login(body: schemas.LoginReq, request: Request, db: Session = Depends(get_db
     if auth.rate_limited_by_ip(ip):
         raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS", "retry_after_sec": auth._IP_RL_WINDOW})
 
-    u = db.query(models.User).filter_by(username=body.username).first()
+    u = auth.find_user_by_username(db, body.username)
     # 메일로 받은 임시 비밀번호로도 로그인된다(그 순간 그 값이 새 비밀번호가 됨 — mail_features)
     if not u or not (auth.verify_pw(body.password, u.password_hash)
                      or _mail_features.redeem_temp_password(db, u, body.password)):
@@ -3009,11 +3009,11 @@ def handoff_login(body: schemas.LoginReq, db: Session = Depends(get_db)):
     """홈페이지(glhac.com)용 로그인 — 토큰 대신 일회용 인계코드만 돌려준다.
 
     토큰이 홈페이지 쪽 자바스크립트에 아예 닿지 않게 한다."""
-    rl_key = (body.username or "").lower()
+    rl_key = auth.normalize_username(body.username)
     if auth.rate_limited(rl_key):
         raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS",
                                   "retry_after_sec": auth._RL_WINDOW})
-    u = db.query(models.User).filter_by(username=body.username).first()
+    u = auth.find_user_by_username(db, body.username)
     if not u or not (auth.verify_pw(body.password, u.password_hash)
                      or _mail_features.redeem_temp_password(db, u, body.password)):
         auth.record_attempt(rl_key)
@@ -3259,7 +3259,7 @@ def check_username(username: str, request: Request, db: Session = Depends(get_db
         raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS"})
 
     auth.record_username_check(ip)
-    dup = bool(db.query(models.User).filter_by(username=username).first())
+    dup = auth.username_exists(db, username)
     return {"username": username, "available": not dup, "duplicate": dup, "source": "internal"}
 
 
@@ -3319,7 +3319,7 @@ def search_signup_consultants(request: Request, q: str = Query(..., min_length=2
 def register(body: schemas.RegisterReq, db: Session = Depends(get_db)):
     if not body.email_consent:
         raise HTTPException(422, {"code": "EMAIL_CONSENT_REQUIRED"})
-    if db.query(models.User).filter_by(username=body.username).first():
+    if auth.username_exists(db, body.username):
         raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
     company_name = (body.company_name or "").strip()
     email_consent = {"agreed": True, "at": datetime.now(timezone.utc).isoformat(),
@@ -3614,10 +3614,11 @@ def staff_signup(body: schemas.StaffSignupReq, db: Session = Depends(get_db)):
     if role not in _STAFF_SIGNUP_ROLES:
         raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
     uname = body.username.strip()
-    if db.query(models.User).filter_by(username=uname).first():
+    if auth.username_exists(db, uname):
         raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
     dup = (db.query(models.StaffSignupRequest)
-             .filter_by(username=uname, status="pending").first())
+             .filter(func.lower(func.trim(models.StaffSignupRequest.username)) == auth.normalize_username(uname),
+                     models.StaffSignupRequest.status == "pending").first())
     if dup:
         raise HTTPException(409, {"code": "SIGNUP_PENDING",
                                   "message": "이미 승인 대기 중인 신청이 있습니다"})
@@ -3661,7 +3662,7 @@ def admin_approve_staff_signup(request_id: str, body: schemas.StaffSignupReviewR
     role = ((body.role if body else None) or req.requested_role)
     if role not in _STAFF_SIGNUP_ROLES:
         raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
-    if db.query(models.User).filter_by(username=req.username).first():
+    if auth.username_exists(db, req.username):
         raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
     u = models.User(username=req.username, password_hash=req.password_hash,
                     role=role, org_id="org_demo", display_name=req.display_name)
@@ -3791,7 +3792,7 @@ def admin_user_detail(user_id: str, user=Depends(auth.require_roles("operator"))
     rel = cq.order_by(CA.created_at.desc()).limit(50).all() if cq is not None else []
     out["related_cases"] = [{"case_id": c.case_id, "company_name": c.company_name, "status": c.status} for c in rel]
     out["login"] = {"last_login_at": out["last_login_at"],
-                    "rate_limited": auth.rate_limited((u.username or "").lower())}
+                    "rate_limited": auth.rate_limited(auth.normalize_username(u.username))}
     _audit(db, user, "user.view", "user", user_id, None, {"target": u.username}, commit=True)
     return out
 
@@ -3801,7 +3802,7 @@ def admin_create_user(body: schemas.AdminUserReq, user=Depends(rbac.require_acti
                       db: Session = Depends(get_db)):
     if body.role not in _ALL_ROLES:
         raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _ALL_ROLES})
-    if db.query(models.User).filter_by(username=body.username).first():
+    if auth.username_exists(db, body.username):
         raise HTTPException(409, {"code": "DUPLICATE_USER"})
     u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
                     role=body.role, org_id=body.org_id or "org_demo")
@@ -4051,7 +4052,7 @@ def admin_seed_reset(body: schemas.SeedResetReq, user=Depends(auth.require_roles
         raise HTTPException(400, {"code": "CONFIRM_REQUIRED", "hint": "confirm='RESET'"})
     added = []
     for u, pw, role, org in auth.DEFAULT_USERS:
-        if not db.query(models.User).filter_by(username=u).first():
+        if not auth.username_exists(db, u):
             db.add(models.User(username=u, password_hash=auth.hash_pw(pw), role=role, org_id=org))
             added.append(u)
     db.commit()
@@ -5000,7 +5001,7 @@ def _resolve_consultant(db, ident):
     """user_id 또는 username 으로 컨설턴트를 찾는다."""
     u = db.get(models.User, ident) if ident else None
     if not u:
-        u = db.query(models.User).filter(models.User.username == ident).first()
+        u = auth.find_user_by_username(db, ident)
     if not u or u.role != "consultant":
         raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "id": ident})
     return u
@@ -5014,7 +5015,7 @@ def create_consultant(body: schemas.ConsultantCreate,
 
     자체 가입을 열지 않는 이유: 컨설턴트는 남의 업체 정보를 보고 수수료를 받는
     자리라, 누가 컨설턴트인지는 인증기관이 정해야 한다."""
-    if db.query(models.User).filter_by(username=body.username).first():
+    if auth.username_exists(db, body.username):
         raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
     u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
                     role="consultant", org_id=user.get("org_id") or "org_demo")
@@ -5782,7 +5783,7 @@ def issue_company_account(org_id: str, body: dict = None,
         uname = schemas._username(((body or {}).get("username") or "").strip())
     except ValueError as e:
         raise HTTPException(422, {"code": "VALIDATION_ERROR", "field": "username", "message": str(e)})
-    if db.query(models.User).filter_by(username=uname).first():
+    if auth.username_exists(db, uname):
         raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
     alpha = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
     pw = "Gh-" + "".join(_sec.choice(alpha) for _ in range(10))
@@ -9630,8 +9631,7 @@ def assign_consultant(case_id: str, body: dict = None,
     uid = (b.get("consultant_id") or "").strip()
     if not uid:
         raise HTTPException(422, {"code": "CONSULTANT_REQUIRED"})
-    u = db.query(models.User).filter(
-        or_(models.User.user_id == uid, models.User.username == uid)).first()
+    u = db.get(models.User, uid) or auth.find_user_by_username(db, uid)
     if not u or u.role != "consultant":
         raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "given": uid})
     sm.record_event(db, c, c.status, c.status, CONSULTANT_ASSIGN_ACTION,
@@ -11640,7 +11640,7 @@ def add_co_auditor(case_id: str, body: dict = None,
     uid = (b.get("user_id") or "").strip()
     uname = (b.get("username") or "").strip()
     u = (db.get(models.User, uid) if uid
-         else db.query(models.User).filter_by(username=uname).first() if uname else None)
+         else auth.find_user_by_username(db, uname) if uname else None)
     if not u:
         raise HTTPException(400, {"code": "USER_NOT_FOUND"})
     if u.role != "auditor":
@@ -13143,7 +13143,7 @@ def set_fatwa_committee(body: dict = None,
     seen_users = set()
     for member in clean:
         account = (db.get(models.User, member["user_id"]) if member.get("user_id") else
-                   db.query(models.User).filter_by(username=member["user"]).first() if member.get("user") else None)
+                   auth.find_user_by_username(db, member["user"]) if member.get("user") else None)
         if _fatwa_srs(db) or member.get("user_id") or member.get("user"):
             if not account or account.role not in {"fatwa_liaison", "admin"}:
                 raise HTTPException(422, {"code": "COMMITTEE_ACCOUNT_REQUIRED"})
@@ -16030,8 +16030,7 @@ def assign_pendamping(case_id: str, body: schemas.PendampingAssign,
     _get_case(db, case_id, user)
     c = _guard_case_mutation(db, case_id)
     uid = (body.pendamping_id or "").strip()
-    pu = db.query(models.User).filter(
-        or_(models.User.user_id == uid, models.User.username == uid)).first()
+    pu = db.get(models.User, uid) or auth.find_user_by_username(db, uid)
     if not pu or pu.role != "pendamping_pph":
         raise HTTPException(404, {"code": "PENDAMPING_NOT_FOUND", "given": uid})
     if c.pathway == "self_declare" and c.fatwa_status == "approved":
