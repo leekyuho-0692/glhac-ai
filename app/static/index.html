@@ -6281,6 +6281,8 @@ async function notifRead(id){try{await API(`/notifications/${id}/read`,{method:"
 async function notifReadAll(){try{await API("/notifications/read-all",{method:"POST",body:"{}"});toast(T('모두 읽음 처리'));applyView();}catch(e){toast(T('실패'));}}
 
 /* 4) Application */
+// DB 메뉴의 관리자 조회 항목도 v4의 같은 읽기 전용 화면으로 연결한다.
+SCREEN['adm-pre']=async()=>{ window.location.assign('/ui/v4/?view=adm-pre'); return ''; };
 SCREEN.preassess=async()=>{
   const id=CURCASE;
   if(!id)return '<div class="card"><div class="body muted">케이스를 먼저 선택하세요.</div></div>';

@@ -109,11 +109,14 @@ def normalize_username(username):
 def find_user_by_username(db, username):
     """대소문자를 무시하되, 여러 계정이면 정확 일치만 허용한다."""
     matches = db.query(models.User).filter(
-        func.lower(models.User.username) == normalize_username(username)).all()
+        func.lower(func.trim(models.User.username)) == normalize_username(username)).all()
     if len(matches) == 1:
         return matches[0]
-    exact = (username or "").strip()
-    return next((u for u in matches if u.username == exact), None)
+    exact = [u for u in matches if u.username == username]
+    if len(exact) == 1:
+        return exact[0]
+    trimmed = [u for u in matches if u.username.strip() == (username or "").strip()]
+    return trimmed[0] if len(trimmed) == 1 else None
 
 
 def username_exists(db, username):
@@ -277,10 +280,10 @@ def seed_users(db):
         return
     if dev_mode():
         for u, pw, role, org in DEFAULT_USERS:
-            db.add(models.User(username=u, password_hash=hash_pw(pw), role=role, org_id=org))
+            db.add(models.User(username=u.strip(), password_hash=hash_pw(pw), role=role, org_id=org))
         db.commit()
         return
-    admin_u = os.environ.get("GLHAC_ADMIN_USER")
+    admin_u = (os.environ.get("GLHAC_ADMIN_USER") or "").strip()
     admin_p = os.environ.get("GLHAC_ADMIN_PASSWORD")
     if admin_u and admin_p:
         db.add(models.User(username=admin_u, password_hash=hash_pw(admin_p), role="admin", org_id="*"))

@@ -218,6 +218,26 @@ def subject_names(material_name, canonical_name=None, aliases=None):
     return out
 
 
+def material_requirements(db, material, *, certificates_by_material=None, ontology_index=None):
+    """요청서·사전심사 표가 공유하는 증빙 구분과 요구 코드."""
+    from . import material_tiers
+
+    tier = material_tiers.evidence_tier(db, material,
+        certificates_by_material=certificates_by_material, ontology_index=ontology_index)
+    matches = material_tiers.material_ontology(db, material, ontology_index=ontology_index)
+    required = list(dict.fromkeys(code for item in matches for code in (item.required_evidence or [])))
+    if material_tiers._CERTIFICATE_EVIDENCE.intersection(required):
+        tier = "certificate"
+    if tier == "none":
+        required = []
+    elif tier == "certificate":
+        if "halal_cert" not in required:
+            required.append("halal_cert")
+    elif tier == "source_documents":
+        required = ["source_declaration"]
+    return tier, required
+
+
 def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_only=True):
     """케이스 하나의 부족 서류 요청서. ORM 세션을 받아 원료·문서·ontology 를 모아
     build_request_sheet 에 넘긴다."""
@@ -240,8 +260,10 @@ def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_
     ontology_index = material_tiers.ontology_index(db, ontology=onto.values())
 
     docs = []
+    from .state_machine import document_review_events
+    review_events = document_review_events(db, case_id)
     for d in db.query(DocumentAsset).filter_by(case_id=case_id).all():
-        if d.doc_type == "halal_certificate" and not material_tiers.certificate_facts(d):
+        if d.doc_type == "halal_certificate" and not material_tiers.certificate_facts(d, review_events=review_events):
             continue
         docs.append({
             "doc_type": d.doc_type,
@@ -253,28 +275,21 @@ def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_
         })
 
     q = db.query(Material).filter_by(case_id=case_id)
-    certificates = material_tiers.case_certificates(db, case_id, links_by_doc=links_by_doc)
+    certificates = material_tiers.case_certificates(db, case_id, links_by_doc=links_by_doc,
+                                                   review_events=review_events)
     skipped = 0
     exempt = 0
     items = []
     for m in q.all():
-        tier = material_tiers.evidence_tier(db, m, certificates_by_material=certificates,
-                                            ontology_index=ontology_index)
+        tier, required = material_requirements(db, m, certificates_by_material=certificates,
+                                               ontology_index=ontology_index)
         matches = material_tiers.material_ontology(db, m, ontology_index=ontology_index)
         o = onto.get((m.matched_uid or "").strip()) or next(iter(matches), None)
-        required = list(dict.fromkeys(code for item in matches for code in (item.required_evidence or [])))
-        if material_tiers._CERTIFICATE_EVIDENCE.intersection(required):
-            tier = "certificate"
         if tier == "none":
             exempt += 1
             continue
         if unresolved_only and m.screen_result == "CLEARED":
             continue
-        if tier == "certificate":
-            if "halal_cert" not in required:
-                required.append("halal_cert")
-        elif tier == "source_documents":
-            required = ["source_declaration"]
         items.append({
             "key": m.material_id,
             "name": m.name or "",

@@ -76,6 +76,7 @@ const SERVER_ROLES_FOR = {
 };
 /* 화면(사이드바) 단위 — 표에 없으면 노출 */
 const VIEW_ROLES = {
+  'adm-pre': [],                 // Admin-only pre-assessment status (read-only)
   'adm-user-detail': ['operator'],   // GET /admin/users/{id} — operator·admin 조회(수정은 admin)
   'adm-members': ['operator'],   // 회원 목록 GET /admin/users 는 operator 조회 허용(가입 승인·수정은 admin) // GET /admin/users(main.py:1584)·/admin/staff-signups(1517) 모두 admin 전용
 };

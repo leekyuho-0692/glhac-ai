@@ -90,6 +90,7 @@ VIEWS['cons-stage'] = SL_view;
 function SL_navInsert(arr, after, id){ const i = arr.indexOf(after); if(i>=0) arr.splice(i+1, 0, id); else arr.push(id); }
 SL_navInsert(NAV.aud, 'aud-flow', 'aud-stage');
 SL_navInsert(NAV.adm, 'adm-flow', 'adm-stage');
+if(NAV.adm.includes('adm-pre')){ NAV.adm.splice(NAV.adm.indexOf('adm-pre'), 1); SL_navInsert(NAV.adm, 'adm-stage', 'adm-pre'); }
 SL_navInsert(NAV.cons, 'cons-flow', 'cons-stage');
 Object.assign(I18N.ko, {'nav.aud-stage':'단계별 업체 목록','nav.adm-stage':'단계별 업체 목록','nav.cons-stage':'단계별 업체 목록'});
 if(I18N.en) Object.assign(I18N.en, {'nav.aud-stage':'Companies by Stage','nav.adm-stage':'Companies by Stage','nav.cons-stage':'Companies by Stage'});

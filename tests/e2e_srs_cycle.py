@@ -66,10 +66,10 @@ step("running→pathway_determination", tr(at, cid, "pathway_determination"))
 
 print("=== 4. 경로 판정 ===")
 step("pathway assess", httpx.post(f"{B}/cases/{cid}/pathway/assess", headers=H(ad), json={}, timeout=60))
-step("pathway confirm", httpx.post(f"{B}/cases/{cid}/pathway/confirm", headers=H(ad), json={"pathway": "reguler"}, timeout=60))
+confirmed = step("pathway confirm", httpx.post(f"{B}/cases/{cid}/pathway/confirm", headers=H(ad), json={"pathway": "reguler"}, timeout=60))
+ok("gelatin 사전심사→consultant_review", confirmed.get("next_state") == "consultant_review", confirmed.get("next_state"))
 ei = step("sihalal identity link", httpx.post(f"{B}/cases/{cid}/sihalal/identity/link", headers=H(ad), json={"external_email": f"cycle{ts}@x.com"}, timeout=60))
 step("sihalal identity verify", httpx.post(f"{B}/sihalal/identity/{ei.get('external_identity_id')}/verify", headers=H(ad), json={"expected_identifier": f"cycle{ts}@x.com"}, timeout=60))
-step("→supplementation_submitted", tr(at, cid, "supplementation_submitted"))
 step("→consultant_review", tr(ad, cid, "consultant_review"))
 
 print("=== 5. 오디터 배정 ===")

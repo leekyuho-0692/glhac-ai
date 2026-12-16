@@ -270,6 +270,29 @@ def backfill_post_no(db):
     log.info("게시판 글번호 채번 %d건", len(rows))
 
 
+def _ensure_admin_preassess_menu(db):
+    """관리자 사전심사 조회 진입점. 기존 배정·정렬·개인 설정은 덮지 않는다."""
+    menu = db.query(models.SysMenu).filter_by(menu_code="ADM_PRE").first()
+    if menu:
+        return
+    group = db.query(models.SysMenu).filter_by(menu_code="GRP_ADMIN").first()
+    if not group:
+        return
+    sort = max((m.default_sort_order or 0 for m in db.query(models.SysMenu)
+                .filter_by(parent_menu_id=group.menu_id)), default=0) + 1
+    mid = models.uid()
+    db.add(models.SysMenu(menu_id=mid, menu_code="ADM_PRE", parent_menu_id=group.menu_id,
+        menu_depth=2, menu_type="screen", route_path="adm-pre", icon_name="🔍",
+        default_sort_order=sort, system_admin_yn=True))
+    for lang, label in (("ko", "AI 사전심사 현황"), ("en", "AI Pre-assessment Status"),
+                        ("id", "Status Pra-audit AI")):
+        db.add(models.SysMenuI18n(menu_id=mid, language_code=lang, menu_name=label))
+    db.add(models.SysRoleMenu(role_id="admin", menu_id=mid, sort_order=sort))
+    db.add(models.SysMenuPermission(assignment_type="ROLE", target_id="admin", menu_id=mid,
+                                   can_view=True))
+    db.commit()
+
+
 def seed_menus(db):
     """현행 메뉴 구조(menu_seed.json)를 DB에 시드 — idempotent. 설계서 §10 마이그레이션."""
     import json as _json
@@ -281,6 +304,7 @@ def seed_menus(db):
         _m._ensure_consultant_menus(db)   # 영업(유치)·컨설턴트 관리 화면
         _m._ensure_inquiry_menu(db)       # '홈페이지 문의함'(익명 게시판)
         _m._ensure_apply_menus(db)        # 제품/로지스틱 신청 분리
+        _m._ensure_admin_preassess_menu(db)
         return
     path = os.path.join(os.path.dirname(_m.__file__), "menu_seed.json")
     if not os.path.exists(path):
@@ -312,6 +336,7 @@ def seed_menus(db):
     _m._ensure_consultant_menus(db)
     _m._ensure_inquiry_menu(db)
     _m._ensure_apply_menus(db)
+    _m._ensure_admin_preassess_menu(db)
 
 
 _BR2ROLE_MENU = {"applicant": "client", "consultant": "consultant", "auditor": "auditor",

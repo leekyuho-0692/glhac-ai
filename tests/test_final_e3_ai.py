@@ -500,6 +500,7 @@ def test_r508_issue_revalidates_evidence(client, headers, mutation):
                                                scope_type="INGREDIENT", scope_value="Salt"))
         elif mutation == "void":
             doc.text_full += "\nVOID"
+            doc.review_status = "pending"
         elif mutation == "corrupt":
             doc.fields = {**doc.fields, "_ocr_error": "CORRUPT"}
         elif mutation == "unlinked":
@@ -508,8 +509,15 @@ def test_r508_issue_revalidates_evidence(client, headers, mutation):
     if mutation == "new_approved_wrong_scope":
         response = client.patch(f"/documents/{new_id}/review", headers=headers["auditor"], json={"review_status": "approved"})
         assert response.status_code == 200, response.text
+    if mutation == "void":
+        blocked = client.post(f"/cases/{cid}/certificate/issue", headers=headers["operator"], json={})
+        assert blocked.status_code == 409, blocked.text
+        approved = client.patch(f"/documents/{did}/review", headers=headers["auditor"], json={"review_status": "approved"})
+        assert approved.status_code == 200, approved.text
+        with m.SessionLocal() as db:
+            assert any(r["code"] == "CERT_NOT_VALID" for r in m._problem_document_reasons(db.get(models.DocumentAsset, did)))
     response = client.post(f"/cases/{cid}/certificate/issue", headers=headers["operator"], json={})
-    accepted = mutation in ("expired", "expiry_today", "future", "missing_expiry", "invalid_expiry")
+    accepted = mutation in ("expired", "expiry_today", "future", "missing_expiry", "invalid_expiry", "void")
     if accepted:
         assert response.status_code == 200, response.text
         approval = client.post(f"/approvals/{response.json()['approval_id']}/approve", headers=headers["admin"], json={})
@@ -555,6 +563,9 @@ def test_r509_notification_recipient(client, headers, kind):
         response = client.get(f"/cases/{cid}/problem-documents?lang={lang}", headers=headers["operator"])
         assert response.status_code == 200, response.text
         result = response.json()
+        if kind == "warn_expiry":
+            assert result["count"] == 0
+            continue
         assert result["count"] == 1
         expected = "VERIFY_WARN" if kind.startswith("warn_") else "QUANT_FAIL"
         assert expected in {r["code"] for r in result["documents"][0]["reasons"]}

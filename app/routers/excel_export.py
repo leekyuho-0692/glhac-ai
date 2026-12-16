@@ -137,12 +137,16 @@ def bulk_reclassify_documents(case_id: str,
     파일명 규칙이 명시적으로 매칭될 때만 doc_type을 바꾸고, 사유를 함께 반환한다."""
     from ..intake import refine_doctype_reason, DOC_KO
     c = _m._get_case(db, case_id, user)
+    sm.lock_scope(db, c)
     changed = []
     for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
         new_dt, why = refine_doctype_reason(d.filename, d.doc_type)
         if why and new_dt != d.doc_type:
             prev = d.doc_type
             d.doc_type = new_dt
+            d.review_status, d.review_note = "pending", None
+            sm.record_event(db, c, c.status, c.status, "documents.reclassify", user["role"], user["uid"],
+                            {"document_id": d.document_id, "from": prev, "to": new_dt})
             changed.append({"document_id": d.document_id, "filename": d.filename,
                             "from": prev, "from_ko": DOC_KO.get(prev, prev),
                             "to": new_dt, "to_ko": DOC_KO.get(new_dt, new_dt), "reason": why})
@@ -168,10 +172,16 @@ def reclassify_document(document_id: str, body: schemas.DocTypeReq,
     if not d:
         raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
     c = _m._get_case(db, d.case_id, user)
+    sm.lock_scope(db, c)
+    d = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
+    if d is None:
+        raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
     prev = d.doc_type
-    d.doc_type = body.doc_type
-    sm.record_event(db, c, c.status, c.status, "documents.reclassify", user["role"], user["uid"],
-                    {"document_id": document_id, "from": prev, "to": body.doc_type})
+    if prev != body.doc_type:
+        d.doc_type = body.doc_type
+        d.review_status, d.review_note = "pending", None
+        sm.record_event(db, c, c.status, c.status, "documents.reclassify", user["role"], user["uid"],
+                        {"document_id": document_id, "from": prev, "to": body.doc_type})
     db.commit()
     return {"document_id": document_id, "doc_type": d.doc_type}
 

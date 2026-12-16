@@ -1076,6 +1076,11 @@ class ConsultantCreate(BaseModel):
     commission_rate: Optional[float] = None
     contract_note: Optional[str] = None
 
+    @field_validator("username")
+    @classmethod
+    def clean_username(cls, value):
+        return _text_required(value, "아이디")
+
 
 class ConsultantProfileReq(BaseModel):
     display_name: Optional[str] = None

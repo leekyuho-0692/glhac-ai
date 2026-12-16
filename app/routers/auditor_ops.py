@@ -988,6 +988,16 @@ def _preassess_dossier(db, c, lang="ko"):
     """
     case_id = c.case_id
     rep = _m._material_report(db, c, lang=lang)
+    from .. import doc_request, material_tiers
+    certificates = material_tiers.case_certificates(db, case_id)
+    ontology_index = material_tiers.ontology_index(db)
+    materials = {m.material_id: m for m in db.query(models.Material).filter_by(case_id=case_id)}
+    labels, _ = doc_request._labels(lang)
+    for row in rep["materials"]:
+        tier, codes = doc_request.material_requirements(db, materials[row["material_id"]],
+            certificates_by_material=certificates, ontology_index=ontology_index)
+        row.update(evidence_tier=tier, required_evidence_codes=codes,
+                   required_evidence=[labels.get(code, code) for code in codes])
     mats = sorted(rep["materials"],
                   key=lambda m: (_m._NEG_RANK.get(m.get("verdict"), 9), -(1 if m.get("najis") else 0),
                                  (m.get("name") or "")))

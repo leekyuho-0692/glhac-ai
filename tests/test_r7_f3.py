@@ -394,7 +394,7 @@ def test_replaced_consultant_cannot_continue_mutating(client, world, operation):
 @pytest.mark.parametrize('damage', ['valid', 'missing_expiry', 'malformed_expiry', 'filename_draft', 'fulltext_draft', 'counts_false'])
 @pytest.mark.parametrize('mode', ['strict', 'off'])
 def test_certificate_reference_preserves_validity_context(client, world, monkeypatch, damage, mode):
-    """Existing reviewed document rows must retain negative evidence at the API gate."""
+    """Auditor approval overrides validity warnings while preserving the diagnostics."""
     cid, a = world
     monkeypatch.setenv('GLHAC_CERT_VERIFY', mode)
     mid = add(models.Material(case_id=cid, name='Gelatin')).material_id
@@ -417,8 +417,7 @@ def test_certificate_reference_preserves_validity_context(client, world, monkeyp
     r = expect(request(client, 'PATCH', f'/materials/{mid}', a['owner'], json={'cert_no': number}), 200)
     body = r.json()
     # Review again after the material identity now includes the selected number.
-    # The clean control then has valid review provenance; malformed evidence must
-    # still fail the downstream issuance gate even when its UI result is CLEARED.
+    # Approval provenance must cover the current material identity at issuance.
     expect(request(client, 'PATCH', f'/documents/{did}/review', a['auditor'], json={'review_status': 'approved'}), 200)
     product = add(models.Product(case_id=cid, name='Local reviewed product'))
     add(models.ProductMaterial(case_id=cid, product_id=product.product_id, material_id=mid))
@@ -428,7 +427,9 @@ def test_certificate_reference_preserves_validity_context(client, world, monkeyp
         m.sm.freeze_scope(db, db.get(models.CaseApplication, cid))
         db.commit()
     issued = request(client, 'POST', f'/cases/{cid}/certificate/issue', a['operator'], json={'reason': 'Local guard control'})
-    accepted = damage in ('valid', 'missing_expiry', 'malformed_expiry')
+    accepted = damage != 'counts_false'
+    if damage in ('filename_draft', 'fulltext_draft'):
+        assert any(r['code'] == 'CERT_NOT_VALID' for r in m._problem_document_reasons(get(models.DocumentAsset, did)))
     expect(issued, 200 if accepted else 409)
     with SessionLocal() as db:
         issue_blockers = m.sm.material_safety_blockers(db, db.get(models.CaseApplication, cid))

@@ -8,48 +8,58 @@ from . import intake, screening
 _CERTIFICATE_EVIDENCE = {"halal_cert", "halal_slaughter_cert", "halal_slaughter_certificate", "reformulation"}
 
 
-def certificate_facts(doc):
+def certificate_facts(doc, *, review_events=None):
     """Use the pre-assessment receipt checks; supplier expiry is informational."""
-    from .cert_verify import normalize
+    from .cert_verify import certificate_evidence_issues, normalize
+    from .state_machine import document_review_actor, document_review_events
 
     fields, text = doc.fields or {}, doc.text_full or doc.text_excerpt or ""
-    if (doc.doc_type != "halal_certificate" or fields.get("_cert_not_valid")
-            or fields.get("_counts_as_evidence") is False or doc.review_status in ("rejected", "rework")):
-        return None
-    context = "\n".join((doc.text_full or "", doc.text_excerpt or ""))
-    if intake.certificate_invalid_marker(doc.filename, context):
+    if doc.doc_type != "halal_certificate":
         return None
     deterministic = intake._deterministic_fields("halal_certificate", text) or {}
+    multiline_number = re.search(r"(?:Certificate\s+Number|Nomor\s+Sertifikat)\s*\n(?:[^\n]*\n)?"
+                                 r"\s*(ID\d{6,}|[A-Z][A-Z0-9./-]*\d[A-Z0-9./-]*)", text, re.I)
     number = fields.get("cert_no") or fields.get("certificate_no") or deterministic.get("cert_no")
-    if not number:
-        match = re.search(r"(?:Certificate\s+Number|Nomor\s+Sertifikat)\s*\n(?:[^\n]*\n)?"
-                          r"\s*(ID\d{6,}|[A-Z][A-Z0-9./-]*\d[A-Z0-9./-]*)", text, re.I)
-        if match:
-            number = match[1]
+    if not number and multiline_number:
+        number = multiline_number[1]
     issuer = fields.get("issuer") or deterministic.get("issuer")
     if re.search(r"BADAN\s+PENYELENGGARA\s+JAMINAN\s+PRODUK\s+HALAL", text, re.I):
         issuer = "BPJPH"
     if not str(number or "").strip() or not str(issuer or "").strip():
         return None
+    if review_events is None:
+        from sqlalchemy.orm import object_session
+        db = object_session(doc)
+        review_events = document_review_events(db, doc.case_id) if db is not None else {}
+    issues = certificate_evidence_issues({
+        "doc_type": doc.doc_type, "fields": {**fields, "cert_no": number}, "filename": doc.filename,
+        "text_full": doc.text_full, "text_excerpt": doc.text_excerpt,
+        "review_status": doc.review_status,
+        "review_actor": document_review_actor(review_events.get(doc.document_id))})
     labelled = intake._deterministic_fields("halal_certificate", text, explicit_only=True).get("cert_no")
-    if labelled and normalize(number) != normalize(labelled):
+    # 접수 목록의 기존 여러 줄 번호 추출은 유지한다. 명시 번호 불일치와 AI 경고는 차단한다.
+    if any(issue != "identifier" or labelled or not multiline_number
+           or normalize(number) != normalize(multiline_number[1]) for issue in issues):
         return None
     return {"document_id": doc.document_id, "filename": doc.filename, "number": number,
             "issuer": issuer, "expiry_date": fields.get("expiry_date") or deterministic.get("expiry_date"),
             "review_status": doc.review_status}
 
 
-def case_certificates(db, case_id, *, links_by_doc=None):
+def case_certificates(db, case_id, *, links_by_doc=None, review_events=None):
     """Load actual certificate links once for a case's material list."""
     from .models import DocumentAsset, MaterialEvidenceLink
+    from .state_machine import document_review_events
 
+    if review_events is None:
+        review_events = document_review_events(db, case_id)
     if links_by_doc is None:
         links_by_doc = {}
         for link in db.query(MaterialEvidenceLink).filter_by(case_id=case_id):
             links_by_doc.setdefault(link.document_id, {})[link.material_id] = link.link_type or "DIRECT"
     certificates = {}
     for doc in db.query(DocumentAsset).filter_by(case_id=case_id, doc_type="halal_certificate"):
-        facts = certificate_facts(doc)
+        facts = certificate_facts(doc, review_events=review_events)
         if not facts:
             continue
         material_ids = {mid for mid, kind in links_by_doc.get(doc.document_id, {}).items()
@@ -120,6 +130,31 @@ def material_row(db, material, *, certificates_by_material=None, ontology_index=
         "blocked": material.screen_result == "BLOCK",
         "screen_result": material.screen_result, "screen_status": material.screen_status,
     }
+
+
+def preassessment_restrictions(db, material, *, ontology_index=None):
+    """사전심사만 돼지·알코올로 제한한다. 별칭/부정문 처리는 기존 스크리너가 맡는다."""
+    identities = {item.ingredient_uid: item for item in
+                  material_ontology(db, material, ontology_index=ontology_index)}
+    text = f"{material.name or ''}; {material.note or ''}"
+    identities.update(screening.scan_text(text))
+    restrictions = {uid: {"uid": uid, "category": item.category} for uid, item in identities.items()
+                    if (item.category == "alcohol" and (item.default_status == "haram" or uid == "ing.ethanol"))
+                    or (item.default_status == "haram" and
+                        (uid in ("ing.pork", "ing.lard") or uid.startswith("ing.pork_")))}
+    # Reuse the merged decision and its masked HIGH1 matches, including aliases
+    # resolved by token matching. A separate pre-assessment vocabulary would drift.
+    candidates = {text}
+    candidates.update(match.group() for key in screening._name_keys(text)
+                      for match in screening._RE_HIGH1.finditer(key))
+    for candidate in sorted(candidates):
+        result = screening.screen_merged(candidate)
+        uid = result.get("matched_uid") or ""
+        if ((result.get("result") == "BLOCK" or result.get("status") == "haram")
+                and (result.get("category") == "alcohol" or uid in ("ing.pork", "ing.lard")
+                     or uid.startswith("ing.pork_"))) or uid == "ing.ethanol":
+            restrictions[uid] = {"uid": uid, "category": result.get("category")}
+    return list(restrictions.values())
 
 
 def evidence_tier(db, material, *, certificates_by_material=None, ontology_index=None):

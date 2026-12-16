@@ -3718,20 +3718,29 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
     if not mismatch:
         for response in responses:
             if response.get("doc_type_ok") is False:
-                advisory.append({"field": "document", "issue": response.get("summary") or "AI 유형 재검토 의견"})
+                advisory.append({"field": "document", "code": "document_type_mismatch",
+                                 "issue": response.get("summary") or "AI 유형 재검토 의견"})
     integrity_failed = any(x.get("code") in {"ungrounded_value", "identifier_mismatch", "document_type_mismatch"}
                            for x in issues)
-    return {"verdict": "fail" if integrity_failed else "warn" if issues or advisory or (failures and responses) else "ok" if responses else "unknown",
+    result = {"verdict": "fail" if integrity_failed else "warn" if issues or advisory or (failures and responses) else "ok" if responses else "unknown",
             "summary": "원문 검산 불일치 — 담당자 확인 필요" if issues else
                        "AI 검증 일부 실패 — 담당자 확인 필요" if failures else
                        "부분 분석 — 오디터 원문 확인 필요" if budget.partial else
                        "전체 원문 검산 완료" if responses else "AI 검증을 하지 못함",
-            "doc_type_ok": False if mismatch else (responses[-1].get("doc_type_ok") if responses and
-                           responses[-1].get("doc_type_ok") is not False else None),
+            "doc_type_ok": False if mismatch or any(r.get("doc_type_ok") is False for r in responses)
+                           else (responses[-1].get("doc_type_ok") if responses else None),
             "detected_type": detected, "field_issues": issues, "advisory": advisory,
             "applicant_action_required": mismatch, "source": "llm" if responses else "rule",
             "_ai_budget": budget.snapshot(),
             **failures, **limits}
+    from .cert_verify import evidence_verification
+    # 원문 검산 오류는 추출 진단에 보존하고, 증빙 인정 단계에서 기간 정책을 적용한다.
+    if issues:
+        return result
+    effective = evidence_verification({"doc_type": doc_type, "text_full": text,
+                                      "fields": {**(fields or {}), "_verify": result}})
+    # AI 참고 의견은 심사 기록에 남기되 공급사 증빙의 판정과 분리한다.
+    return {**effective, "advisory": advisory}
 
 
 def parse_typed(doc_type, filename, data):

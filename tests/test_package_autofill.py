@@ -329,11 +329,12 @@ def test_upload_routes_share_material_and_alias_rules(case,monkeypatch,route):
     assert c.profile_ext['product_aliases'][product.product_id]==[EN]
 
 
-@pytest.mark.parametrize('name', ['Prosciutto', 'Vodka'])
-def test_p1_1_risky_test_row_survives_and_blocks_http(case, monkeypatch, name):
+@pytest.mark.parametrize('name,uid', [('Prosciutto', 'ing.pork'), ('Vodka', 'ing.ethanol_beverage')],
+                         ids=['Prosciutto', 'Vodka'])
+def test_p1_1_risky_test_row_survives_and_blocks_http(case, monkeypatch, name, uid):
     db, c = case
     risk = m.screening.screen_merged(name)
-    assert (risk['status'], risk['severity'], risk['matched_uid']) == ('haram', 'high', None)
+    assert (risk['status'], risk['severity'], risk['matched_uid']) == ('haram', 'high', uid)
     c.status, c.pathway = 'self_declaration_submitted', 'reguler'
     db.commit()
     reprocess(case, monkeypatch, f'Material Safety Data Sheet\nParameter | Result\n{name} | Present',

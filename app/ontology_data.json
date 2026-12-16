@@ -5352,7 +5352,15 @@
         "맛술",
         "미림",
         "청주",
-        "주정"
+        "주정",
+        "음용 알코올",
+        "와인",
+        "맥주",
+        "소주",
+        "위스키",
+        "브랜디",
+        "사케",
+        "막걸리"
       ],
       "en": [
         "wine",
@@ -5363,7 +5371,15 @@
         "rhum",
         "mirin",
         "sake",
-        "champagne"
+        "champagne",
+        "vodka",
+        "whisky",
+        "whiskey",
+        "brandy",
+        "liquor",
+        "ang ciu",
+        "tuak",
+        "brem"
       ]
     },
     "required_evidence": [
@@ -8042,7 +8058,9 @@
         "베이컨",
         "포크",
         "돈까스",
-        "돈가스"
+        "돈가스",
+        "돈피",
+        "삼겹살"
       ],
       "en": [
         "pork",
@@ -8052,7 +8070,13 @@
         "ham (pork)",
         "pig",
         "hog",
-        "hog casing"
+        "hog casing",
+        "ham",
+        "prosciutto",
+        "pancetta",
+        "pepperoni",
+        "chorizo",
+        "gammon"
       ]
     },
     "required_evidence": [
@@ -8420,7 +8444,12 @@
       "ko": [
         "에탄올",
         "에틸알코올",
-        "주정"
+        "주정",
+        "알코올",
+        "알콜",
+        "에틸 알코올",
+        "에틸 알콜",
+        "에틸알콜"
       ],
       "en": [
         "ethanol",
