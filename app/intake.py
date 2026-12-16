@@ -1321,7 +1321,9 @@ def _material_scan_text(text, measurement_excluded=None, *, char_offset=0, line_
     # 가린 원료명만 있던 행을 빈 줄로 오인하여 성분표 문맥을 끊지 않는다.
     scanned = "".join(lines)
     # 세틸/벤질알코올은 에탄올 위험 검색에서만 가린다. 실제 성분명은 보존한다.
-    return _NON_ETHANOL_ALCOHOL.sub(lambda m: " " * len(m[0]), scanned)
+    from . import screening
+    return screening._NON_ETHANOL_ALCOHOLS.sub(
+        screening._mask_with_boundary, scanned)
 
 
 def _scan_tail(fields, text, *, risks_only=False, measurement_excluded=None, char_offset=0, line_offset=0,
@@ -2460,8 +2462,6 @@ _PORK_TEST_MARKER = re.compile(
     r"dna|pcr|qpcr|real[\s-]*time|species\s*identification|"
     r"identifikasi\s*spesies|유전자|종\s*판별", re.I)
 _PORK_NEGATIVE = r"\b(?:not[\s-]*detected|non[\s-]*detected|tidak\s+terdeteksi|negative|negatif|none|absent)\b|불\s*검출|음성|없음"
-_NON_ETHANOL_ALCOHOL = re.compile(
-    r"\b(?:cetyl|stearyl|cetearyl|behenyl|lauryl|myristyl|oleyl|fatty|benzyl)[ -]+alcohols?\b", re.I)
 _MATERIAL_HEADER = re.compile(
     r"\b(?:ingredients?|composition|formula|INCI|raw[ \t]+materials?|komposisi|bahan(?:[ \t]+baku)?)\b|"
     r"원재료|원료|전성분|성분|배합", re.I)
