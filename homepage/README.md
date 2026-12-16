@@ -1,80 +1,97 @@
 # GL-HAC 홈페이지 (glhac.com)
 
-랜딩 페이지(`index.html`) + 익명 문의 게시판(`board/index.html`)으로 구성된
-정적 사이트다. 앱(glhac.co.kr)과 별개이며, Vite 빌드 산출물(`assets/`)과
-인트로 미디어(`intro/`)를 포함한다.
+홈 SPA, 익명 문의 게시판과 전달 패키지 12페이지로 구성된 정적 사이트다.
+앱(glhac.co.kr)과 별개이며 Vite 빌드 산출물(`assets/`)과 인트로 미디어(`intro/`)를 포함한다.
 
-## 공개 범위와 수작업 페이지 (2026-12-16)
+## 공개 범위 (2026-12-16 추가 지시 반영)
 
-**긴급 결정: 새 메뉴와 새 페이지는 전부 비공개이며 홈 문구 18개 교체는 유지한다.**
-
-- 공개: `/`, `/board/`.
-- 승인 대기: `keunggulan`, `berita`, `cakupan`, `prosedur`, `auditor`, `struktur`,
-  `halal-haram`, `ketentuan-logo`, `biaya`, `regulasi`, `layanan-kontak`, `kegiatan`.
-  원본은 `../docs/homepage_pending/<page>/`에
-  보관한다. `homepage/`나 서버 정적 루트에 복사하지 않는다.
-- 홈이 사용하지 않는 공통 `glhac-sub.css`·`glhac-sub.js`는
-  `../docs/homepage_pending/_shared/assets/`, 절차 SVG·PNG 18개는
-  `../docs/homepage_pending/_shared/img/prosedur/`로 이동했다.
-  기존 `docs/homepage_pending/assets/`의 전달 원본은 내용이 달라 그대로 보존했다.
-- 홈 `glhac-kegiatan-menu`는 `DROPDOWN_ENABLED = false`, `PUBLISHED = []`,
-  `KEGIATAN_ENABLED = false` 상태다. 소식·하위 메뉴를 만들지 않으며 원래
-  `#about`, `#halal`, `#process`, `#services`, `#contact` 앵커를 사용한다.
-- `process_more`·`scope_more` 상세 버튼은 만들지 않는다. 기존 노드가 있으면
-  `hidden`으로 숨기고 `href`를 제거한다. `?preview=1`로도 공개되지 않는다.
-- 재공개는 별도 승인 후 페이지·전용 자산을 복원하고 공개 목록을 갱신한 다음
-  `DROPDOWN_ENABLED`를 켠다. `_shared/assets/glhac-sub.js`는 이동 당시의
-  공개 목록을 가진 보관본이므로 복원할 때 새 승인 범위에 맞춰 함께 갱신한다.
-- 사용하지 않는 엑셀 데이터·렌더러·생성기·이미지·기존 페이지·검사는
-  `../docs/homepage_disabled/excel_pages/`에 원본 그대로 이동 보관했다. 삭제하지 않았다.
+- 공개: `/`, `/board/`, `/keunggulan/`, `/struktur/`, `/auditor/`, `/kegiatan/`,
+  `/halal-haram/`, `/regulasi/`, `/prosedur/`, `/biaya/`, `/ketentuan-logo/`,
+  `/cakupan/`, `/layanan-kontak/`, `/berita/`.
+- `docs/homepage_pending/`의 페이지와 이미지 37개를 `homepage/`로 이동했다.
+  공통 `assets/glhac-sub.css`·`glhac-sub.js`는 `_shared/` 공개본을 사용한다.
+  `docs/homepage_pending/`에는 공개 완료 README 한 줄만 남긴다.
+- 활동의 KML 카드 2개, 소식의 KML 기사, 비용의 보류 줄을 공개했다.
+  `/prosedur/`의 접수처·유효기간·사후심사·보완 기한·포스터 확인 자리표시
+  5곳도 보류 속성을 삭제해 공개했다. 모든 페이지의 보류 속성은 0개이며,
+  확인 필요 문구 자체는 그대로 표시한다.
+- 이전 타임 슬라이드 활동 페이지는 `docs/homepage_disabled/kegiatan/`에 보관한다.
+  엑셀 기반 구버전도 `docs/homepage_disabled/excel_pages/`에 유지한다.
 
 ## 홈 메뉴·문구 갱신
 
-소스가 없는 홈 SPA의 메뉴는 기존 `glhac-kegiatan-menu` 블록에서 DOM을 보정한다.
-`MutationObserver`와 `data-` 표식으로 중복을 방지하며 언어 전환도 반영한다.
-`glhac-home-nav` 스타일은 비활성 상태에서 드롭다운·토글을 숨기며 모바일 메뉴와
-키보드 포커스 표시를 유지한다.
-원래 문의하기 노드와 `glhac-home-wire` 인계 코드를 유지한다. 사전심사는
-`https://pre.glhac.co.kr/`로 직접 이동하며 인증 인계 대상으로 처리하지 않는다.
+홈 `glhac-kegiatan-menu`와 공통 JS의 `PUBLISHED`는 12페이지 전체를 포함한다.
+`DROPDOWN_ENABLED = true`로 드롭다운·화살표·소식 메뉴를 표시한다.
+인증절차는 `/prosedur/`, 서비스는 `/cakupan/`으로 이동하며 상세 버튼 2개도 표시한다.
+기존 문의하기 노드와 인증 신청 handoff를 보존한다. 사전심사 메뉴는
+`PRE_ASSESSMENT_MENU_ENABLED = false`로 삽입을 끄고 기존 노드도 제거한다.
+홈 PC·모바일, 하위 12페이지 헤더와 원본 `01_home_nav.html`에서 모두 제거했다.
 
-전달 원본 `home-patch/`는 `../docs/homepage_source/home-patch/`에 보관한다.
-이 JSON을 기준으로 필수 문구 **18개 × KO/EN/ID**를 적용했다.
-새 메뉴·상세 버튼의 번역 문자열은 남아 있으나 노출은 위 플래그로 차단한다.
-`lawBtn`, 권장 `heroDesc`·`heroConsultBtn`은 보존한다.
+전달 원본 `docs/homepage_source/home-patch/03_home_i18n.json`을 기준으로
+필수 문구 **19개 × KO/EN/ID**와 권장 `heroDesc`·`heroConsultBtn`
+**2개 × KO/EN/ID**를 적용한다. `lawBtn`은 “법령 상세 보기 →”와
+EN/ID 문구를 사용하며, `glhac-home-wire`가 비활성 요소를 `/regulasi/` 링크로 바꾼다.
+법령 박스 19개 목록은 보존한다. 기본 실행은 필수 문구만 갱신하고,
+`--include-recommended`를 주면 권장 문구도 갱신한다. 이후 기본 실행으로
+이미 반영된 권장 문구가 이전 문구로 돌아가지는 않는다.
 
 ```bash
-python3 homepage/tools/apply_home_i18n.py --dry-run
-python3 homepage/tools/apply_home_i18n.py
+python3 homepage/tools/apply_home_i18n.py --include-recommended --dry-run
+python3 homepage/tools/apply_home_i18n.py --include-recommended
 ```
 
 새 내용의 SHA-256 앞 8자리로 `assets/index-<hash>.js`를 만들고 `index.html` 참조를
-원자적으로 교체한다. 기존 번들은 덮어쓰거나 삭제하지 않는다. 같은 입력으로 재실행해도
-변경이 없으며 `/assets`의 1년 immutable 캐시와 충돌하지 않는다. 법령 박스는 기존
-`tools/apply_laws.py`로 갱신할 수 있다.
+원자적으로 교체한다. 이번 번들은 `index-52c7278a.js`다. 기존 번들은 보존하며,
+동일 입력 재실행은 변경을 만들지 않는다. 공통 CSS/JS URL에는 버전 쿼리를 붙여
+이전 `/assets` 캐시가 공개 목록을 가리지 않게 한다.
+
+## 물류·포장·프로세스 문의
+
+`/layanan-kontak/`의 `assets/glhac-service-inquiry.js`가 기존 게시판과 같은
+`POST https://glhac.co.kr/board/posts`를 사용한다. `window.GLHAC_API_BASE`로
+기준 주소를 바꿀 수 있다. 서버 코드는 변경하지 않는다.
+
+요청은 `Content-Type: application/json`이며, `glhac_home_token`이 있으면
+기존 게시판과 같은 `Authorization: Bearer <token>` 헤더를 붙인다.
+가입 없이 제출할 수 있고 익명 글 비밀번호가 필요하다.
+
+| JSON 필드 | 값 |
+| --- | --- |
+| `title` | `[물류·포장·프로세스 문의] 회사명` |
+| `body` | 분류·회사명·담당자·이메일·전화번호·인증 분야·사업장 수와 위치·취급 품목·문의 내용을 줄바꿈으로 정리 |
+| `author_name` | 담당자 이름 |
+| `contact` | 전화번호(이메일은 본문에 함께 보관) |
+| `password` | 사용자가 입력한 글 비밀번호(6~40자, 연락처 숫자 4자리 연속 사용 금지) |
+| `ref` | 현재 URL에서 게시판과 동일한 규칙으로 추출해 대문자로 바꾼 코드, 없으면 `null` |
+
+API에 분류 필드가 없어 제목 접두어를 사용한다. 기존 게시판에 개인정보 동의
+체크가 없으므로 새 동의 필드를 추가하지 않는다. 접수 성공 시 `post_no` 또는
+`post_id`를 표시하고, 게시판이 읽는 `glhac_my_posts`에 번호·제목·날짜만 남긴다.
+비밀번호와 연락처는 브라우저 저장소에 보관하지 않는다.
+성공·실패·진행 안내는 KO/EN/ID로 표시한다. 실패 시 양식 입력을 유지하고,
+응답을 확인하지 못하면 중복 접수 전에 게시판 확인을 안내한다.
 
 ## 로컬 검증
 
 ```bash
 python3 -m unittest discover -s homepage/tests -p 'test_home_publish.py'
-# Node.js와 jsdom이 설치된 환경. 별도 위치에 설치했다면 NODE_PATH로 지정한다.
-node --test homepage/tests/test_home_menu.cjs
+# jsdom이 별도 위치에 설치됐다면 NODE_PATH를 지정한다.
+NODE_PATH=/private/tmp/kegiatan-qa/node_modules node --test homepage/tests/test_home_menu.cjs homepage/tests/test_service_inquiry.cjs
 ```
 
-공개 테스트는 모든 새 페이지·자산의 보관 위치, 홈/게시판 링크와 자산,
-빈 공개 목록, 번들 문구 18개를 확인한다. DOM 테스트는 브라우저나 네트워크 없이
-언어 전환 후 드롭다운·새 페이지 링크 0개, 기존 앵커, 사전심사·문의·ref·인계를 확인한다.
+공개 검사는 12페이지·이미지·번역·링크·보류 0개·권장 6개 번역·번들 해시를 확인한다.
+DOM 검사는 언어 전환·SPA 재렌더링·키보드 메뉴·사전심사 메뉴 0개·문의·ref·인계를 확인하며,
+하위 12페이지의 PC·모바일 메뉴도 KO/EN/ID 언어 전환 후 검사한다.
+폼 검사는 fetch를 모의 처리해 게시판 JSON 계약과 성공·실패·중복 제출을 검증한다.
+실제 문의를 등록하지 않는다.
 
-브라우저 확인용 도구도 현재 비공개 상태에 맞춰 두었다. 필요 시 별도로 실행한다.
+브라우저 확인은 사용자가 수행한다. 수동 점검 도구의 기대값도 새 공개 상태에 맞췄다.
 
 ```bash
 python3 -m http.server 8765 --bind 127.0.0.1 --directory homepage
-# 다른 터미널에서 실행 (Python Playwright와 Chromium 필요)
+# 별도 실행 시 Python Playwright와 Chromium 필요
 python3 homepage/tools/check_home_browser.py --url http://127.0.0.1:8765 --screenshots /private/tmp
 ```
-
-브라우저 검사는 홈 × 1366/390 × KO/EN/ID, 콘솔/HTTP 오류,
-새 페이지 링크 0개, 평면 메뉴, 언어 유지, 현재 URL의 ref, 사전심사 및 인증 인계를 확인한다.
-스크린샷은 지정 폴더의 `home1216_*.png`에 저장한다.
 
 ## 배포
 

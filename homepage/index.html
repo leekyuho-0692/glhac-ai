@@ -9,7 +9,7 @@
   <link href="https://fonts.googleapis.com" rel="preconnect" />
   <link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect" />
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;600;700;800&family=Playfair+Display:wght@600;700&display=swap" rel="stylesheet" />
-  <script type="module" crossorigin src="./assets/index-ed7ce730.js"></script>
+  <script type="module" crossorigin src="./assets/index-52c7278a.js"></script>
   <link rel="stylesheet" crossorigin href="./assets/index-2-J_tBsH.css">
   <style>
 #glhac-intro *{box-sizing:border-box}body.intro-on{overflow:hidden}
@@ -402,7 +402,8 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
 .menu .has-sub[data-sub-dismissed] .submenu{opacity:0;visibility:hidden}
 .menu .submenu a::after{display:none}
 .menu a:focus-visible,.menu button:focus-visible,.mobile-toggle:focus-visible,.glhac-home-more:focus-visible{outline:2px solid var(--green-900);outline-offset:4px}
-.glhac-home-more{display:inline-block;margin-top:24px;padding:12px 20px;border:1px solid currentColor;border-radius:24px;color:var(--green-900);font-size:15px;font-weight:700;text-decoration:none}
+.glhac-home-more{display:inline-block;margin-top:24px;padding:12px 20px;border:1px solid currentColor;border-radius:24px;background:var(--white);color:var(--green-900);font-size:15px;font-weight:700;text-decoration:none}
+body.hslides .glhac-home-more:focus-visible{outline-color:var(--white)}
 @media(max-width:1500px){#root header .lang-label{display:none}#root header .lang-btn{padding:8px}}
 @media(max-width:1280px){
  #root header .mobile-toggle[data-kegiatan-toggle]{display:block}
@@ -772,6 +773,20 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
   }
 
   function wire(){
+    // 승인된 법령 상세 버튼. SPA가 다시 그려도 키보드로 이동 가능한 링크로 복원한다.
+    document.querySelectorAll('[data-i18n="lawBtn"]').forEach(function(button){
+      var a = button;
+      if(button.tagName !== 'A'){
+        a = document.createElement('a');
+        Array.from(button.attributes).forEach(function(attribute){ a.setAttribute(attribute.name,attribute.value); });
+        a.textContent = button.textContent;
+        button.replaceWith(a);
+      }
+      a.classList.remove('is-disabled');
+      ['aria-disabled','disabled','tabindex','role'].forEach(function(name){ a.removeAttribute(name); });
+      var href = '/regulasi/' + (urlRef() ? '?ref=' + urlRef() : '');
+      if(a.getAttribute('href') !== href) a.setAttribute('href',href);
+    });
     document.querySelectorAll('a[href]').forEach(function(a){
       var h = a.getAttribute("href")||"";
       // ① 문의하기 — #contact 앵커(CTA 로 내려가기만 한다)를 게시판으로
@@ -803,10 +818,6 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
         }catch(e){} }
       }
     });
-    // CTA 섹션의 '인증 상담 신청'은 앵커가 아니라 버튼일 수 있다
-    document.querySelectorAll('.btn.is-disabled').forEach(function(b){
-      if(b.dataset.i18n === "lawBtn") return;   // 법령 상담은 아직 준비 중이다
-    });
   }
   wire();
   // SPA 가 언어 전환 등으로 다시 그리면 다시 걸어 준다
@@ -821,12 +832,11 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
 <script id="glhac-home-nav-i18n" type="application/json">{"ko": {"navAbout": "센터소개", "nav_about_main": "센터소개", "nav_why": "GL HAC의 특징", "nav_org": "조직도", "nav_auditor": "할랄 심사원", "nav_activity": "주요 활동·대외협력", "navHalal": "할랄정보", "nav_halal_main": "인도네시아 할랄 제도", "nav_halalharam": "할랄·하람의 이해", "nav_regulation": "관련 법규", "navProcess": "인증절차", "nav_procedure": "인증절차", "nav_fee": "인증비용", "nav_logo": "인증마크·로고 사용 규정", "navServices": "서비스", "nav_scope": "인증범위", "nav_svcinq": "물류·포장·프로세스 문의", "nav_news": "소식", "nav_news_all": "뉴스·보도", "nav_news_act": "행사·활동", "nav_pre": "사전심사", "nav_contact": "연락처", "navContact": "문의하기", "process_more": "상세 절차 보기 →", "scope_more": "인증범위 상세 보기 →"}, "en": {"navAbout": "About", "nav_about_main": "About GL HAC", "nav_why": "Why GL HAC", "nav_org": "Organization", "nav_auditor": "Halal Auditors", "nav_activity": "Activities \u0026 Partners", "navHalal": "Halal Info", "nav_halal_main": "Indonesian Halal System", "nav_halalharam": "Halal \u0026 Haram", "nav_regulation": "Regulations", "navProcess": "Process", "nav_procedure": "Certification Procedure", "nav_fee": "Certification Fees", "nav_logo": "Mark \u0026 Logo Rules", "navServices": "Services", "nav_scope": "Certification Scope", "nav_svcinq": "Logistics · Packaging · Process Inquiry", "nav_news": "News", "nav_news_all": "News \u0026 Press", "nav_news_act": "Events", "nav_pre": "Pre-assessment", "nav_contact": "Contact", "navContact": "Inquiry", "process_more": "View full procedure →", "scope_more": "View certification scope →"}, "id": {"navAbout": "Tentang Kami", "nav_about_main": "Tentang GL HAC", "nav_why": "Keunggulan GL HAC", "nav_org": "Struktur Organisasi", "nav_auditor": "Auditor Halal", "nav_activity": "Kegiatan \u0026 Kerja Sama", "navHalal": "Info Halal", "nav_halal_main": "Sistem Halal Indonesia", "nav_halalharam": "Halal \u0026 Haram", "nav_regulation": "Regulasi", "navProcess": "Prosedur", "nav_procedure": "Prosedur Sertifikasi", "nav_fee": "Biaya Sertifikasi", "nav_logo": "Ketentuan Logo", "navServices": "Layanan", "nav_scope": "Ruang Lingkup", "nav_svcinq": "Pertanyaan Logistik · Pengemasan · Proses", "nav_news": "Berita", "nav_news_all": "Berita \u0026 Liputan", "nav_news_act": "Kegiatan", "nav_pre": "Pra-penilaian", "nav_contact": "Kontak", "navContact": "Pertanyaan", "process_more": "Lihat prosedur lengkap →", "scope_more": "Lihat ruang lingkup →"}}</script>
 <script id="glhac-kegiatan-menu">
 /* 빌드된 홈 바깥에서 메뉴를 보정한다. 기존 문의/인증 인계 이벤트는 보존한다.
-   새 페이지는 docs/homepage_pending에 보관한다. 승인 후에만 페이지를 복원하고
-   PUBLISHED에 추가한 뒤 DROPDOWN_ENABLED를 켠다. */
+   2026-12-16 승인: 전달 패키지 12페이지와 상세 버튼을 전부 공개한다. */
 (function(){
-  const DROPDOWN_ENABLED = false;
-  const KEGIATAN_ENABLED = false;
-  const PUBLISHED = [];
+  const DROPDOWN_ENABLED = true;
+  const PRE_ASSESSMENT_MENU_ENABLED = false;
+  const PUBLISHED = ["/keunggulan/","/struktur/","/auditor/","/kegiatan/","/halal-haram/","/regulasi/","/prosedur/","/biaya/","/ketentuan-logo/","/cakupan/","/layanan-kontak/","/berita/"];
   var KEY = 'glhac-language';
   var LABELS = JSON.parse(document.getElementById('glhac-home-nav-i18n').textContent);
   var HOME_ANCHORS = {navAbout:'#about',navHalal:'#halal',navProcess:'#process',navServices:'#services'};
@@ -953,8 +963,10 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
   }
   function sync(){
     var language = pageLang(), labels = LABELS[language] || LABELS.ko;
-    if(!KEGIATAN_ENABLED){
-      document.querySelectorAll('header a[data-kegiatan-menu]').forEach(function(a){ a.remove(); });
+    // 이전 타임 슬라이드 메뉴 대신 GROUPS의 패키지 활동 메뉴를 사용한다.
+    document.querySelectorAll('header a[data-kegiatan-menu]').forEach(function(a){ a.remove(); });
+    if(!PRE_ASSESSMENT_MENU_ENABLED){
+      document.querySelectorAll('header a[data-pre-assessment-menu], header a[data-i18n="nav_pre"], header a[href^="https://pre.glhac.co.kr"]').forEach(function(a){ a.remove(); });
     }
     document.querySelectorAll('#root header .menu').forEach(function(menu){
       var board = menu.querySelector('a[data-board], a[data-i18n="navContact"]');
@@ -971,14 +983,16 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
       } else {
         restoreHomeMenu(menu);
       }
-      var pre = menu.querySelector('[data-pre-assessment-menu]');
-      if(!pre){
-        pre = document.createElement('a'); pre.dataset.preAssessmentMenu = '1';
-        pre.dataset.handoff = '1'; pre.dataset.i18n = 'nav_pre';
-        menu.insertBefore(pre,contact || board);
+      if(PRE_ASSESSMENT_MENU_ENABLED){
+        var pre = menu.querySelector('[data-pre-assessment-menu]');
+        if(!pre){
+          pre = document.createElement('a'); pre.dataset.preAssessmentMenu = '1';
+          pre.dataset.handoff = '1'; pre.dataset.i18n = 'nav_pre';
+          menu.insertBefore(pre,contact || board);
+        }
+        attr(pre,'href','https://pre.glhac.co.kr/');
+        pre.removeAttribute('target');
       }
-      attr(pre,'href','https://pre.glhac.co.kr/');
-      pre.removeAttribute('target');
       menu.querySelectorAll('[data-i18n]').forEach(function(a){ text(a,labels[a.dataset.i18n]); });
       var button = menu.closest('header').querySelector('.mobile-toggle');
       if(button && !button.hasAttribute('data-kegiatan-toggle')){

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Apply approved home copy and write a new immutable bundle (never overwrite).
 
-python3 homepage/tools/apply_home_i18n.py [--patch path.json] [--dry-run]
-Only required replacements are applied; lawBtn and recommended hero copy stay as-is.
+python3 homepage/tools/apply_home_i18n.py [--include-recommended] [--patch path.json] [--dry-run]
+Required replacements (including lawBtn) are always applied. Use
+--include-recommended to also apply the approved heroDesc and heroConsultBtn copy.
 The source JSON lives outside the deployment root in docs/homepage_source/home-patch.
 """
 
@@ -19,7 +20,7 @@ import tempfile
 
 
 LANGUAGES = ("ko", "en", "id")
-PRESERVED = {"lawBtn", "heroDesc", "heroConsultBtn"}
+RECOMMENDED = {"heroDesc", "heroConsultBtn"}
 BUTTONS = {"process_more": "/prosedur/", "scope_more": "/cakupan/"}
 DEFAULT_PATCH = Path(__file__).resolve().parents[2] / "docs/homepage_source/home-patch/03_home_i18n.json"
 LOCALE_RE = re.compile(r"(?<![\w$])(ko|en|id):\{(?=topbarIntro:)")
@@ -66,11 +67,14 @@ def locales(bundle):
     return result
 
 
-def read_patch(path):
+def read_patch(path, include_recommended=False):
     patch = json.loads(path.read_text(encoding="utf-8"))
     replacements = patch["replace_existing_keys"]
-    required = {key: value for key, value in replacements.items()
-                if value.get("priority") == "필수" and key not in PRESERVED}
+    if replacements["lawBtn"]["href"] != "/regulasi/":
+        raise ValueError("승인된 법령 버튼 경로가 아닙니다.")
+    priorities = {"필수", "권장"} if include_recommended else {"필수"}
+    selected = {key: value for key, value in replacements.items()
+                if value.get("priority") in priorities}
     additions = {}
     for language in LANGUAGES:
         additions[language] = dict(patch["new_keys"][language])
@@ -79,22 +83,22 @@ def read_patch(path):
             if entry["href"] != href:
                 raise ValueError(f"승인된 버튼 경로가 아닙니다: {key}")
             additions[language][key] = entry[language]
-        for key, value in {**{key: entry[language] for key, entry in required.items()},
+        for key, value in {**{key: entry[language] for key, entry in selected.items()},
                            **additions[language]}.items():
             if (not re.fullmatch(r"[A-Za-z_$][\w$]*", key)
                     or not isinstance(value, str) or not value.strip()):
                 raise ValueError(f"유효하지 않은 번역: {language}.{key}")
-        if PRESERVED.intersection(additions[language]):
-            raise ValueError("new_keys에 보존 대상 키를 넣을 수 없습니다.")
-    return required, additions
+        if RECOMMENDED.intersection(additions[language]):
+            raise ValueError("권장 문구는 new_keys 대신 replace_existing_keys에 넣어야 합니다.")
+    return selected, additions
 
 
-def replace_copy(bundle, required, additions):
+def replace_copy(bundle, replacements, additions):
     changes = []
     for language, (fields, closing) in locales(bundle).items():
-        for key, entry in required.items():
+        for key, entry in replacements.items():
             if key not in fields:
-                raise ValueError(f"기존 필수 키가 없습니다: {language}.{key}")
+                raise ValueError(f"교체할 기존 키가 없습니다: {language}.{key}")
             start, end, _ = fields[key]
             changes.append((start, end, literal(entry[language])))
         new_fields = []
@@ -152,8 +156,8 @@ def replace_index(path, original, updated):
             temporary.unlink(missing_ok=True)
 
 
-def apply(patch_path, root, dry_run=False):
-    required, additions = read_patch(patch_path)
+def apply(patch_path, root, dry_run=False, include_recommended=False):
+    replacements, additions = read_patch(patch_path, include_recommended)
     index_path = root / "index.html"
     original = index_path.read_bytes()
     index = original.decode("utf-8")
@@ -163,7 +167,7 @@ def apply(patch_path, root, dry_run=False):
     start, end, src = scripts[0]
     source = root / src
     source_bytes = source.read_bytes()
-    bundle_bytes = replace_copy(source_bytes.decode("utf-8"), required, additions).encode("utf-8")
+    bundle_bytes = replace_copy(source_bytes.decode("utf-8"), replacements, additions).encode("utf-8")
     digest = hashlib.sha256(bundle_bytes).hexdigest()[:8]
     new_src = f"./assets/index-{digest}.js"
     target = root / new_src
@@ -190,8 +194,11 @@ def apply(patch_path, root, dry_run=False):
                 handle.write(bundle_bytes)
         if updated != original:
             replace_index(index_path, original, updated)
-    print("[DRY RUN] 파일 쓰기 없음" if dry_run else "[OK] 홈 필수 문구·메뉴 번역 반영")
-    print(f"필수 {len(required)}개 × 3개 언어; 상세 버튼 2개; lawBtn·heroDesc·heroConsultBtn 보존")
+    required_count = sum(entry.get("priority") == "필수" for entry in replacements.values())
+    recommended_count = sum(entry.get("priority") == "권장" for entry in replacements.values())
+    print("[DRY RUN] 파일 쓰기 없음" if dry_run else "[OK] 홈 문구·메뉴 번역 반영")
+    hero_status = "heroDesc·heroConsultBtn 반영" if include_recommended else "기존 heroDesc·heroConsultBtn 보존"
+    print(f"필수 {required_count}개(lawBtn 포함) + 권장 {recommended_count}개 × 3개 언어; 상세 버튼 2개; {hero_status}")
     print(f"번들: {source.name} → {target.name}")
     if source_bytes == bundle_bytes and original == updated:
         print("변경 없음: 같은 번들을 재사용합니다.")
@@ -203,9 +210,11 @@ def main():
     parser.add_argument("--patch", type=Path, default=DEFAULT_PATCH)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--include-recommended", action="store_true",
+                        help="권장 heroDesc·heroConsultBtn 문구도 KO/EN/ID에 반영")
     args = parser.parse_args()
     try:
-        apply(args.patch, args.root.resolve(), args.dry_run)
+        apply(args.patch, args.root.resolve(), args.dry_run, args.include_recommended)
     except (OSError, ValueError, KeyError, IndexError) as error:
         print(f"오류: {error}", file=sys.stderr)
         return 1

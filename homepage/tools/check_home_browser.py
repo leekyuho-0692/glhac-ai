@@ -16,9 +16,12 @@ from playwright.sync_api import sync_playwright, expect
 
 PAGES = ("/",)
 LANGUAGES = ("ko", "en", "id")
-PENDING = ("keunggulan", "berita", "cakupan", "prosedur",
+PUBLISHED = ("keunggulan", "berita", "cakupan", "prosedur",
            "auditor", "struktur", "halal-haram", "ketentuan-logo",
            "biaya", "regulasi", "layanan-kontak", "kegiatan")
+HOME_COPY = json.loads((Path(__file__).resolve().parents[2]
+                       / "docs/homepage_source/home-patch/03_home_i18n.json").read_text())["replace_existing_keys"]
+PRE_ASSESSMENT_LINKS = '[data-pre-assessment-menu], a[data-i18n="nav_pre"], a[href^="https://pre.glhac.co.kr"]'
 
 
 def context_for(browser, width, language):
@@ -30,13 +33,13 @@ def context_for(browser, width, language):
     return context
 
 
-def assert_no_pending(page):
-    pending = page.locator('a[href]').evaluate_all("""(links, pending) => links.filter(a => {
+def assert_all_published(page):
+    published = page.locator('a[href]').evaluate_all("""(links, published) => links.filter(a => {
       const u = new URL(a.href);
-      return (u.origin === location.origin || /^(www\\.)?glhac\\.com$/.test(u.hostname))
-        && pending.includes(u.pathname.split('/').filter(Boolean)[0]);
-    }).map(a => a.outerHTML)""", list(PENDING))
-    assert not pending, pending
+      return !a.hidden && (u.origin === location.origin || /^(www\\.)?glhac\\.com$/.test(u.hostname))
+        && published.includes(u.pathname.split('/').filter(Boolean)[0]);
+    }).map(a => new URL(a.href).pathname.split('/').filter(Boolean)[0])""", list(PUBLISHED))
+    assert set(published) == set(PUBLISHED), published
 
 
 def menu_check(page):
@@ -47,17 +50,30 @@ def menu_check(page):
         burger.click()
         expect(burger).to_have_attribute('aria-expanded', 'true')
     expect(menu).to_be_visible()
-    expect(menu).to_have_attribute('data-home-dropdowns', 'false')
-    expect(menu.locator('[data-home-nav-group], .submenu, .home-sub-toggle')).to_have_count(0)
-    for key, href in {'navAbout': '#about', 'navHalal': '#halal', 'navProcess': '#process',
-                      'navServices': '#services', 'nav_contact': '#contact'}.items():
+    expect(menu).to_have_attribute('data-home-dropdowns', 'true')
+    for selector in ('[data-home-nav-group]', '.submenu', '.home-sub-toggle'):
+        expect(menu.locator(selector)).to_have_count(5)
+    for key, href in {'navAbout': '#about', 'navHalal': '#halal', 'navProcess': '/prosedur/',
+                      'navServices': '/cakupan/', 'nav_news': '/berita/', 'nav_contact': '#contact'}.items():
         link = menu.locator(f'a[data-i18n="{key}"]')
         expect(link).to_be_visible()
         expect(link).to_have_attribute('href', href)
-    expect(menu.locator('[data-i18n="nav_news"], [data-kegiatan-menu]')).to_have_count(0)
-    expect(menu.locator('[data-pre-assessment-menu]')).to_be_visible()
+    expect(menu.locator('[data-kegiatan-menu]')).to_have_count(0)
+    expect(menu.locator('[data-i18n="nav_activity"]')).to_have_attribute('href', '/kegiatan/')
+    expect(menu.locator('[data-i18n="nav_news_act"]')).to_have_attribute('href', '/kegiatan/#kegiatan')
+    expect(page.locator('header').locator(PRE_ASSESSMENT_LINKS)).to_have_count(0)
     expect(menu.locator('a[data-board]')).to_be_visible()
-    assert_no_pending(page)
+    assert_all_published(page)
+    for group in menu.locator('[data-home-nav-group]').all():
+        toggle = group.locator('.home-sub-toggle')
+        toggle.focus()
+        if toggle.get_attribute('aria-expanded') != 'true':
+            toggle.press('Enter')
+        expect(toggle).to_have_attribute('aria-expanded', 'true')
+        expect(group.locator('.submenu')).to_be_visible()
+        toggle.focus()
+        page.keyboard.press('Escape')
+        expect(toggle).to_have_attribute('aria-expanded', 'false')
     if mobile:
         burger.focus()
         page.keyboard.press('Escape')
@@ -73,13 +89,16 @@ def interaction_check(page, language):
     for target in LANGUAGES:
         page.locator(f'{buttons} button[data-lang="{target}"]').click()
         expect(page.locator('html')).to_have_attribute('lang', target)
+        for key in ('heroDesc', 'heroConsultBtn'):
+            expect(page.locator(f'[data-i18n="{key}"]')).to_have_text(HOME_COPY[key][target])
         assert page.evaluate("localStorage.getItem('glhac-language')") == target
-        assert_no_pending(page)
+        assert_all_published(page)
     page.locator(f'{buttons} button[data-lang="{language}"]').click()
     menu_check(page)
-    expect(page.locator('[data-home-more="process_more"]:visible, [data-home-more="scope_more"]:visible')).to_have_count(0)
-    expect(page.locator('[data-home-more][href]')).to_have_count(0)
-    expect(page.locator('[data-pre-assessment-menu]')).to_have_attribute('href', 'https://pre.glhac.co.kr/')
+    expect(page.locator('[data-home-more="process_more"]')).to_have_attribute('href', '/prosedur/')
+    expect(page.locator('[data-home-more="scope_more"]')).to_have_attribute('href', '/cakupan/')
+    expect(page.locator('a[data-i18n="lawBtn"]')).to_have_attribute('href', '/regulasi/')
+    expect(page.locator('header').locator(PRE_ASSESSMENT_LINKS)).to_have_count(0)
     # Trigger lazy images before checking their load status and taking a screenshot.
     for img in page.locator('img[loading=lazy]').all():
         if img.is_visible():
@@ -104,7 +123,7 @@ def language_and_ref_check(browser, base):
                 page.reload(wait_until='load')
                 expect(page.locator('html')).to_have_attribute('lang', language)
                 assert page.evaluate("localStorage.getItem('glhac-language')") == language
-                assert_no_pending(page)
+                assert_all_published(page)
                 checks += 1
             finally:
                 context.close()
@@ -112,8 +131,7 @@ def language_and_ref_check(browser, base):
     try:
         page = context.new_page()
         page.goto(base + '/?ref=QA-123', wait_until='load')
-        expect(page.locator('[data-pre-assessment-menu]')).to_have_attribute('href', 'https://pre.glhac.co.kr/')
-        assert page.locator('[data-pre-assessment-menu]').get_attribute('data-handoff') == '1'
+        expect(page.locator('header').locator(PRE_ASSESSMENT_LINKS)).to_have_count(0)
         for selector in ('#root header a[data-board]', 'a[data-i18n=heroConsultBtn]', '#root header a.apply'):
             assert 'ref=QA-123' in page.locator(selector).get_attribute('href'), selector
         page.goto(base + '/', wait_until='load')

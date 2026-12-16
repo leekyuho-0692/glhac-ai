@@ -1,5 +1,5 @@
 {
-  "_설명": "홈 화면 i18n 사전에 합칠 값. new_keys = 새 메뉴 키. replace_existing_keys = 기존 키 값 교체 (priority: 필수/권장/추가). 권장 2건(heroDesc, heroConsultBtn)은 대표 결정 후 반영.",
+  "_설명": "홈 화면 i18n 사전에 합칠 값. new_keys = 새 메뉴 키. replace_existing_keys = 기존 키 값 교체 (priority: 필수/권장/추가). 권장 2건(heroDesc, heroConsultBtn)은 2026-12-16 사용자 지시로 --include-recommended 옵션을 사용해 반영.",
   "new_keys": {
     "ko": {
       "navAbout": "센터소개",

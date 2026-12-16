@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from urllib.parse import urljoin, urlsplit
@@ -21,9 +22,8 @@ from urllib.parse import urljoin, urlsplit
 HOME = Path(__file__).resolve().parents[1]
 REPO = HOME.parent
 ARCHIVE = REPO / "docs/homepage_pending"
-ARCHIVED_PAGES = ("keunggulan", "berita", "cakupan", "prosedur")
-PENDING = (*ARCHIVED_PAGES, "auditor", "struktur", "halal-haram", "ketentuan-logo",
-           "biaya", "regulasi", "layanan-kontak", "kegiatan")
+PUBLISHED = ("keunggulan", "struktur", "auditor", "kegiatan", "halal-haram", "regulasi",
+             "prosedur", "biaya", "ketentuan-logo", "cakupan", "layanan-kontak", "berita")
 spec = importlib.util.spec_from_file_location("apply_home_i18n", HOME / "tools/apply_home_i18n.py")
 updater = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(updater)
@@ -117,45 +117,46 @@ def public_documents():
         raise AssertionError("Home SPA template is missing")
     return [("/", (HOME / "index.html").read_text()),
             ("/board/", (HOME / "board/index.html").read_text()),
-            ("/", template[1])]
+            ("/", template[1]),
+            *[(f"/{page}/", (HOME / page / "index.html").read_text()) for page in PUBLISHED]]
 
 
 class PublicationTest(unittest.TestCase):
-    def test_all_new_page_directories_are_outside_public_root(self):
+    def test_all_twelve_pages_and_assets_are_published(self):
         self.assertEqual({p.relative_to(HOME).as_posix() for p in HOME.rglob("*.html")},
-                         {"index.html", "board/index.html"})
-        for page in PENDING:
-            self.assertFalse((HOME / page).exists(), page)
-            self.assertTrue((ARCHIVE / page / "index.html").is_file())
-        for directory in ("kegiatan", "perusahaan", "logo", "prosedur"):
-            self.assertFalse((HOME / "img" / directory).exists(), directory)
+                         {"index.html", "board/index.html", *[f"{p}/index.html" for p in PUBLISHED]})
+        self.assertEqual([p.name for p in ARCHIVE.iterdir()], ["README.md"])
+        self.assertEqual((ARCHIVE / "README.md").read_text(), "전부 공개됨 2026-12-16\n")
+        for directory, count in {"kegiatan": 10, "perusahaan": 5, "logo": 4, "prosedur": 18}.items():
+            self.assertEqual(len(list((HOME / "img" / directory).iterdir())), count, directory)
         for name in ("glhac-sub.css", "glhac-sub.js"):
-            self.assertFalse((HOME / "assets" / name).exists(), name)
-            self.assertTrue((ARCHIVE / "_shared/assets" / name).is_file(), name)
-            # Earlier supplied originals are separate and must not be overwritten.
-            self.assertTrue((ARCHIVE / "assets" / name).is_file(), name)
+            self.assertTrue((HOME / "assets" / name).is_file(), name)
+        self.assertIn("glhac-language", (HOME / "assets/glhac-sub.js").read_text())
+        self.assertTrue((REPO / "docs/homepage_disabled/kegiatan/index.html").is_file())
 
-    def test_no_active_pending_links_or_excluded_image_references(self):
-        for page, html in public_documents():
-            self.assertNotRegex(html, r'/img/(kegiatan|perusahaan|prosedur)/')
-            for tag, attrs in PageParser(html).elements:
-                if tag in ("link", "script"):
-                    self.assertNotIn("glhac-sub.", attrs.get("href", "") + attrs.get("src", ""))
-                if tag != "a":
-                    continue
-                url = urlsplit(urljoin("https://glhac.com" + page, attrs.get("href", "")))
-                if url.hostname in ("glhac.com", "www.glhac.com"):
-                    self.assertNotIn(url.path.strip("/").split("/")[0], PENDING, (page, attrs))
+    def test_pages_use_versioned_public_shared_assets_and_full_navigation(self):
+        for page in PUBLISHED:
+            parsed = PageParser((HOME / page / "index.html").read_text())
+            scripts = [a["src"] for tag, a in parsed.elements if tag == "script" and "src" in a]
+            styles = [a["href"] for tag, a in parsed.elements if tag == "link" and a.get("rel") == "stylesheet"]
+            self.assertIn("/assets/glhac-sub.js?v=20261216-published", scripts)
+            self.assertIn("/assets/glhac-sub.css?v=20261216-published", styles)
+            links = {urlsplit(a["href"]).path for tag, a in parsed.elements if tag == "a" and "href" in a}
+            self.assertTrue({f"/{p}/" for p in PUBLISHED}.issubset(links), page)
 
-    def test_archived_page_translations_still_have_all_three_languages(self):
-        for page in ARCHIVED_PAGES:
-            parsed = PageParser((ARCHIVE / page / "index.html").read_text())
+    def test_published_page_translations_have_all_three_languages(self):
+        for page in PUBLISHED:
+            parsed = PageParser((HOME / page / "index.html").read_text())
             data = json.loads(parsed.json_blocks["i18n"])
             for _, attrs in parsed.elements:
                 for attribute in ("data-i18n", "data-i18n-alt"):
                     if attribute in attrs:
                         key = attrs[attribute]
                         for language in updater.LANGUAGES:
+                            if key == "en_note" and language != "en":
+                                # Supplied English-only fallback notice is intentionally blank in KO/ID.
+                                self.assertEqual(data[key][language], "")
+                                continue
                             self.assertTrue(data[key][language], (page, key, language))
 
     def test_every_local_asset_and_live_link_exists(self):
@@ -182,32 +183,32 @@ class PublicationTest(unittest.TestCase):
                 if tag == "script" and attrs.get("src"):
                     self.assertFalse(urlsplit(attrs["src"]).netloc, (page, attrs))
 
-    def test_empty_allowlist_and_actual_js_url_policy(self):
+    def test_complete_allowlists_and_actual_js_url_policies(self):
         home = (HOME / "index.html").read_text()
-        published = re.search(r"const PUBLISHED = (\[[^;]*\]);", home)[1]
-        self.assertEqual(json.loads(published), [])
-        self.assertIn("const DROPDOWN_ENABLED = false;", home)
-        self.assertIn("const KEGIATAN_ENABLED = false;", home)
+        self.assertIn("const DROPDOWN_ENABLED = true;", home)
+        self.assertIn("const PRE_ASSESSMENT_MENU_ENABLED = false;", home)
+        self.assertNotIn("KEGIATAN_ENABLED", home)
         cases = {"/": True, "/#about": True, "#halal": True, "#process": True,
                  "#services": True, "#contact": True, "/board/?ref=A": True,
                  "https://pre.glhac.co.kr/": True, "https://glhac.co.kr/": True,
                  "/GLHAC_emblem.svg": True, "/not-approved/": False}
-        for page in PENDING:
-            cases[f"/{page}/"] = False
-            cases[f"/{page}/?lang=en&preview=1&ref=QA-123"] = False
-            cases[f"/{page}#section"] = False
-            cases[f"/{page}/index.html?preview=1"] = False
-            cases[f"https://glhac.com/{page}/"] = False
-            cases[f"https://www.glhac.com/{page}/"] = False
-        policy = re.search(r"function allowed\(href\)\s*\{[\s\S]*?\n  \}", home)[0]
-        code = ("const location={href:'https://local.test/',origin:'https://local.test'};"
-                + "const PUBLISHED=" + published + ";" + policy
-                + "const cases=" + json.dumps(cases) + ";"
-                + "for(const [url,want] of Object.entries(cases)){if(allowed(url)!==want)throw Error(url)}")
-        subprocess.run(["node", "-e", code], check=True, capture_output=True, text=True)
+        for page in PUBLISHED:
+            for route in (f"/{page}/", f"/{page}/?lang=en&preview=1&ref=QA-123", f"/{page}#section",
+                          f"/{page}/index.html?preview=1", f"https://glhac.com/{page}/",
+                          f"https://www.glhac.com/{page}/"):
+                cases[route] = True
+        for source in (home, (HOME / "assets/glhac-sub.js").read_text()):
+            published = re.search(r"(?:const|var) PUBLISHED = (\[[^;]*\]);", source)[1]
+            self.assertEqual(set(json.loads(published.replace("'", '"'))), {f"/{p}/" for p in PUBLISHED})
+            policy = re.search(r"function allowed\(href\)\s*\{[\s\S]*?\n  \}", source)[0]
+            code = ("const location={href:'https://local.test/',origin:'https://local.test'};"
+                    + "const PUBLISHED=" + published + ";" + policy
+                    + "const cases=" + json.dumps(cases) + ";"
+                    + "for(const [url,want] of Object.entries(cases)){if(allowed(url)!==want)throw Error(url)}")
+            subprocess.run(["node", "-e", code], check=True, capture_output=True, text=True)
 
-    def test_archived_service_inquiries_keep_root_board(self):
-        parsed = PageParser((ARCHIVE / "cakupan/index.html").read_text())
+    def test_service_inquiries_keep_root_board(self):
+        parsed = PageParser((HOME / "cakupan/index.html").read_text())
         inquiries = [attrs for tag, attrs in parsed.elements if tag == "a" and attrs.get("data-board") == "1"]
         self.assertEqual(len(inquiries), 4)
         self.assertTrue(all(attrs["href"] == "/board/" for attrs in inquiries))
@@ -219,10 +220,30 @@ class PublicationTest(unittest.TestCase):
             self.assertFalse((HOME / name).exists(), name)
             self.assertTrue((archive / name).is_file(), name)
         self.assertEqual(len(list((archive / "prosedur/img").glob("*.png"))), 3)
-        self.assertEqual(len(list((ARCHIVE / "_shared/img/prosedur").iterdir())), 18)
+        self.assertEqual(len(list((HOME / "img/prosedur").iterdir())), 18)
+
+    def test_no_publication_holds_remain(self):
+        for path in HOME.rglob("*.html"):
+            parsed = PageParser(path.read_text())
+            held = [attrs for _, attrs in parsed.elements if attrs.get("data-publish") == "hold"]
+            self.assertEqual(held, [], path.relative_to(HOME))
+
+    def test_headers_and_home_patch_have_no_pre_assessment_links(self):
+        documents = [(route, header) for route, html in public_documents()
+                     for header in re.findall(r"<header\b[\s\S]*?</header>", html)]
+        patch = REPO / "docs/homepage_source/home-patch/01_home_nav.html"
+        documents.append((str(patch.relative_to(REPO)), patch.read_text()))
+        for route, html in documents:
+            for tag, attrs in PageParser(html).elements:
+                if tag != "a":
+                    continue
+                with self.subTest(route=route, link=attrs):
+                    self.assertNotEqual(urlsplit(attrs.get("href", "")).hostname, "pre.glhac.co.kr")
+                    self.assertNotEqual(attrs.get("data-i18n"), "nav_pre")
+                    self.assertNotIn("data-pre-assessment-menu", attrs)
 
 
-class ArchivedCopyTest(unittest.TestCase):
+class PublishedCopyTest(unittest.TestCase):
     PROCEDURE_COPY = {
         "prosedur_41": {
             "ko": ("유효기간 만료 전 갱신 신청이 필요합니다.", "유효기간: [확인 필요]"),
@@ -251,50 +272,50 @@ class ArchivedCopyTest(unittest.TestCase):
         },
     }
 
-    def test_archived_default_views_have_no_confirmation_markers(self):
-        for page in ("berita", "prosedur"):
-            html = (ARCHIVE / page / "index.html").read_text()
+    def test_news_views_have_no_confirmation_markers(self):
+        for page in ("berita",):
+            html = (HOME / page / "index.html").read_text()
             for language in (None, *updater.LANGUAGES):
                 with self.subTest(page=page, language=language or "default HTML"):
                     public = PublishedPageParser(html, language)
                     self.assertNotRegex(public.text, r"\[확인|Konfirmasi|\[Confirm|\[Verify")
 
-    def test_news_publishes_fourteen_cards_and_holds_only_kml(self):
-        html = (ARCHIVE / "berita/index.html").read_text()
+    def test_news_publishes_all_fifteen_cards_including_kml(self):
+        html = (HOME / "berita/index.html").read_text()
         expected = {f"berita_{number}" for number in range(3, 18)}
         for language in (None, *updater.LANGUAGES):
             with self.subTest(language=language or "default HTML"):
                 public = PublishedPageParser(html, language)
                 preview = PublishedPageParser(html, language, preview=True)
-                self.assertEqual(public.news_count, 14)
+                self.assertEqual(public.news_count, 15)
                 self.assertEqual(preview.news_count, 15)
-                self.assertEqual(public.i18n_keys & expected, expected - {"berita_10"})
+                self.assertEqual(public.i18n_keys & expected, expected)
                 self.assertEqual(preview.i18n_keys & expected, expected)
 
-    def test_procedure_preserves_public_guidance_and_preview_spacing(self):
-        html = (ARCHIVE / "prosedur/index.html").read_text()
+    def test_procedure_publishes_guidance_and_placeholders_with_spacing(self):
+        html = (HOME / "prosedur/index.html").read_text()
         for language in (None, *updater.LANGUAGES):
             public = PublishedPageParser(html, language)
             preview = PublishedPageParser(html, language, preview=True)
+            self.assertEqual(public.text, preview.text)
             for key, translations in self.PROCEDURE_COPY.items():
                 with self.subTest(key=key, language=language or "default HTML"):
                     normal, pending = translations[language or "ko"]
                     self.assertIn(key, public.i18n_keys)
-                    self.assertIn(normal, public.text)
-                    self.assertNotIn(pending, public.text)
-                    self.assertIn(normal + " " + pending, preview.text)
+                    self.assertIn(key + "_pending", public.i18n_keys)
+                    self.assertIn(normal + " " + pending, public.text)
 
-    def test_confirmation_only_application_contact_remains_held(self):
-        html = (ARCHIVE / "prosedur/index.html").read_text()
+    def test_application_contact_placeholder_is_public(self):
+        html = (HOME / "prosedur/index.html").read_text()
         expected = {"ko": "접수처: [확인 필요]", "en": "Where to apply: [Confirm]",
                     "id": "Tempat pengajuan: [Konfirmasi]"}
         for language in (None, *updater.LANGUAGES):
             with self.subTest(language=language or "default HTML"):
                 public = PublishedPageParser(html, language)
                 preview = PublishedPageParser(html, language, preview=True)
-                self.assertNotIn("prosedur_7", public.i18n_keys)
+                self.assertIn("prosedur_7", public.i18n_keys)
                 self.assertIn("prosedur_7", preview.i18n_keys)
-                self.assertNotIn(expected[language or "ko"], public.text)
+                self.assertIn(expected[language or "ko"], public.text)
                 self.assertIn(expected[language or "ko"], preview.text)
 
 
@@ -311,9 +332,9 @@ class BundleUpdateTest(unittest.TestCase):
                       '<script id="glhac-kegiatan-menu">/* DOM adapter */</script>')
         (self.root / "index.html").write_text(self.index)
 
-    def apply(self, dry_run=False):
+    def apply(self, dry_run=False, include_recommended=False):
         with contextlib.redirect_stdout(io.StringIO()):
-            return updater.apply(updater.DEFAULT_PATCH, self.root, dry_run)
+            return updater.apply(updater.DEFAULT_PATCH, self.root, dry_run, include_recommended)
 
     def snapshot(self):
         return {str(p.relative_to(self.root)): (p.read_bytes(), p.stat().st_mtime_ns)
@@ -324,22 +345,51 @@ class BundleUpdateTest(unittest.TestCase):
         before = updater.locales(self.baseline.read_text())
         after = updater.locales(target.read_text())
         required, additions = updater.read_patch(updater.DEFAULT_PATCH)
-        self.assertEqual(len(required), 18)
+        self.assertEqual(len(required), 19)
+        self.assertIn("lawBtn", required)
         for language in updater.LANGUAGES:
             for key, value in required.items():
                 self.assertEqual(after[language][0][key][2], value[language])
-            for key in (*updater.PRESERVED, "lawBox"):
+            for key in (*updater.RECOMMENDED, "lawBox"):
                 self.assertEqual(before[language][0][key][2], after[language][0][key][2])
+            self.assertEqual(after[language][0]["lawBox"][2].count("<li>"), 19)
             for key in updater.BUTTONS:
                 self.assertEqual(after[language][0][key][2], additions[language][key])
         self.assertEqual((self.root / "assets" / self.baseline.name).read_bytes(), self.baseline.read_bytes())
         self.assertEqual(target.name, "index-" + hashlib.sha256(target.read_bytes()).hexdigest()[:8] + ".js")
 
     def test_dry_run_and_repeat_do_not_write(self):
-        before = self.snapshot()
-        self.apply(dry_run=True)
-        self.assertEqual(before, self.snapshot())
-        self.apply()
+        for include_recommended in (False, True):
+            with self.subTest(include_recommended=include_recommended):
+                before = self.snapshot()
+                self.apply(dry_run=True, include_recommended=include_recommended)
+                self.assertEqual(before, self.snapshot())
+                self.apply(include_recommended=include_recommended)
+                before = self.snapshot()
+                self.apply(include_recommended=include_recommended)
+                self.assertEqual(before, self.snapshot())
+
+    def test_recommended_cli_option_applies_all_six_translations(self):
+        result = subprocess.run([sys.executable, str(HOME / "tools/apply_home_i18n.py"),
+                                 "--root", str(self.root), "--include-recommended"],
+                                check=True, capture_output=True, text=True)
+        self.assertIn("권장 2개", result.stdout)
+        target = self.root / updater.ModuleParser((self.root / "index.html").read_text()).matches[0][2]
+        before = updater.locales(self.baseline.read_text())
+        after = updater.locales(target.read_text())
+        replacements, _ = updater.read_patch(updater.DEFAULT_PATCH, include_recommended=True)
+        self.assertEqual(len(replacements), 21)
+        for language in updater.LANGUAGES:
+            for key, value in replacements.items():
+                self.assertEqual(after[language][0][key][2], value[language])
+            for key in updater.RECOMMENDED:
+                self.assertNotEqual(after[language][0][key][2], before[language][0][key][2])
+            self.assertEqual(after[language][0]["lawBox"][2], before[language][0]["lawBox"][2])
+        self.assertEqual((self.root / "assets" / self.baseline.name).read_bytes(), self.baseline.read_bytes())
+        self.assertEqual(target.stem, "index-" + hashlib.sha256(target.read_bytes()).hexdigest()[:8])
+
+    def test_default_run_keeps_previously_applied_recommended_copy(self):
+        self.apply(include_recommended=True)
         before = self.snapshot()
         self.apply()
         self.assertEqual(before, self.snapshot())
@@ -366,7 +416,7 @@ class BundleUpdateTest(unittest.TestCase):
         bundle = active_bundle()
         self.assertEqual(bundle.stem, "index-" + hashlib.sha256(bundle.read_bytes()).hexdigest()[:8])
         fields = updater.locales(bundle.read_text())
-        required, _ = updater.read_patch(updater.DEFAULT_PATCH)
+        required, _ = updater.read_patch(updater.DEFAULT_PATCH, include_recommended=True)
         for language in updater.LANGUAGES:
             for key, value in required.items():
                 self.assertEqual(fields[language][0][key][2], value[language])
