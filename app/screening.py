@@ -96,7 +96,7 @@ _HIGH1_LATIN = (
 _HIGH1_KOREAN = ("돼지|돈육|돈지|돈피|돈골|삼겹살|라드|맛술|미림|청주|주정|베이컨|포크|돈까스|돈가스|"
                  "와인|맥주|소주|위스키|브랜디|막걸리|사케").split("|")
 _HIGH2_WORDS = (
-    "animal|hewani|beef|bovine|cow|chicken|poultry|meat|fat|gelatin|collagen|rennet|tallow|bone|skin"
+    "animal|hewani|beef|bovine|cow|chicken|turkey|duck|mutton|lamb|poultry|meat|fat|gelatin|collagen|rennet|tallow|bone|skin"
 ).split("|")
 _HIGH2_KOREAN = "비프|치킨|햄|소시지|육포|미트볼|햄버거".split("|")
 _KOREAN_RISK_STEMS = frozenset(_HIGH1_KOREAN + _HIGH2_KOREAN)
@@ -230,6 +230,12 @@ def negated_declarations(text):
     return out
 
 
+def _mask_with_boundary(match):
+    """Keep offsets/newlines and stop negation crossing an excluded span."""
+    masked = re.sub(r"[^\r\n]", " ", match[0])
+    return re.sub(r"[^\r\n]", ";", masked, count=1)
+
+
 def risk_evidence(text, uid):
     """Find source sentences for one detected concept; never substitute its display name."""
     aliases = [(alias, it) for alias, it in _CACHE["by_alias"].items() if it.ingredient_uid == uid]
@@ -237,7 +243,7 @@ def risk_evidence(text, uid):
     for sentence in re.split(r"(?<=[.!?])\s+|\n", text or ""):
         contextual = sentence
         for phrase, _ in _CONTEXT_PHRASES:
-            contextual = phrase.sub(lambda m: ' ' * len(m[0]), contextual)
+            contextual = phrase.sub(_mask_with_boundary, contextual)
         # Use the detector's spelling restoration and chemical disambiguation
         # here too: a raw substring prefilter loses L a r d / P.O.R.K evidence.
         keys = _name_keys(contextual, ethanol_aliases=uid == "ing.ethanol")
@@ -323,10 +329,14 @@ _NON_ETHANOL_ALCOHOLS = re.compile(
     r"(?<![\w.-])(?:" + _REGISTERED_NON_ETHANOL_PATTERN + r")" + _ALCOHOL_END + r"|"
     r"(?<![\w.-])(?:" + _NON_ETHANOL_PREFIX + r")[\s-]*"
     r"(?:\(\s*" + _ALCOHOL_LABEL + r"\s*\)|" + _ALCOHOL_LABEL + _ALCOHOL_END + r")|"
-    r"(?<![\w.-])" + _ALCOHOL_LABEL + r"\s*,\s*(?:" + _NON_ETHANOL_PREFIX + r")(?!\w)|"
+    # Only an entire item can be an inverted INCI name. A preceding comma
+    # belongs to a list; a trailing parenthesis must contain only a percentage.
+    r"(?:^|(?<=[;\r\n/+(\[]))[^\S\r\n]*" + _ALCOHOL_LABEL + r"\s*,\s*(?:" + _NON_ETHANOL_PREFIX + r")"
+    r"(?=[^\S\r\n]*(?:$|[\r\n);/+\]]|\d+(?:\.\d+)?[^\S\r\n]*%|"
+    r"\([^\S\r\n]*\d+(?:\.\d+)?[^\S\r\n]*%[^\S\r\n]*\)))|"
     # Existing code's named ethanol derivatives; Korean spellings are retained.
     r"\b(?:phenoxy|butoxy|amino)-?ethanol\b|\b(?:mono|di|tri)?ethanolamine\b|"
-    r"(?:페녹시|부톡시|아미노)에탄올|(?:모노|디|트리)?에탄올아민", re.I)
+    r"(?:페녹시|부톡시|아미노)\s*에탄올|(?:(?:모노|디|트리)\s*)?에탄올아민", re.I)
 
 
 def _generic_alcohol_alias(alias, item):
@@ -338,7 +348,14 @@ def _generic_alcohol_alias(alias, item):
 
 def _without_non_ethanol_alcohols(key):
     """Mask only explicitly named non-ethanol chemicals; unknown modifiers remain."""
-    return _NON_ETHANOL_ALCOHOLS.sub(" ", key)
+    # Every allowed chemical contains one of these labels. Skip the full
+    # expression for long numeric metadata without changing any matches.
+    folded = key.casefold()
+    if not any(label in folded for label in ("alcohol", "alkohol", "ethanol", "알코올", "알콜", "에탄올")):
+        return key
+    # Keep an item boundary so removing a chemical cannot extend a preceding
+    # negation to a separate risk ("no Benzyl Alcohol ethanol").
+    return _NON_ETHANOL_ALCOHOLS.sub(";", key)
 
 
 def _name_keys(name, *, ethanol_aliases=False):
@@ -354,14 +371,14 @@ def _name_keys(name, *, ethanol_aliases=False):
     for text in {folded, spelled}:
         # Most inputs have identical spelling/punctuation variants; mask each only once.
         for key in {_norm_key(text, one) for one in ("i", "l")}:
+            if ethanol_aliases:
+                # Resolve item endings before punctuation removal loses '+' or
+                # '%', and before parentheses expose a standalone Alcohol part.
+                key = _without_non_ethanol_alcohols(key)
             # 구두점 제거로 L.A.R.D-free가 lardfree가 된 뒤에도 부정을 먼저 해석한다.
             for variant in {key, _punctuation_key(key)}:
                 variant = _NONRISK_HOMONYMS.sub(" ", _without_negated_risks(variant))
                 variant = _NON_PORK_HAM.sub(lambda m: m[1] + "   ", variant)
-                if ethanol_aliases:
-                    # Disambiguate before splitting parentheses so a modifier
-                    # in 'Benzyl (Alcohol)' is not lost in the standalone part.
-                    variant = _without_non_ethanol_alcohols(variant)
                 # 괄호 안팎을 개별 후보로 유지해야 '안전 성분(위험 성분)'도 놓치지 않는다.
                 for part in [variant, *re.split(r"[()\[\]{}]", variant)]:
                     keys.add(part.strip())
@@ -1053,9 +1070,9 @@ def _kma_related_rows(text):
     return list(related.values())
 
 
-def analyze_text_risk(text, *, kma_name_only=True):
+def analyze_text_risk(text, *, kma_name_only=True, mask_non_ethanol=False):
     """v1 analyzeMaterialTextRisk 이식 — 키워드 기반 high/medium/low."""
-    keys = _name_keys(text)
+    keys = _name_keys(text, ethanol_aliases=mask_non_ethanol)
     if any(_RE_HIGH1.search(t) or _RE_HIGH2.search(_RE_HIGH2_NONRISK.sub(" ", t))
            for t in keys):
         return "high"
@@ -1200,20 +1217,22 @@ _CONTEXT_PHRASES = (
 
 def screen_text(text):
     """v1 AI 성분 스캐너(텍스트 붙여넣기) 상속 + ontology 매칭."""
-    source_text = text
+    source_text = text = text or ""
     exclusions = []
     for pattern, reason in _CONTEXT_PHRASES:
         def mask(match):
-            start = text.rfind('\n', 0, match.start()) + 1
-            end = text.find('\n', match.end())
+            start = text.rfind("\n", 0, match.start()) + 1
+            end = text.find("\n", match.end())
             evidence = source_text[start:end if end >= 0 else len(text)].strip()
             for _, item in scan_text(match[0]):
                 if item.default_status in ("haram", "mushbooh") or item.severity == "high":
                     exclusions.append({"uid": item.ingredient_uid, "name": item.canonical_name,
                         "reason": reason, "evidence": evidence, "disposition": "context_excluded"})
-            return ' ' * len(match[0])
+            return _mask_with_boundary(match)
         text = pattern.sub(mask, text)
-    risk = analyze_text_risk(text)
+    # Preserve raw '1' until both i/l variants are built, then disambiguate
+    # chemicals in each variant. Material/KMA decisions keep their own context.
+    risk = analyze_text_risk(text, mask_non_ethanol=True)
     hits = [{"name": it.canonical_name, "status": it.default_status, "severity": it.severity,
              "uid": it.ingredient_uid} for _, it in scan_text(text)]
     haram = [h for h in hits if h["status"] == "haram"]

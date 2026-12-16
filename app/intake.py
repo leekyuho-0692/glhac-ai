@@ -1335,7 +1335,8 @@ def _material_scan_text(text, measurement_excluded=None, *, char_offset=0, line_
     scanned = "".join(lines)
     # 세틸/벤질알코올은 에탄올 위험 검색에서만 가린다. 실제 성분명은 보존한다.
     from . import screening
-    return screening._NON_ETHANOL_ALCOHOLS.sub(lambda m: " " * len(m[0]), scanned)
+    return screening._NON_ETHANOL_ALCOHOLS.sub(
+        screening._mask_with_boundary, scanned)
 
 
 def _scan_tail(fields, text, *, risks_only=False, measurement_excluded=None, char_offset=0, line_offset=0,
