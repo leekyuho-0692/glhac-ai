@@ -503,7 +503,10 @@
     "qc_error_parentheses": "원재료의 여는 괄호와 닫는 괄호를 확인해 주세요.",
     "qc_error_rate_limit": "요청 횟수를 초과했습니다. 한 시간 후 다시 시도해 주세요.",
     "qc_error_validation": "입력값의 형식과 길이를 확인해 주세요.",
-    "qc_error_request": "분석 요청에 실패했습니다. 잠시 후 다시 시도해 주세요."
+    "qc_error_request": "분석 요청에 실패했습니다. 잠시 후 다시 시도해 주세요.",
+    "preassessment_ready": "사전심사 통과 — 본심사에서 증빙 확인",
+    "preassessment_supplement": "보완 필요 / 인증 곤란 위험 — 돼지·알코올 원료 확인",
+    "preassessment_evidence_hint": "사전심사는 돼지·알코올 원료만 확인합니다. 원료별 증빙 3구분과 문서·공정 확인 사항은 본심사 안내이며 사전심사 통과를 막지 않습니다."
   },
   "en": {
     "title": "Pre-assessment",
@@ -1009,7 +1012,10 @@
     "qc_error_parentheses": "Check that ingredient brackets are balanced.",
     "qc_error_rate_limit": "Request limit reached. Please try again in one hour.",
     "qc_error_validation": "Please check the format and length of your entries.",
-    "qc_error_request": "The analysis request failed. Please try again shortly."
+    "qc_error_request": "The analysis request failed. Please try again shortly.",
+    "preassessment_ready": "Pre-assessment passed — evidence checked during the main assessment",
+    "preassessment_supplement": "Supplement needed / certification risk — check pork or alcohol ingredients",
+    "preassessment_evidence_hint": "Pre-assessment screens only pork and alcohol ingredients. The three material evidence tiers and document/process checks are guidance for the main assessment and do not prevent passing pre-assessment."
   },
   "id": {
     "title": "Pra-penilaian",
@@ -1515,6 +1521,9 @@
     "qc_error_parentheses": "Periksa pasangan tanda kurung pada bahan.",
     "qc_error_rate_limit": "Batas permintaan tercapai. Silakan coba lagi dalam satu jam.",
     "qc_error_validation": "Periksa format dan panjang isian Anda.",
-    "qc_error_request": "Permintaan analisis gagal. Silakan coba kembali sebentar lagi."
+    "qc_error_request": "Permintaan analisis gagal. Silakan coba kembali sebentar lagi.",
+    "preassessment_ready": "Lulus pra-penilaian — bukti diperiksa pada penilaian utama",
+    "preassessment_supplement": "Perlu kelengkapan / risiko sertifikasi — periksa bahan babi atau alkohol",
+    "preassessment_evidence_hint": "Pra-penilaian hanya menyaring bahan babi dan alkohol. Tiga kategori bukti bahan serta pemeriksaan dokumen/proses merupakan panduan penilaian utama dan tidak menghalangi kelulusan pra-penilaian."
   }
 }

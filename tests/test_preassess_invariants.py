@@ -106,6 +106,8 @@ class MemoryDB:
         self.doc, self.rows = doc, rows
 
     def query(self, model):
+        if model is models.IngredientOntology:
+            return SimpleNamespace(all=lambda: [])  # Measurement-only fixture has no ingredient identities.
         assert model is models.MaterialMeasurement
         return self
 
@@ -164,8 +166,8 @@ def test_2466_table_variants_i1_i2_i3_and_main_parity(monkeypatch, baseline):
                 assert not strong, (number, meta)
             if not strong:
                 assert pe._edition_measurement_verdict(MemoryDB(doc, rows), row) == "review"
-            strong_fail |= row.param_key in evidence.HALAL_PARAMETERS and strong and evidence.verdict(row, doc) == "fail"
-        assert (result["recommendation"] == "reject") == strong_fail, number
+            strong_fail |= row.param_key in evidence.HALAL_PARAMETERS and strong and evidence.numeric_verdict(row) == "fail"
+        assert result["recommendation"] == ("supplement" if strong_fail else "ready"), number
         # Plain text may not become strong by looking like markdown/a table.
         plain = evidence.collect({}, text, filename="CoA.txt")
         plain_result, plain_doc, plain_rows = draft(plain, text)
@@ -269,7 +271,7 @@ def test_no_deletion_or_null_on_context_grounding_failure_and_reparse(case, key,
     rows = db.query(models.MaterialMeasurement).filter_by(document_id=d.document_id).all()
     assert initial_ids <= {row.measurement_id for row in rows}
     assert any(row.value == value and row.verdict == "review" for row in rows)
-    assert pe._build_draft(db, c, [d])["recommendation"] == "supplement"
+    assert pe._build_draft(db, c, [d])["recommendation"] == "ready"
 
 
 def test_conflicting_paths_and_modified_cell_never_confirm(monkeypatch):
@@ -280,7 +282,7 @@ def test_conflicting_paths_and_modified_cell_never_confirm(monkeypatch):
     fields = evidence.collect(fields, "Certificate of Analysis\nEthanol 2%", filename="CoA.xlsx")
     result, doc, rows = draft(fields, "Certificate of Analysis\nEthanol 2%")
     assert {2, 99} <= {row.value for row in rows}
-    assert result["recommendation"] == "supplement"
+    assert result["recommendation"] == "ready"
     assert all(not evidence.strong_evidence(row, doc) for row in rows)
     fields = {}; tables.append_table(fields, [["Test", "Result", "Unit"], ["Ethanol", "2", "%"]], source="xlsx")
     fields = evidence.collect(fields, "Certificate of Analysis", filename="CoA.xlsx")
@@ -477,7 +479,7 @@ def test_combined_species_result_stays_visible_without_confirming_pork(monkeypat
         result, doc, rows = draft(fields, text)
         assert any(row.value == 1 and evidence.metadata(row).get("raw") == "Detected" for row in rows)
         assert all(not evidence.strong_evidence(row, doc) for row in rows)
-        assert result["recommendation"] == "supplement"
+        assert result["recommendation"] == "ready"
 
 
 @pytest.mark.parametrize("edition", ["", "preassess"])

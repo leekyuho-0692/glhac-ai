@@ -26,8 +26,11 @@ ONTOLOGY = [
        {"id": ["gelatin babi"], "ko": ["돼지젤라틴"], "en": ["pork gelatin"]}, najis=True,
        evidence=["reformulation"], alts=["fish gelatin", "agar"]),
     _e("ing.ethanol_beverage", "Alcoholic beverage", "alcohol", "haram", "high", ["ferment"],
-       {"id": ["khamr", "minuman beralkohol"], "ko": ["주류", "음용알코올"],
-        "en": ["wine", "beer", "rum", "alcohol beverage", "ethanol beverage"]},
+       {"id": ["khamr", "minuman beralkohol"],
+        "ko": ["주류", "음용알코올", "음용 알코올", "와인", "맥주", "소주", "위스키", "브랜디",
+               "사케", "막걸리", "미림", "맛술", "청주"],
+        "en": ["wine", "beer", "rum", "alcohol beverage", "ethanol beverage", "rhum", "vodka",
+               "whisky", "whiskey", "brandy", "champagne", "liquor", "sake", "mirin", "ang ciu", "tuak", "brem"]},
        evidence=["reformulation"]),
     # ── 동물성 (mushbooh) ──
     _e("ing.gelatin", "Gelatin", "animal_protein", "mushbooh", "high", ["animal"],
@@ -193,8 +196,10 @@ ONTOLOGY = [
     # ── 하람 보강 (웹 교차검증 2026-08: BPJPH Kepka 57/2021, MUI) ──
     # 돼지·혈액·사체·비할랄도축·사람유래·khamr는 출처 확인 대상이 아니라 '항상 하람'이다.
     _e("ing.pork", "Pork (swine)", "animal_protein", "haram", "high", ["animal"],
-       {"id": ["babi", "daging babi"], "ko": ["돼지고기", "돼지", "돈육", "베이컨", "포크", "돈까스", "돈가스"],
-        "en": ["pork", "swine", "pig meat", "bacon", "ham (pork)"]},
+       {"id": ["babi", "daging babi"],
+        "ko": ["돼지고기", "돼지", "돈육", "베이컨", "포크", "돈까스", "돈가스", "돈피", "돈골", "삼겹살"],
+        "en": ["pork", "swine", "pig meat", "bacon", "ham (pork)", "pig", "hog", "ham",
+               "prosciutto", "pancetta", "pepperoni", "chorizo", "gammon"]},
        najis=True, evidence=["reformulation"], alts=["beef (halal slaughtered)", "chicken (halal)"]),
     _e("ing.pork_derivative", "Pork-derived material", "animal_protein", "haram", "high", ["animal"],
        {"id": ["turunan babi"], "ko": ["돼지유래", "돈지"],
@@ -239,7 +244,8 @@ ONTOLOGY = [
     # 에탄올 일반형은 하람이 아니다 — khamr 유래 여부와 최종 함량(0.5% 미만)에 달렸다.
     _e("ing.ethanol", "Ethanol (industrial/synthetic)", "alcohol", "mushbooh", "high",
        ["ferment", "synthetic"],
-       {"id": ["etanol", "alkohol etil"], "ko": ["에탄올", "에틸알코올", "주정"],
+       {"id": ["etanol", "alkohol etil"],
+        "ko": ["에탄올", "에틸알코올", "주정", "알코올", "알콜", "에틸 알코올", "에틸 알콜", "에틸알콜"],
         "en": ["ethanol", "ethyl alcohol", "alcohol"]},
        carrier="alcohol",
        evidence=["alcohol_carrier_check", "source_declaration", "residual_alcohol_test"],

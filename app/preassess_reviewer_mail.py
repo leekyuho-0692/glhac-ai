@@ -151,15 +151,16 @@ def render(case_id, company, draft, lang, *, at):
                         checked_at=pe._report_time(at)[1], public_url=os.environ.get("GLHAC_PE_PUBLIC_URL", ""))
     company = company if not pe.company_name_pending(company) else case_id
     recommendation = draft.get("recommendation", "supplement")
-    label = tr.get(recommendation, tr["supplement"])
+    label = tr.get(draft.get("recommendation_key") or recommendation, tr["supplement"])
     section = draft.get("sections", {}).get("materials", {})
+    risk_keywords = section.get("risk_keywords") or []
     materials = section.get("materials", []) + section.get("confirmation_needed", [])
     priorities = preassess_cases.priority_rows(draft)
     priority_rows = priority_table(draft, lang, tr)
     metrics = view["metrics"] + [(tr["reviewer_material_rows"], len(materials)),
         (tr["needs_confirmation"], sum(bool(r.get("needs_confirmation")) for r in materials) + len(section.get("suspect_candidates", []))),
         (tr["reviewer_priority"], len(priority_rows)),
-        (tr["reviewer_risk_signals"], len(section.get("risk_keywords", [])) + sum(bool(r.get("blocked")) for r in materials) +
+        (tr["reviewer_risk_signals"], len(risk_keywords) + sum(bool(r.get("blocked")) for r in materials) +
          sum(r.get("code") == "HALAL_MEASUREMENT_SUSPECTED_FAIL" for r in priorities))]
     tables = []
     tables.append((tr["reviewer_priority"], [tr["intake_mail_filename"], tr["reason"]],
@@ -176,12 +177,29 @@ def render(case_id, company, draft, lang, *, at):
     groups = section.get("material_groups", [])
     group_rows = [(tr.get("material_group_" + g.get("key", ""), tr["other"]), len(g.get("rows", []))) for g in groups]
     tables.append((tr["reviewer_material_groups"], [tr["intake_mail_category"], tr["reviewer_count"]], group_rows))
-    relevant = [r for r in materials if r.get("needs_confirmation") or r.get("certificate_review_required") or r.get("blocked")]
-    tables.append((tr["intake_mail_materials"], [tr["intake_mail_material"], tr["intake_mail_makers"], tr["material_evidence_tier"], tr["reason"]],
+    relevant = [r for r in materials if r.get("needs_confirmation") or r.get("certificate_review_required")
+                or r.get("blocked") or r.get("preassessment_verdict") == "supplement"]
+    tables.append((tr["intake_mail_materials"], [tr["intake_mail_material"], tr["intake_mail_makers"], tr["qc_judgment"],
+                                              tr["material_evidence_tier"], tr["reason"]],
         [(r.get("name") or r.get("value", ""), mail._makers(r) or "—",
+          tr.get("preassessment_" + (r.get("preassessment_verdict") or ""), "—"),
           tr.get("material_evidence_" + r.get("evidence_tier", ""), "—"),
           " / ".join(tr.get("risk_" + k, k) for k in r.get("risk_reasons", [])) or tr["needs_confirmation"])
          for r in relevant]))
+    keyword_rows = []
+    for finding in risk_keywords:
+        if not isinstance(finding, dict):  # Legacy drafts stored keyword strings.
+            finding = {"name": str(finding or "")}
+        evidence = finding.get("evidence") or []
+        if not isinstance(evidence, list):
+            evidence = [evidence]
+        keyword_rows.append((finding.get("name") or finding.get("uid") or "—",
+            finding.get("filename") or "—",
+            tr.get("keyword_" + (finding.get("disposition") or ""), "—"),
+            "\n".join(str(value) for value in evidence)))
+    if keyword_rows:
+        tables.append((tr["risk_keywords"], [tr["intake_mail_material"], tr["intake_mail_filename"],
+                                            tr["status"], tr["intake_mail_detail"]], keyword_rows))
     documents = check.get("documents", [])
     counts = {}
     for doc in documents:
@@ -194,7 +212,7 @@ def render(case_id, company, draft, lang, *, at):
         [(d.get("filename", ""), tr["nib_check_required"] if d.get("identity_check") else
           tr.get("intake_doc_" + d.get("status", ""), tr["other"])) for d in problems]))
     tables.append((tr["reviewer_risk_context"], [tr["intake_mail_category"], tr["reviewer_count"]],
-        [(tr[key], len(section.get(key, []))) for key in ("risk_keywords", "negative_declarations", "context_exclusions")]))
+        [(tr[key], len(section.get(key) or [])) for key in ("risk_keywords", "negative_declarations", "context_exclusions")]))
     subject = tr["reviewer_mail_subject"].format(company=" ".join(str(company).splitlines()), recommendation=label)
     lines = [agency, tr["reviewer_mail_title"], str(company), view["case"], view["time"],
              tr["recommendation"] + ": " + label, " | ".join(f"{k}: {n}" for k, n in metrics)]
@@ -202,6 +220,9 @@ def render(case_id, company, draft, lang, *, at):
     summary = (f'<div style="padding:16px;background-color:{palette[0]};color:{palette[1]};font-weight:700;">'
                + mail._e(tr["recommendation"] + ": " + label) + "</div>" +
                mail._table([tr["item"], tr["reviewer_count"]], metrics))
+    if draft.get("recommendation_key"):
+        lines.append(tr["preassessment_evidence_hint"])
+        summary += mail._paragraph(tr["preassessment_evidence_hint"])
     sections = [mail._section(tr["intake_mail_summary"], summary)]
     for title, headers, rows in tables:
         shown = [tuple(_cell(value) for value in row) for row in rows[:mail.ROW_LIMIT]]

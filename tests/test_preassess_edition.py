@@ -388,8 +388,8 @@ def test_submit_guards_then_idempotent_assignment_and_new_drafts(client, actors,
     assert [draft.pop("draft_sequence") for draft in drafts] == [1, 2]
     assert drafts[0] == drafts[1]
     assert set(drafts[0]["sections"]) == set(m.PREASSESS_SECTIONS)
-    assert drafts[0]["recommendation"] == "supplement"
-    assert drafts[0]["sections"]["documents"]["ok"] is False  # No business registration yet.
+    assert drafts[0]["recommendation"] == "ready"
+    assert drafts[0]["sections"]["documents"]["review_required"] is True  # Main-assessment guidance.
     with SessionLocal() as db:
         assert db.query(models.CaseAuditor).filter_by(case_id=cid).count() == 0
         notices = db.query(models.Notification).filter_by(case_id=cid, event_type="pe.draft").all()
@@ -551,7 +551,7 @@ def test_suspect_candidates_are_retained_without_mutating_sources(client, actors
     draft = events(cid, "pe.draft")[0]
     candidates = draft["sections"]["materials"]["suspect_candidates"]
     assert any(c["value"] == "Korea" and c["label"] == "확인 필요" and c["suspect"] == "country" for c in candidates)
-    assert draft["recommendation"] == "supplement"
+    assert draft["recommendation"] == "ready"
     with SessionLocal() as db:
         assert before == {d.document_id: d.fields for d in db.query(models.DocumentAsset).filter_by(case_id=cid)}
 
@@ -1210,7 +1210,8 @@ def test_submit_without_registration_is_allowed_and_marks_document_draft(client,
                 confidence=.99, text_full="Business registration", fields={})); db.commit()
     assert submit(client, actors, cid).status_code == 200
     draft = events(cid, "pe.draft")[-1]
-    assert draft["sections"]["documents"]["ok"] is with_registration
+    assert draft["sections"]["documents"]["ok"] is True
+    assert draft["sections"]["documents"]["review_required"] is not with_registration
     missing = [r for r in draft["sections"]["documents"]["grounds"] if r["code"] == "BUSINESS_REGISTRATION_MISSING"]
     assert bool(missing) is not with_registration
     if missing:
@@ -2145,7 +2146,7 @@ def test_intake_ok_notice_is_receipt_only_and_uses_signup_email(client, actors, 
     def no_llm(*args, **kwargs):
         raise AssertionError("Receipt checks must not call an LLM")
     monkeypatch.setattr(m.intake.ai_local, "llm_json", no_llm)
-    # An adverse PRIVATE recommendation must not influence the receipt result or email.
+    # A stored main-assessment BLOCK neither restricts Water nor leaks into the receipt.
     with SessionLocal() as db:
         material = db.query(models.Material).filter_by(case_id=cid).one()
         material.screen_result = "BLOCK"; material.screen_status = "PRIVATE_HALAL_CONCLUSION"
@@ -2181,7 +2182,7 @@ def test_intake_ok_notice_is_receipt_only_and_uses_signup_email(client, actors, 
     record = events(cid, "pe.intake_notice")[-1]
     assert record["to"] == "joined@example.test" and record["lang"] == lang
     assert len(record["content_hash"]) == 64 and record["ok"] is True
-    assert events(cid, "pe.draft")[0]["recommendation"] == "reject"
+    assert events(cid, "pe.draft")[0]["recommendation"] == "ready"
     with SessionLocal() as db:
         assert before == {d.document_id: d.fields for d in pe._documents(db, cid)}
 
@@ -2914,7 +2915,8 @@ def test_real_attachment_upload_is_stable_before_submit_only_in_edition(client, 
     issues = [r for r in draft["grounds"] if r.get("document_id") == did]
     assert [r["code"] for r in issues] == (["UNSUPPORTED_FORMAT"] if status == "unsupported" else [])
     for section in ("documents", "process"):
-        assert draft["sections"][section]["verdict"] == ("supplement" if status == "unsupported" else "ready")
+        assert draft["sections"][section]["verdict"] == "ready"
+        assert draft["sections"][section]["review_required"] is (status == "unsupported")
     with SessionLocal() as db:
         m._verify_doc(db, db.get(models.DocumentAsset, did), db.get(models.CaseApplication, cid))
         db.commit()
@@ -2965,7 +2967,8 @@ def test_zip_attachments_do_not_change_submitted_revision_in_verify_worker(clien
     data = public_intake(client, actors, cid, who="reviewer")
     assert not data["draft_outdated"]
     for section in ("documents", "process"):
-        assert data["draft"]["sections"][section]["verdict"] == ("ready" if ext == "mp4" else "supplement")
+        assert data["draft"]["sections"][section]["verdict"] == "ready"
+        assert data["draft"]["sections"][section]["review_required"] is (ext != "mp4")
 
 
 @pytest.mark.parametrize("agency", ["", "   \n\t", "  기관  "])

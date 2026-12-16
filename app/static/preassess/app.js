@@ -204,7 +204,7 @@
     section.append(el('p', t('qc_recent')));
     const wrap = el('div', null, 'qc-table-scroll'), table = el('table');
     const head = el('thead'), headings = el('tr');
-    for (const key of ['qc_company', 'qc_product', 'qc_category', 'qc_tier_none', 'qc_tier_source_documents',
+    for (const key of ['qc_company', 'qc_product', 'qc_category', 'qc_judgment', 'qc_tier_none', 'qc_tier_source_documents',
       'qc_tier_certificate', 'qc_requested_at']) {
       const th = el('th', t(key)); th.scope = 'col'; headings.append(th);
     }
@@ -212,7 +212,8 @@
     const body = el('tbody');
     for (const request of state.quickChecks.items) {
       const row = el('tr');
-      for (const value of [request.company, request.product, qcCategory(request), request.counts.none,
+      for (const value of [request.company, request.product, qcCategory(request),
+        request.recommendation_key ? t(request.recommendation_key) : '—', request.counts.none,
         request.counts.source_documents, request.counts.certificate, PE.formatDate(request.created_at, state.config.timezone)]) {
         row.append(el('td', value));
       }
@@ -301,13 +302,15 @@
     if (!saved) {parent.hidden = true; return;}
     parent.hidden = false;
     parent.append(el('span', t('qc_step_3'), 'st'), el('h2', t('qc_result_title')));
+    if (saved.result.recommendation_key) parent.append(el('h3', t(saved.result.recommendation_key)));
+    parent.append(el('p', t('preassessment_evidence_hint'), 'hint'));
     const counts = el('div', null, 'qc-counts');
     for (const key of ['total', 'none', 'source_documents', 'certificate']) {
       counts.append(el('p', qcText('qc_count_' + key, {count: saved.result.counts[key]}), 'qc-count ' + key));
     }
     parent.append(counts);
     const wrap = el('div', null, 'qc-table-scroll'), table = el('table'), head = el('thead'), headings = el('tr');
-    for (const key of ['qc_input_name', 'qc_judgment', 'intake_mail_required', 'qc_basis']) {
+    for (const key of ['qc_input_name', 'qc_judgment', 'material_evidence_tier', 'intake_mail_required', 'qc_basis']) {
       const th = el('th', t(key)); th.scope = 'col'; headings.append(th);
     }
     head.append(headings); table.append(head);
@@ -316,7 +319,9 @@
       if (!results?.length) return;
       const list = el('ul');
       for (const result of results) {
-        const item = el('li', result.input_name + ': ' + t('qc_tier_' + result.tier) + ' — ' +
+        const item = el('li', result.input_name + ': ' +
+          (result.preassessment_verdict ? t('preassessment_' + result.preassessment_verdict) + ' · ' : '') +
+          t('qc_tier_' + result.tier) + ' — ' +
           result.basis.map(basis => qcText(basis.key, basis)).join(' / '));
         appendSubResults(item, result.sub_results); list.append(item);
       }
@@ -324,9 +329,10 @@
     }
     for (const item of saved.result.rows) {
       const row = el('tr'), judgment = el('td'), basis = el('td', item.basis.map(basis => qcText(basis.key, basis)).join(' / '));
-      judgment.append(el('span', t('qc_tier_' + item.tier), 'qc-badge ' + item.tier));
+      judgment.append(el('span', item.preassessment_verdict ? t('preassessment_' + item.preassessment_verdict) : '—'));
+      const tier = el('td'); tier.append(el('span', t('qc_tier_' + item.tier), 'qc-badge ' + item.tier));
       appendSubResults(basis, item.sub_results);
-      row.append(el('td', item.input_name), judgment, el('td', t(item.document_key)), basis);
+      row.append(el('td', item.input_name), judgment, tier, el('td', t(item.document_key)), basis);
       body.append(row);
     }
     table.append(body); wrap.append(table); parent.append(wrap, el('h2', t('qc_request_summary')));
@@ -517,7 +523,7 @@
       company.append(link, el('small', (c.applicant_accounts || []).join(', '), 'account-id'));
       if (c.duplicate_cases?.length) company.append(el('span', t('duplicate_warning'), 'badge supplement'));
       const status = el('td'); status.append(badge(c.status));
-      row.append(company, el('td', c.nib || '—'), status, el('td', t(c.recommendation || 'no_draft')),
+      row.append(company, el('td', c.nib || '—'), status, el('td', t(c.recommendation_key || c.recommendation || 'no_draft')),
         el('td', c.missing_required_count ?? '—'), el('td', c.applicant_action_count ?? '—'),
         el('td', c.priority_count ?? '—'), el('td', t('reviewer_report_' + (c.reviewer_report?.status || 'none'))),
         el('td', PE.formatDate(c.updated_at || c.created_at, state.config.timezone)));
@@ -1057,7 +1063,7 @@
   function reviewerView(parent) {
     const c = state.selected, draft = c.draft, card = el('section', null, 'card');
     card.append(el('span', t('ai_draft'), 'badge ai'), el('p', t('draft_hint'), 'muted'),
-      el('h2', t('recommendation') + ' · ' + t(draft.recommendation)));
+      el('h2', t('recommendation') + ' · ' + t(draft.recommendation_key || draft.recommendation)));
     const report = c.reviewer_report;
     const mailStatus = el('div', null, 'reviewer-mail');
     mailStatus.append(el('strong', t('reviewer_report')), el('p', t('reviewer_report_' + (report?.status || 'none'))));
@@ -1091,7 +1097,8 @@
           if (group.key) part.append(el('h3', t('material_group_' + group.key) + ' · ' + group.rows.length));
           const materials = el('ul'); materials.className = 'material-judgments';
           for (const material of group.rows) {
-            const status = material.status ? t('material_status_' + material.status)
+            const status = material.preassessment_verdict ? t('preassessment_' + material.preassessment_verdict)
+              : material.status ? t('material_status_' + material.status)
               : (material.needs_confirmation ? t('needs_confirmation') : 'PASS');
             const row = el('li', (material.name || material.value) + ' · ' + status);
             if (material.evidence_tier) row.append(el('span', t('material_evidence_' + material.evidence_tier), 'badge'));

@@ -93,7 +93,8 @@ _HIGH1_LATIN = (
     "pancetta|chorizo|blood|darah|carrion|bangkai|human|placenta|khamr|wine|beer|rum|"
     "rhum|mirin|ang ciu|sake|champagne|tuak|brem|vodka|whisky|whiskey|brandy|liquor"
 ).split("|")
-_HIGH1_KOREAN = "돼지|돈육|돈지|라드|맛술|미림|청주|주정|베이컨|포크|돈까스|돈가스".split("|")
+_HIGH1_KOREAN = ("돼지|돈육|돈지|돈피|돈골|삼겹살|라드|맛술|미림|청주|주정|베이컨|포크|돈까스|돈가스|"
+                 "와인|맥주|소주|위스키|브랜디|막걸리|사케").split("|")
 _HIGH2_WORDS = (
     "animal|hewani|beef|bovine|cow|chicken|poultry|meat|fat|gelatin|collagen|rennet|tallow|bone|skin"
 ).split("|")
@@ -149,7 +150,7 @@ def _norm_key(s, one="i"):
 def _negation_pattern():
     """별칭에 인접한 부정만 읽는다. 병렬 목록도 접속어 바로 뒤의 별칭까지만."""
     targets = set(_HIGH1_LATIN + _HIGH1_KOREAN + _HIGH2_WORDS + _HIGH2_KOREAN)
-    targets.update(("동물성", "동물", "ethanol", "에탄올"))
+    targets.update(("동물성", "동물", "ethanol", "에탄올", "alcoholic"))
     for alias, it in {**_CACHE["by_alias"], **_CACHE["by_e"]}.items():
         if it.default_status == "haram" or it.severity == "high":
             key = _norm_key(alias)
@@ -166,13 +167,20 @@ def _negation_pattern():
     prefix = (r"free[\s-]*from[\s-]+|without\s+|no\s+(?:added\s+)?|"
               r"(?:does\s+not|do\s+not|(?:is\s+|are\s+)?not)\s+contain(?:ing)?\s+|contains?\s+no\s+|"
               r"bebas\s+(?:dari\s+)?|tanpa\s+|tidak\s+mengandung\s+")
-    suffix = (r"[\s-]*free(?!\w)|"
+    suffix = (r"[\s-]*(?:free|프리)(?!\w)|"
               r"\s+(?:(?:is|are)\s+)?(?:not\s+(?:present|contained|included)|absent)(?!\w)|"
               r"(?:[이가은는을를])?\s*(?:유래\s*)?(?:성분\s*)?(?:전혀\s*)?(?:무첨가|불포함|미함유|"
               r"(?:함유하|포함하|들어\s*있)지\s*않(?:는다|음|는|다)|"
               r"없(?:지\s*않(?:은|다|음)|다는|음|는|다))(?!\w)")
+    beverages = sorted({alias for alias, item in _CACHE["by_alias"].items()
+                        if item.ingredient_uid == "ing.ethanol_beverage"}, key=lambda s: (-len(s), s))
+    nonalcohol_beverage = (
+        r"(?:non[\s-]*alcoholic|alcohol[\s-]*free|무\s*알(?:코올|콜)|알(?:코올|콜)\s*프리)"
+        r"\s*(?P<beverage>" + "|".join(re.escape(alias) for alias in beverages) + r")(?!\w)"
+        if beverages else r"(?!)")
     return re.compile(
-        r"(?<!\w)(?:(?P<narrow>non[\s-]*|[무無비][\s-]*)(?P<narrow_risk>" + short + r")(?!\w)|"
+        r"(?<!\w)(?:(?P<nonalcohol_beverage>" + nonalcohol_beverage + r")|"
+        r"(?P<narrow>non[\s-]*|[무無비][\s-]*)(?P<narrow_risk>" + short + r")(?!\w)|"
         r"(?P<prefix>" + prefix + r")(?P<risks>" + listed + r")|"
         r"(?P<suffix_risk>" + long + r")(?P<suffix>" + suffix + r"))")
 
@@ -191,6 +199,8 @@ def _without_negated_risks(key):
         # not free from / not pork-free / tidak bebas 는 함유 쪽으로 남긴다.
         # 바로 앞의 부정만 확인하므로 다른 구의 not은 영향을 주지 않는다.
         if _double_negation(key, match):
+            if match.group("nonalcohol_beverage"):
+                return match.group("beverage")
             return (match.group("narrow_risk") or match.group("risks")
                     or match.group("suffix_risk"))
         return " "
@@ -225,18 +235,24 @@ def risk_evidence(text, uid):
     aliases = [(alias, it) for alias, it in _CACHE["by_alias"].items() if it.ingredient_uid == uid]
     out = []
     for sentence in re.split(r"(?<=[.!?])\s+|\n", text or ""):
-        # Most MSDS lines contain no alias for this concept. Avoid constructing
-        # every normalized/negated variant for those unrelated lines.
         contextual = sentence
         for phrase, _ in _CONTEXT_PHRASES:
             contextual = phrase.sub(lambda m: ' ' * len(m[0]), contextual)
-        key = _norm_key(contextual)
-        if not any(alias in key for alias, _ in aliases):
-            continue
-        keys = _name_keys(contextual)
-        if any(_contains_alias(key, alias, it) for alias, it in aliases for key in keys):
+        # Use the detector's spelling restoration and chemical disambiguation
+        # here too: a raw substring prefilter loses L a r d / P.O.R.K evidence.
+        keys = _name_keys(contextual, ethanol_aliases=uid == "ing.ethanol")
+        alcohol_keys = keys if uid == "ing.ethanol" else None
+        for alias, it in aliases:
+            if not any(_contains_alias(key, alias, it) for key in keys):
+                continue
+            if _generic_alcohol_alias(alias, it):
+                if alcohol_keys is None:
+                    alcohol_keys = _name_keys(contextual, ethanol_aliases=True)
+                if not any(_contains_alias(key, alias, it) for key in alcohol_keys):
+                    continue
             if sentence.strip() and sentence.strip() not in out:
                 out.append(sentence.strip())
+            break
     return out
 
 
@@ -248,37 +264,81 @@ def _punctuation_key(key):
 _NONRISK_HOMONYMS = re.compile(
     r"\bindigo\s+carmine\b|인디고\s*카민|돼지(?:감자|호박)|(?:코|글루)카민|우지\s*녹차|"
     r"그라햄|그래햄|햄프|소시지나무|아포크린|포크\s*레인|포크베리|포크위드|리포크림|"
-    r"비프로폴리스|비프로스트|비프리|치킨무(?=$|[\s,;()/]|절임|피클|즙|국|우|액|채)", re.I)
+    r"비프로폴리스|비프로스트|비프리|치킨무(?=$|[\s,;()/]|절임|피클|즙|국|우|액|채)|"
+    r"(?:와인|맥주|주정|막걸리|청주)(?=\s*식초)|맥주(?=\s*(?:건조\s*)?효모)|"
+    r"\b(?:wine|beer|spirit)(?=[\s-]+vinegars?\b)|"
+    r"\b(?:beer|brewer'?s?)(?=[\s-]+(?:dried[\s-]+)?yeasts?\b)", re.I)
+_NON_PORK_HAM = re.compile(r"\b((?:chicken|turkey|beef|bovine|duck|poultry|mutton|lamb)\s+)ham\b", re.I)
 _NON_ETHANOL_PREFIX = (
-    r"cetyl|stearyl|cetearyl|lauryl|myristyl|behenyl|oleyl|isostearyl|benzyl|phenethyl|"
-    r"isopropyl|polyvinyl|c\d+(?:-\d+)?")
+    r"benzyl|benzil|벤질|cetyl|setil|세틸|stearyl|stearil|스테아릴|"
+    r"cetearyl|setearil|세테아릴|lauryl|lauril|라우릴|myristyl|miristil|미리스틸|"
+    r"behenyl|behenil|베헤닐|oleyl|oleil|올레일|isostearyl|isostearil|이소스테아릴|"
+    r"phenethyl|phenyl\s+ethyl|fenil\s+etil|fenetil|페네틸|"
+    r"isopropyl|isopropil|이소프로필|polyvinyl|polivinil|폴리비닐|"
+    r"fatty")  # Explicit non-ethanol name in intake's former chemical mask.
+# Exact additional chemical names from app/data/kepkaban301.json, section f.
+# Keep the complete registered names (including salts/derivatives), not arbitrary
+# modifiers or carbon-number families. Tests verify every name against the table.
+_REGISTERED_NON_ETHANOL_NAMES = (
+    "Nicotinyl Alcohol Tartrate",                 # 241
+    "4-Methoxybenzyl Alcohol",                   # 450
+    "4-Methylbenzyl Alcohol",                    # 502
+    "Patchouli Alcohol",                        # 1083
+    "Beta.-Caryophyllene Alcohol",               # 1180
+    "2-Cyclohexylethyl Alcohol",                 # 1226
+    "Alcohols, C6-10, Ethoxylated Propoxylated",   # 1234
+    "Alcohols, C8-10-Iso-, C9-Rich",              # 1235
+    "Dihydro Cuminyl Alcohol",                   # 1244
+    "Isodecyl Alcohol",                         # 1249
+    "P-Hydroxybenzyl Alcohol",                   # 1474
+    "Furfuryl Alcohol",                         # 1497
+    "Cinnamyl Alcohol",                         # 1505
+    "4-Isopropylbenzyl Alcohol",                 # 1509
+    "Anisyl Alcohol",                           # 1510
+    "Allyl Alcohol",                            # 1535
+    "Isobutyl Alcohol",                         # 2611
+    "Normal Buthyl Alcohol",                    # 2695 (table spelling)
+    "2,4-Dichlorobenzyl Alcohol",                # 2937
+    "Dichlorobenzyl Alcohol",                    # 2937, name_en
+    "Arachidyl Alcohol",                        # 3417
+    "C9-15 Fluoroalcohol Phosphate",             # 3427
+)
+# A registered '<chemical> Alcohol' also owns '(Alcohol)' and translated
+# alcohol suffixes. Derive the chemical prefix only from these explicit rows.
+_NON_ETHANOL_PREFIX += "|" + "|".join(
+    re.escape(prefix).replace(r"\ ", r"\s+") for prefix in sorted(
+        {_norm_key(name.removesuffix(" Alcohol"), one)
+         for name in _REGISTERED_NON_ETHANOL_NAMES if name.endswith(" Alcohol") for one in ("i", "l")},
+        key=lambda prefix: (-len(prefix), prefix)))
+_REGISTERED_NON_ETHANOL_PATTERN = "|".join(
+    re.escape(name).replace(r"\ ", r"\s+") for name in sorted(
+        {_norm_key(name, one) for name in _REGISTERED_NON_ETHANOL_NAMES for one in ("i", "l")},
+        key=lambda name: (-len(name), name)))
+_ALCOHOL_LABEL = r"(?:alcohols?|alkohol|알코올|알콜)"
+# Numeric suffixes survive punctuation normalization even when '%' is removed.
+_ALCOHOL_END = r"(?=[가-힣\d]|(?!\w))"
+# Shared certificate guidance consumes this only after chemical masking.
+_KOREAN_ETHANOL = re.compile(r"에탄올(?!아민)|알(?:코올|콜)")
 _NON_ETHANOL_ALCOHOLS = re.compile(
-    r"\b(?:" + _NON_ETHANOL_PREFIX + r")\s*(?:\(\s*)?alcohol\b\s*\)?|"
-    r"\balcohol\s*,\s*(?:" + _NON_ETHANOL_PREFIX + r")\b|"
-    r"\b(?:phenoxy|butoxy|amino)-?ethanol\b|\b(?:mono|di|tri)?ethanolamine\b", re.I)
-_ETHANOL_MODIFIER = re.compile(
-    r"(?:ethyl|denat(?:ured)?\.?|sd|grain|absolute|anhydrous|fermented|"
-    r"에틸|(?:특수)?변성|무수|발효|곡물|식용|주정|\d+(?:\.\d+)?\s*%)", re.I)
-_MODIFIED_ALCOHOL = re.compile(
-    r"(?<!\w)(?P<modifier>[\w.-]+(?:\s*%)?)\s*(?:\(\s*)?"
-    r"(?P<alcohol>alcohol\b|알(?:코올|콜)(?!\w))", re.I)
-_KOREAN_ETHANOL = re.compile(
-    r"(?<![\w-])(?:(?:무수|발효|식물성?|바이오|합성|곡물|식용|사탕수수|주정)\s*)?에탄올(?!아민)|"
-    r"(?<!\w)(?:에틸|변성|특수\s*변성|무수|발효|곡물|식용|주정|\d+(?:\.\d+)?\s*%)\s*알(?:코올|콜)(?!\w)")
+    r"(?<![\w.-])(?:" + _REGISTERED_NON_ETHANOL_PATTERN + r")" + _ALCOHOL_END + r"|"
+    r"(?<![\w.-])(?:" + _NON_ETHANOL_PREFIX + r")[\s-]*"
+    r"(?:\(\s*" + _ALCOHOL_LABEL + r"\s*\)|" + _ALCOHOL_LABEL + _ALCOHOL_END + r")|"
+    r"(?<![\w.-])" + _ALCOHOL_LABEL + r"\s*,\s*(?:" + _NON_ETHANOL_PREFIX + r")(?!\w)|"
+    # Existing code's named ethanol derivatives; Korean spellings are retained.
+    r"\b(?:phenoxy|butoxy|amino)-?ethanol\b|\b(?:mono|di|tri)?ethanolamine\b|"
+    r"(?:페녹시|부톡시|아미노)에탄올|(?:모노|디|트리)?에탄올아민", re.I)
+
+
+def _generic_alcohol_alias(alias, item):
+    # Disambiguate generic labels only; directly registered chemical names and
+    # their identities must retain their own ontology decision.
+    return item.ingredient_uid == "ing.ethanol" or (
+        item.ingredient_uid == "ing.ethanol_beverage" and alias == "alkohol")
 
 
 def _without_non_ethanol_alcohols(key):
-    key = _NON_ETHANOL_ALCOHOLS.sub(" ", key)
-
-    def replace(match):
-        if _ETHANOL_MODIFIER.fullmatch(match["modifier"].rstrip("-")):
-            return match[0]
-        # Mask only the alcohol suffix: animal/tallow/wine and other independent
-        # risks in the modifier must still reach their own screening rules.
-        start = match.start("alcohol") - match.start()
-        return match[0][:start] + " " * len(match["alcohol"])
-
-    return _MODIFIED_ALCOHOL.sub(replace, key)
+    """Mask only explicitly named non-ethanol chemicals; unknown modifiers remain."""
+    return _NON_ETHANOL_ALCOHOLS.sub(" ", key)
 
 
 def _name_keys(name, *, ethanol_aliases=False):
@@ -292,14 +352,15 @@ def _name_keys(name, *, ethanol_aliases=False):
                                          or word in _CACHE["by_alias"]) else match.group()
     spelled = _SPELLED_WORD_RE.sub(restore, folded)
     for text in {folded, spelled}:
-        for one in ("i", "l"):
-            key = _norm_key(text, one)
+        # Most inputs have identical spelling/punctuation variants; mask each only once.
+        for key in {_norm_key(text, one) for one in ("i", "l")}:
             # 구두점 제거로 L.A.R.D-free가 lardfree가 된 뒤에도 부정을 먼저 해석한다.
-            for variant in (key, _punctuation_key(key)):
+            for variant in {key, _punctuation_key(key)}:
                 variant = _NONRISK_HOMONYMS.sub(" ", _without_negated_risks(variant))
+                variant = _NON_PORK_HAM.sub(lambda m: m[1] + "   ", variant)
                 if ethanol_aliases:
                     # Disambiguate before splitting parentheses so a modifier
-                    # in 'Fatty (Alcohol)' is not lost in the standalone part.
+                    # in 'Benzyl (Alcohol)' is not lost in the standalone part.
                     variant = _without_non_ethanol_alcohols(variant)
                 # 괄호 안팎을 개별 후보로 유지해야 '안전 성분(위험 성분)'도 놓치지 않는다.
                 for part in [variant, *re.split(r"[()\[\]{}]", variant)]:
@@ -309,10 +370,12 @@ def _name_keys(name, *, ethanol_aliases=False):
 
 
 def _contains_alias(key, alias, it):
-    if alias == "에탄올" and it.ingredient_uid == "ing.ethanol":
-        return _KOREAN_ETHANOL.search(key) is not None
     if alias not in key:
         return False  # 전체 원문 검사에서도 없는 별칭마다 경계 정규식을 돌리지 않는다.
+    if alias in ("에탄올", "알코올", "알콜") and it.ingredient_uid == "ing.ethanol":
+        # The whitelist is applied to generic aliases by the callers. All other
+        # Korean compounds remain risks, regardless of prefix/suffix or digits.
+        return True
     # 한국어 위험 어간은 복합어·함량 숫자에 붙어도 놓치지 않는다.
     # 오탐은 _name_keys의 명시적 동음이의어 목록으로만 제외한다.
     if alias in _KOREAN_RISK_STEMS:
@@ -351,10 +414,16 @@ def _match(name, e_number, *, kma_name_only=True):
     def non_ethanol_alias(alias, it):
         # Only disambiguate the generic ethanol aliases. Exact ontology entries,
         # E numbers and additional source/note context retain their precedence.
-        return (kma_name_only and alias in {"alcohol", "ethanol", "ethyl alcohol", "에탄올", "에틸알코올"}
-                and it.ingredient_uid == "ing.ethanol" and it.default_status == "mushbooh"
-                and ((specific_kma_name and specific_kma_name != _kma_key(alias))
-                     or not any(_contains_alias(part, alias, it) for part in ethanol_keys)))
+        if not _generic_alcohol_alias(alias, it):
+            return False
+        masked = not any(_contains_alias(part, alias, it) for part in ethanol_keys)
+        # Chemical disambiguation of the Indonesian generic beverage alias is
+        # independent of KMA name-only exemptions. Extra context must still keep
+        # the existing ethanol/mushbooh evidence requirement for Benzyl Alcohol.
+        if alias == "alkohol" and masked:
+            return True
+        return (kma_name_only and (it.default_status == "mushbooh" or alias == "alkohol")
+                and ((specific_kma_name and specific_kma_name != _kma_key(alias)) or masked))
     # KMA와 동일한 정규화로 원래 사전 이름/별칭을 조회한다. _norm_key의
     # 숫자 치환을 거치지 않는다. 동일 CAS를 공유하는 모든 행의 이름과 CAS를 대조하며,
     # 이름 색인에서 제외된 OCR 문자열도 사전 충돌 조회에서는 빠뜨리지 않는다.
@@ -390,7 +459,7 @@ def _match(name, e_number, *, kma_name_only=True):
         for alias, it in _CACHE["by_alias"].items():
             if non_ethanol_alias(alias, it):
                 continue
-            if (len(alias) >= 4 or it.default_status == "haram" or alias == "에탄올"
+            if (len(alias) >= 4 or it.default_status == "haram" or it.ingredient_uid == "ing.ethanol"
                     or alias in _KOREAN_RISK_STEMS) and _contains_alias(key, alias, it):
                 cands.append((*_item_rank(it), 2, -len(alias), it))
     if cands:
@@ -515,10 +584,17 @@ def scan_text(text):
     다중어 별칭(citric acid)은 substring, 짧은 별칭(향료/물)은 토큰 경계로 매칭.
     반환: [(ingredient_uid, item)]."""
     keys = _name_keys(text)
+    ethanol_keys = None
     hits = {}
     for alias, it in _CACHE["by_alias"].items():
-        if any(_contains_alias(key, alias, it) for key in keys):
-            hits.setdefault(it.ingredient_uid, it)
+        if not any(_contains_alias(key, alias, it) for key in keys):
+            continue
+        if _generic_alcohol_alias(alias, it):
+            if ethanol_keys is None:
+                ethanol_keys = _name_keys(text, ethanol_aliases=True)
+            if not any(_contains_alias(key, alias, it) for key in ethanol_keys):
+                continue
+        hits.setdefault(it.ingredient_uid, it)
     for enum in extract_e_numbers(_without_negated_risks(_norm_key(text))):
         it = _CACHE["by_e"].get(enum)
         if it:

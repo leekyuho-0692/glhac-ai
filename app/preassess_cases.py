@@ -51,7 +51,7 @@ def receipt_actions(check):
 
 
 def priority_rows(draft):
-    codes = {"HALAL_MEASUREMENT_SUSPECTED_FAIL", "MATERIAL_BLOCKED", "OWNERSHIP_MISMATCH",
+    codes = {"PREASSESSMENT_RESTRICTED", "HALAL_MEASUREMENT_SUSPECTED_FAIL", "MATERIAL_BLOCKED", "OWNERSHIP_MISMATCH",
              "CERT_EXPIRED", "CERT_NOT_VALID", "CERT_INVALID", "UNRECOGNIZED_DOCUMENT",
              "UNSUPPORTED_FORMAT", "EMPTY_TEXT", "OCR_ERROR", "PARSE_ERROR", "ANALYSIS_FAILED"}
     rows = [g for g in draft.get("grounds", []) if g.get("code") in codes or
@@ -73,7 +73,8 @@ def priority_rows(draft):
 
 def draft_summary(draft):
     check = next(iter(draft.get("intake_checks", {}).values()), {})
-    return {"recommendation": draft.get("recommendation"), "missing_required_count": len(check.get("missing", [])),
+    return {"recommendation": draft.get("recommendation"), "recommendation_key": draft.get("recommendation_key"),
+            "missing_required_count": len(check.get("missing", [])),
             "applicant_action_count": len(receipt_actions(check)), "priority_count": len(priority_rows(draft))}
 
 

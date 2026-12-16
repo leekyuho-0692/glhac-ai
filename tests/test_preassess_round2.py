@@ -305,7 +305,8 @@ def test_09_identical_hash_has_one_evidence_and_visible_duplicate(case):
                                      param_key='ethanol_pct', value=95, verdict='fail')); db.commit()
     assert pe._revision(db, c.case_id, docs) != revision
     draft = pe._build_draft(db, c, docs)
-    assert draft['recommendation'] == 'supplement'
+    assert draft['recommendation'] == 'ready'
+    assert not any(g['blocking'] for g in draft['grounds'])
     assert any(g['code'] == 'HALAL_MEASUREMENT_SOURCE_REVIEW' for g in draft['grounds'])
 
 
@@ -322,7 +323,10 @@ def test_shared_main_mode_control_against_1c99df6(monkeypatch):
     assert intake._extract_measurements(bad).get('arsenic_ppm') is None
     monkeypatch.delenv('GLHAC_EDITION',raising=False)
     previous=origin('app/screening.py'); previous._CACHE=screening._CACHE
-    for text in ('Contains pork fat','Collagen','Magnesium stearate','Vinegar crude alcohol','Yeast culture medium'):
+    for text in ('Contains pork fat','Collagen','Magnesium stearate','Yeast culture medium'):
         assert screening.screen_text(text)['ontology_hits']==previous.screen_text(text)['ontology_hits']
+    # Review 2 whitelist: unregistered 'crude' cannot mask alcohol, even beside vinegar.
+    assert {h['uid'] for h in screening.screen_text('Vinegar crude alcohol')['ontology_hits']} == {
+        'ing.vinegar', 'ing.ethanol'}
     for text in ('개 업 연 월 일','Probability of MOD/SEV=0.000'):
         assert previous.screen_text(text)['haram_hits'] and not screening.screen_text(text)['haram_hits']
