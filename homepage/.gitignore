@@ -1,0 +1,5 @@
+# Keep only the generated public page data; other data remains ignored.
+!/data/
+/data/*
+!/data/cakupan.json
+!/data/prosedur.json

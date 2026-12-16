@@ -813,6 +813,14 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
     button.setAttribute('aria-expanded','false');
   }
   function sync(){
+    // 번들의 실제 앵커로 식별한다. 본문 섹션 링크는 기존 동작을 유지한다.
+    document.querySelectorAll('header a[href="#process"], header a[href="#services"], header a[data-certification-page]').forEach(function(link){
+      var href = link.getAttribute('href');
+      var page = href === '#process' ? 'prosedur' : href === '#services' ? 'cakupan' : link.getAttribute('data-certification-page');
+      if(page !== 'prosedur' && page !== 'cakupan') return;
+      setAttribute(link,'data-certification-page',page);
+      setAttribute(link,'href','./' + page + '/');
+    });
     var menus = document.querySelectorAll('header .menu, header nav');
     menus.forEach(function(menu,index){
       var board = boardLink(menu);
@@ -867,7 +875,7 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
   sync();
   var root = document.getElementById('root');
   if(root && window.MutationObserver){
-    new MutationObserver(schedule).observe(root,{childList:true,subtree:true,attributes:true,attributeFilter:['class','aria-pressed']});
+    new MutationObserver(schedule).observe(root,{childList:true,subtree:true,attributes:true,attributeFilter:['class','aria-pressed','href']});
     new MutationObserver(schedule).observe(document.documentElement,{attributes:true,attributeFilter:['lang']});
   }
   document.addEventListener('click',function(e){

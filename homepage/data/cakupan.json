@@ -1,0 +1,234 @@
+{
+  "items": [
+    {
+      "order": 1,
+      "group": {
+        "id": "Produk",
+        "ko": "제품"
+      },
+      "name": {
+        "id": "Pangan",
+        "ko": "식품",
+        "en": "Food"
+      },
+      "description": {
+        "id": "Produk pangan olahan seperti mi instan, makanan siap saji, makanan ringan, saus dan bumbu, produk kalengan, serta bahan pangan.",
+        "ko": "라면, 즉석식품, 스낵, 소스·양념, 통조림 등 가공식품과 식품 원료"
+      },
+      "standard": "Kepkaban 57/2021 · 20/2023",
+      "status": "ok",
+      "badge": {
+        "id": "Tersedia",
+        "ko": "인증 가능",
+        "en": "Available"
+      }
+    },
+    {
+      "order": 2,
+      "group": {
+        "id": "Produk",
+        "ko": "제품"
+      },
+      "name": {
+        "id": "Minuman",
+        "ko": "음료",
+        "en": "Beverages"
+      },
+      "description": {
+        "id": "Minuman olahan seperti teh, kopi, jus, sirup, minuman berbasis susu, dan minuman fungsional.",
+        "ko": "차, 커피, 주스, 시럽, 유음료, 기능성 음료 등"
+      },
+      "standard": "Kepkaban 57/2021 · 20/2023",
+      "status": "wip",
+      "badge": {
+        "id": "Dalam proses perluasan",
+        "ko": "인정 확대 추진 중",
+        "en": "Accreditation in progress"
+      }
+    },
+    {
+      "order": 3,
+      "group": {
+        "id": "Produk",
+        "ko": "제품"
+      },
+      "name": {
+        "id": "Obat",
+        "ko": "의약품",
+        "en": "Pharmaceuticals"
+      },
+      "description": {
+        "id": "Obat, produk biologi, dan bahan baku obat.",
+        "ko": "의약품, 생물의약품, 의약품 원료"
+      },
+      "standard": "Perpres 6/2023",
+      "status": "wip",
+      "badge": {
+        "id": "Dalam proses perluasan",
+        "ko": "인정 확대 추진 중",
+        "en": "Accreditation in progress"
+      }
+    },
+    {
+      "order": 4,
+      "group": {
+        "id": "Produk",
+        "ko": "제품"
+      },
+      "name": {
+        "id": "Kosmetik",
+        "ko": "화장품",
+        "en": "Cosmetics"
+      },
+      "description": {
+        "id": "Produk perawatan kulit, tata rias, perawatan rambut dan tubuh, serta produk perawatan pribadi lainnya.",
+        "ko": "스킨케어, 메이크업, 헤어·바디케어 등 퍼스널케어 제품"
+      },
+      "standard": "Kepkaban 370/2026",
+      "status": "ok",
+      "badge": {
+        "id": "Tersedia",
+        "ko": "인증 가능",
+        "en": "Available"
+      }
+    },
+    {
+      "order": 5,
+      "group": {
+        "id": "Produk",
+        "ko": "제품"
+      },
+      "name": {
+        "id": "Produk Kimiawi",
+        "ko": "화학제품",
+        "en": "Chemical Products"
+      },
+      "description": {
+        "id": "Bahan dan produk kimia untuk industri pangan, kosmetik, dan barang gunaan, seperti gliserin, surfaktan, pelarut, dan bahan penolong.",
+        "ko": "글리세린, 계면활성제, 용제, 공정보조제 등 식품·화장품·생활용품 산업용 화학 원료와 제품"
+      },
+      "standard": "Kepkaban 381/2026",
+      "status": "wip",
+      "badge": {
+        "id": "Dalam proses perluasan",
+        "ko": "인정 확대 추진 중",
+        "en": "Accreditation in progress"
+      }
+    },
+    {
+      "order": 6,
+      "group": {
+        "id": "Produk",
+        "ko": "제품"
+      },
+      "name": {
+        "id": "Barang Gunaan",
+        "ko": "생활용품",
+        "en": "Consumer Goods"
+      },
+      "description": {
+        "id": "Barang yang dipakai sehari-hari, seperti wadah dan peralatan makan, bahan kemasan, produk kebersihan, dan tekstil.",
+        "ko": "식기·용기, 포장재, 세정·위생용품, 섬유 등 일상에서 쓰는 제품"
+      },
+      "standard": "Kepkaban 374/2026",
+      "status": "ok",
+      "badge": {
+        "id": "Tersedia",
+        "ko": "인증 가능",
+        "en": "Available"
+      }
+    },
+    {
+      "order": 7,
+      "group": {
+        "id": "Jasa",
+        "ko": "서비스"
+      },
+      "name": {
+        "id": "Jasa Pengolahan",
+        "ko": "가공 서비스",
+        "en": "Processing Services"
+      },
+      "description": {
+        "id": "Jasa produksi dan pengolahan berdasarkan kontrak (maklon/OEM) untuk produk milik pihak lain.",
+        "ko": "타사 제품을 위탁받아 생산·가공하는 서비스(OEM·위탁생산)"
+      },
+      "standard": "Kepkaban 382/2026",
+      "status": "wip",
+      "badge": {
+        "id": "Dalam proses perluasan",
+        "ko": "인정 확대 추진 중",
+        "en": "Accreditation in progress"
+      }
+    },
+    {
+      "order": 8,
+      "group": {
+        "id": "Jasa",
+        "ko": "서비스"
+      },
+      "name": {
+        "id": "Jasa Pengemasan",
+        "ko": "포장 서비스",
+        "en": "Packaging Services"
+      },
+      "description": {
+        "id": "Jasa pengemasan dan pengemasan ulang produk, termasuk pengisian dan pelabelan.",
+        "ko": "제품 포장·재포장, 충전, 라벨 부착 서비스"
+      },
+      "standard": "Kepkaban 406/2026",
+      "status": "wip",
+      "badge": {
+        "id": "Dalam proses perluasan",
+        "ko": "인정 확대 추진 중",
+        "en": "Accreditation in progress"
+      }
+    },
+    {
+      "order": 9,
+      "group": {
+        "id": "Jasa",
+        "ko": "서비스"
+      },
+      "name": {
+        "id": "Jasa Penyimpanan",
+        "ko": "보관(창고) 서비스",
+        "en": "Warehousing Services"
+      },
+      "description": {
+        "id": "Jasa pergudangan suhu ruang, dingin, dan beku dengan pemisahan produk halal dan nonhalal serta pencegahan kontaminasi silang.",
+        "ko": "상온·냉장·냉동 창고 보관. 할랄·비할랄 분리 보관과 교차오염 방지"
+      },
+      "standard": "Kepkaban 406/2026",
+      "status": "ok",
+      "badge": {
+        "id": "Tersedia",
+        "ko": "인증 가능",
+        "en": "Available"
+      }
+    },
+    {
+      "order": 10,
+      "group": {
+        "id": "Jasa",
+        "ko": "서비스"
+      },
+      "name": {
+        "id": "Jasa Pendistribusian",
+        "ko": "유통(운송) 서비스",
+        "en": "Distribution Services"
+      },
+      "description": {
+        "id": "Jasa pengangkutan dan distribusi produk dengan armada dan rantai pasok yang terjaga kehalalannya.",
+        "ko": "할랄 관리 체계를 갖춘 차량·운송 수단으로 제품을 운송·배송하는 서비스"
+      },
+      "standard": "Kepkaban 406/2026",
+      "status": "ok",
+      "badge": {
+        "id": "Tersedia",
+        "ko": "인증 가능",
+        "en": "Available"
+      }
+    }
+  ]
+}
