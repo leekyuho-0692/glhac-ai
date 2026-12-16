@@ -769,6 +769,112 @@ body.hslides #about .about-full{display:block;width:100%;height:100%;
 
 
 
+<script id="glhac-kegiatan-menu">
+/* 행사 소개 메뉴. 이 script 블록만 제거하면 원래 홈페이지로 돌아간다.
+   기존 연락처 정렬 스크립트는 연락처와 문의하기가 DOM에서 이웃이어야 한다.
+   그 관계를 보존하고 flex order로 화면에서 연락처 → 주요 활동 → 문의하기로 보인다. */
+(function(){
+  var LABEL = {ko:'주요 활동', en:'Activities', id:'Kegiatan'};
+  var style = document.createElement('style');
+  style.setAttribute('data-kegiatan-style','1');
+  style.textContent =
+    'header [data-kegiatan-nav]{gap:clamp(12px,1.4vw,22px)}' +
+    'header [data-kegiatan-nav] a{white-space:nowrap}' +
+    'header [data-kegiatan-menu]{order:1}' +
+    'header [data-kegiatan-board]{order:2}' +
+    '@media(max-width:1240px){' +
+      'header .mobile-toggle[data-kegiatan-toggle]{display:block}' +
+      'header [data-kegiatan-nav]{display:none;position:absolute;top:100%;left:13px;right:13px;' +
+        'padding:12px 20px;margin:0;flex-direction:column;align-items:stretch;gap:0;' +
+        'background:#fff;border:1px solid var(--line);border-radius:0 0 16px 16px;' +
+        'box-shadow:0 18px 35px rgba(6,47,41,.18);max-height:calc(100dvh - 120px);overflow:auto}' +
+      'header [data-kegiatan-nav][data-kegiatan-open]{display:flex}' +
+      'header [data-kegiatan-nav] a{padding:11px 0}' +
+    '}';
+  document.head.appendChild(style);
+
+  function pageLang(){
+    var on = document.querySelector('.language-switcher .active, .language-switcher [aria-pressed="true"]');
+    var code = on && on.getAttribute('data-lang');
+    if(Object.prototype.hasOwnProperty.call(LABEL,code)) return code;
+    var txt = ((on && on.textContent) || document.documentElement.lang || '').toLowerCase();
+    if(/english|^en/.test(txt)) return 'en';
+    if(/indone|^id/.test(txt)) return 'id';
+    return 'ko';
+  }
+  function boardLink(menu){
+    return menu.querySelector('a[data-board]')
+        || menu.querySelector('a[data-i18n="navContact"]')
+        || menu.querySelector('a[href="./board/"]');
+  }
+  function setAttribute(el,name,value){ if(el.getAttribute(name) !== value) el.setAttribute(name,value); }
+  function closeMenu(menu,button){
+    menu.removeAttribute('data-kegiatan-open');
+    button.setAttribute('aria-expanded','false');
+  }
+  function sync(){
+    var menus = document.querySelectorAll('header .menu, header nav');
+    menus.forEach(function(menu,index){
+      var board = boardLink(menu);
+      if(!board) return;
+      setAttribute(menu,'data-kegiatan-nav','1');
+      setAttribute(board,'data-kegiatan-board','1');
+      var link = menu.querySelector('a[data-kegiatan-menu]');
+      if(!link){
+        link = document.createElement('a');
+        link.setAttribute('data-kegiatan-menu','1');
+        var contact = menu.querySelector('a[data-contact-menu]');
+        board.parentNode.insertBefore(link,contact && contact.parentNode === board.parentNode ? contact : board);
+      }
+      setAttribute(link,'href','./kegiatan/');
+      if(link.className !== board.className) link.className = board.className;
+      if(board.hasAttribute('style')) setAttribute(link,'style',board.getAttribute('style'));
+      else if(link.hasAttribute('style')) link.removeAttribute('style');
+      var label = LABEL[pageLang()];
+      if(link.textContent !== label) link.textContent = label;
+
+      // 원본 SPA에는 모바일 버튼의 열기 동작이 없어 같은 nav를 펼쳐 쓴다.
+      var button = menu.closest('header').querySelector('.mobile-toggle');
+      if(button && !button.hasAttribute('data-kegiatan-toggle')){
+        button.setAttribute('data-kegiatan-toggle','1');
+        button.setAttribute('type','button');
+        if(!menu.id) menu.id = 'glhac-kegiatan-nav-' + index;
+        button.setAttribute('aria-controls',menu.id);
+        button.setAttribute('aria-expanded','false');
+        button.addEventListener('click',function(){
+          var open = !menu.hasAttribute('data-kegiatan-open');
+          menu.toggleAttribute('data-kegiatan-open',open);
+          button.setAttribute('aria-expanded',String(open));
+        });
+        menu.addEventListener('click',function(e){ if(e.target.closest('a')) closeMenu(menu,button); });
+        document.addEventListener('click',function(e){
+          if(!menu.contains(e.target) && !button.contains(e.target)) closeMenu(menu,button);
+        });
+        document.addEventListener('keydown',function(e){
+          if(e.key === 'Escape' && menu.hasAttribute('data-kegiatan-open')){
+            closeMenu(menu,button); button.focus();
+          }
+        });
+      }
+    });
+  }
+  var pending = false;
+  function schedule(){
+    if(pending) return;
+    pending = true;
+    requestAnimationFrame(function(){ pending = false; sync(); });
+  }
+  sync();
+  var root = document.getElementById('root');
+  if(root && window.MutationObserver){
+    new MutationObserver(schedule).observe(root,{childList:true,subtree:true,attributes:true,attributeFilter:['class','aria-pressed']});
+    new MutationObserver(schedule).observe(document.documentElement,{attributes:true,attributeFilter:['lang']});
+  }
+  document.addEventListener('click',function(e){
+    if(e.target.closest && e.target.closest('.language-switcher')) schedule();
+  },true);
+})();
+</script>
 <script id="glhac-hslides">
 /* 한 화면씩 좌우로 넘기는 모드.
 
