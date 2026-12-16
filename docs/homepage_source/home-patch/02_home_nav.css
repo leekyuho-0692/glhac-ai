@@ -1,0 +1,15 @@
+/* GL HAC 홈 드롭다운 메뉴 CSS — 홈 스타일시트 맨 끝에 추가 */
+.menu .menu-item{position:relative;display:inline-flex;align-items:center}
+.menu .submenu{position:absolute;top:calc(100% + 12px);left:50%;transform:translateX(-50%);min-width:220px;padding:8px 0;background:#fff;
+  border:1px solid rgba(23,33,31,.12);border-radius:10px;box-shadow:0 14px 30px rgba(0,0,0,.08);opacity:0;visibility:hidden;transition:opacity .18s,visibility .18s;z-index:60}
+.menu .submenu::before{content:"";position:absolute;top:-12px;left:0;right:0;height:12px}
+.menu .has-sub:hover .submenu,.menu .has-sub:focus-within .submenu{opacity:1;visibility:visible}
+.menu .submenu a{display:block;padding:9px 18px;font-size:14px;font-weight:500;color:#17211F;white-space:nowrap}
+.menu .submenu a:hover{color:#A97827;background:rgba(169,120,39,.06)}
+/* 모바일(기존 ☰ 메뉴 안): 중단점은 기존 값에 맞춰 주세요 */
+@media (max-width:1024px){
+  .menu .menu-item{display:block}
+  .menu .submenu{position:static;transform:none;opacity:1;visibility:visible;min-width:0;padding:0 0 8px 14px;border:0;box-shadow:none;background:transparent}
+  .menu .submenu::before{display:none}
+  .menu .submenu a{padding:7px 0;color:#55605d}
+}

@@ -1,0 +1,269 @@
+{
+  "_설명": "홈 화면 i18n 사전에 합칠 값. new_keys = 새 메뉴 키. replace_existing_keys = 기존 키 값 교체 (priority: 필수/권장/추가). 권장 2건(heroDesc, heroConsultBtn)은 대표 결정 후 반영.",
+  "new_keys": {
+    "ko": {
+      "navAbout": "센터소개",
+      "nav_about_main": "센터소개",
+      "nav_why": "GL HAC의 특징",
+      "nav_org": "조직도",
+      "nav_auditor": "할랄 심사원",
+      "nav_activity": "주요 활동·대외협력",
+      "navHalal": "할랄정보",
+      "nav_halal_main": "인도네시아 할랄 제도",
+      "nav_halalharam": "할랄·하람의 이해",
+      "nav_regulation": "관련 법규",
+      "navProcess": "인증절차",
+      "nav_procedure": "인증절차",
+      "nav_fee": "인증비용",
+      "nav_logo": "인증마크·로고 사용 규정",
+      "navServices": "서비스",
+      "nav_scope": "인증범위",
+      "nav_svcinq": "물류·포장·프로세스 문의",
+      "nav_news": "소식",
+      "nav_news_all": "뉴스·보도",
+      "nav_news_act": "행사·활동",
+      "nav_pre": "사전심사",
+      "nav_contact": "연락처",
+      "navContact": "문의하기"
+    },
+    "en": {
+      "navAbout": "About",
+      "nav_about_main": "About GL HAC",
+      "nav_why": "Why GL HAC",
+      "nav_org": "Organization",
+      "nav_auditor": "Halal Auditors",
+      "nav_activity": "Activities & Partners",
+      "navHalal": "Halal Info",
+      "nav_halal_main": "Indonesian Halal System",
+      "nav_halalharam": "Halal & Haram",
+      "nav_regulation": "Regulations",
+      "navProcess": "Process",
+      "nav_procedure": "Certification Procedure",
+      "nav_fee": "Certification Fees",
+      "nav_logo": "Mark & Logo Rules",
+      "navServices": "Services",
+      "nav_scope": "Certification Scope",
+      "nav_svcinq": "Logistics · Packaging · Process Inquiry",
+      "nav_news": "News",
+      "nav_news_all": "News & Press",
+      "nav_news_act": "Events",
+      "nav_pre": "Pre-assessment",
+      "nav_contact": "Contact",
+      "navContact": "Inquiry"
+    },
+    "id": {
+      "navAbout": "Tentang Kami",
+      "nav_about_main": "Tentang GL HAC",
+      "nav_why": "Keunggulan GL HAC",
+      "nav_org": "Struktur Organisasi",
+      "nav_auditor": "Auditor Halal",
+      "nav_activity": "Kegiatan & Kerja Sama",
+      "navHalal": "Info Halal",
+      "nav_halal_main": "Sistem Halal Indonesia",
+      "nav_halalharam": "Halal & Haram",
+      "nav_regulation": "Regulasi",
+      "navProcess": "Prosedur",
+      "nav_procedure": "Prosedur Sertifikasi",
+      "nav_fee": "Biaya Sertifikasi",
+      "nav_logo": "Ketentuan Logo",
+      "navServices": "Layanan",
+      "nav_scope": "Ruang Lingkup",
+      "nav_svcinq": "Pertanyaan Logistik · Pengemasan · Proses",
+      "nav_news": "Berita",
+      "nav_news_all": "Berita & Liputan",
+      "nav_news_act": "Kegiatan",
+      "nav_pre": "Pra-penilaian",
+      "nav_contact": "Kontak",
+      "navContact": "Pertanyaan"
+    }
+  },
+  "replace_existing_keys": {
+    "step1Title": {
+      "priority": "필수",
+      "reason": "‘진단’은 컨설팅으로 읽힘",
+      "current_ko": "인증 가능성 진단",
+      "ko": "인증 신청·검토",
+      "en": "Application & Review",
+      "id": "Permohonan & Peninjauan"
+    },
+    "step1Desc": {
+      "priority": "필수",
+      "reason": "",
+      "current_ko": "제품, 원료, 첨가물, 제조 공정의 할랄 적합성과 주요 리스크를 사전에 검토합니다.",
+      "ko": "신청서와 기본 서류를 접수하고, 심사원이 신청 제품의 인증 가능 여부를 확인합니다.",
+      "en": "We receive the application and basic documents, and an auditor checks whether the products can be certified.",
+      "id": "GL HAC menerima formulir dan dokumen dasar, lalu auditor memeriksa apakah produk yang diajukan dapat disertifikasi."
+    },
+    "step2Title": {
+      "priority": "필수",
+      "reason": "‘설계·체계화’는 서류 작성 대행으로 읽힘",
+      "current_ko": "구조 설계 & 서류 체계화",
+      "ko": "견적·계약",
+      "en": "Quotation & Contract",
+      "id": "Penawaran & Kontrak"
+    },
+    "step2Desc": {
+      "priority": "필수",
+      "reason": "",
+      "current_ko": "회사 정보와 SJPH 문서를 BPJPH 기준에 맞게 정리하고 제출 체계를 설계합니다.",
+      "ko": "인증이 가능한 경우 견적서와 계약서를 보내드리고, 계약 후 심사 계획을 세웁니다.",
+      "en": "If certification is possible, we send a quotation and contract, and plan the audit after signing.",
+      "id": "Jika produk dapat disertifikasi, GL HAC mengirimkan penawaran dan kontrak, lalu menyusun rencana audit setelah kontrak ditandatangani."
+    },
+    "step3Title": {
+      "priority": "필수",
+      "reason": "절차 순서를 실제 심사와 맞춤",
+      "current_ko": "공정·시설 현장 검증",
+      "ko": "서류심사",
+      "en": "Document Audit",
+      "id": "Audit Dokumen"
+    },
+    "step3Desc": {
+      "priority": "필수",
+      "reason": "",
+      "current_ko": "제조공정, 보관, 교차오염 방지, 시설 운영 기준을 확인하고 현장 실사를 준비합니다.",
+      "ko": "원료, 제조공정, 할랄보장시스템(SJPH) 서류가 BPJPH 기준에 맞는지 심사합니다.",
+      "en": "We audit documents on ingredients, production processes and the Halal Product Assurance System (SJPH) against BPJPH requirements.",
+      "id": "GL HAC mengaudit dokumen bahan, proses produksi, dan Sistem Jaminan Produk Halal (SJPH) sesuai ketentuan BPJPH."
+    },
+    "step4Title": {
+      "priority": "필수",
+      "reason": "‘심사 대응’은 심사기관이 쓸 수 없는 표현",
+      "current_ko": "공식 심사·판정 대응",
+      "ko": "현장심사",
+      "en": "On-site Audit",
+      "id": "Audit Lapangan"
+    },
+    "step4Desc": {
+      "priority": "필수",
+      "reason": "",
+      "current_ko": "공인 오디터 심사 과정과 질의에 대응하며 원료 증빙 및 라벨 자료를 보완합니다.",
+      "ko": "심사원 2명이 생산 현장, 보관 시설, 교차오염 관리를 확인합니다.",
+      "en": "Two auditors verify the production site, storage facilities and cross-contamination controls.",
+      "id": "Dua auditor memeriksa lokasi produksi, fasilitas penyimpanan, dan pengendalian kontaminasi silang."
+    },
+    "step5Title": {
+      "priority": "필수",
+      "reason": "",
+      "current_ko": "BPJPH 등록 & 사후관리",
+      "ko": "인증 결정·BPJPH 등록",
+      "en": "Decision & BPJPH Registration",
+      "id": "Keputusan & Registrasi BPJPH"
+    },
+    "step5Desc": {
+      "priority": "필수",
+      "reason": "‘시장 연계’ 삭제(인증기관 업무 아님)",
+      "current_ko": "최종 등록 이후 변경관리, 인증 유지, 제품 추가 및 시장 연계까지 지원합니다.",
+      "ko": "위원회 검토를 거쳐 인증서를 발급하고 BPJPH에 등록합니다. 이후 변경과 갱신을 관리합니다.",
+      "en": "After committee review, we issue the certificate and register it with BPJPH, then manage changes and renewals.",
+      "id": "Setelah ditinjau komite, sertifikat diterbitkan dan diregistrasi di BPJPH. Selanjutnya GL HAC mengelola perubahan dan perpanjangan."
+    },
+    "quick3Desc": {
+      "priority": "필수",
+      "reason": "‘진단’ 삭제",
+      "current_ko": "진단부터 등록까지 체계적으로 진행합니다.",
+      "ko": "신청부터 BPJPH 등록까지 단계별로 안내합니다.",
+      "en": "Step-by-step guide from application to BPJPH registration.",
+      "id": "Panduan bertahap dari permohonan hingga registrasi BPJPH."
+    },
+    "process_more": {
+      "priority": "추가",
+      "reason": "5단계 아래 버튼, /procedure/ 연결",
+      "current_ko": "—",
+      "ko": "상세 절차 보기 →",
+      "en": "View full procedure →",
+      "id": "Lihat prosedur lengkap →",
+      "href": "/prosedur/"
+    },
+    "servicesDesc": {
+      "priority": "필수",
+      "reason": "인정 범위 명시",
+      "current_ko": "식품, 화장품, 사용재, 보관 서비스, 유통 서비스 등 핵심 분야와 공급망 전반의 할랄 인증을 지원합니다.",
+      "ko": "BPJPH가 인정한 5개 범위(식품, 화장품, 생활용품, 보관 서비스, 유통 서비스)에서 할랄 인증을 수행합니다.",
+      "en": "We certify within the five scopes recognized by BPJPH: food, cosmetics, consumer goods, storage services and distribution services.",
+      "id": "GL HAC melaksanakan sertifikasi halal dalam lima ruang lingkup yang diakui BPJPH: pangan, kosmetik, barang gunaan, jasa penyimpanan, dan jasa pendistribusian."
+    },
+    "service1Desc": {
+      "priority": "필수",
+      "reason": "‘지원’ → ‘심사’",
+      "current_ko": "원료부터 가공·포장까지 전 과정의 할랄 적합성을 지원합니다.",
+      "ko": "원료부터 가공·포장까지 식품의 할랄 적합성을 심사합니다.",
+      "en": "We audit the halal compliance of food from ingredients to processing and packaging.",
+      "id": "GL HAC mengaudit kesesuaian halal pangan, mulai dari bahan hingga pengolahan dan pengemasan."
+    },
+    "service2Desc": {
+      "priority": "필수",
+      "reason": "‘돕습니다’ → ‘수행’",
+      "current_ko": "성분 검토부터 제조 공정까지 안전하고 신뢰할 수 있는 할랄 화장품 인증을 돕습니다.",
+      "ko": "원료 성분과 제조 공정을 심사해 화장품 할랄 인증을 수행합니다.",
+      "en": "We audit ingredients and manufacturing processes to certify cosmetics as halal.",
+      "id": "GL HAC mengaudit bahan dan proses produksi untuk sertifikasi halal kosmetik."
+    },
+    "service3Title": {
+      "priority": "필수",
+      "reason": "BPJPH 인정 범위 명칭(Barang Gunaan)과 일치",
+      "current_ko": "사용재",
+      "ko": "생활용품",
+      "en": "Consumer Goods",
+      "id": "Barang Gunaan"
+    },
+    "service3Desc": {
+      "priority": "필수",
+      "reason": "",
+      "current_ko": "의류·생활용품 등 사용재의 할랄 기준 충족과 검증을 지원합니다.",
+      "ko": "식기·용기, 포장재, 세정·위생용품 등 생활용품의 할랄 적합성을 심사합니다.",
+      "en": "We audit consumer goods such as tableware, containers, packaging materials and cleaning products.",
+      "id": "GL HAC mengaudit barang gunaan seperti peralatan makan, wadah, bahan kemasan, dan produk pembersih."
+    },
+    "service4Desc": {
+      "priority": "필수",
+      "reason": "",
+      "current_ko": "창고 운영 전반의 할랄 위생 관리와 분리 보관 체계를 지원합니다.",
+      "ko": "창고의 할랄·비할랄 분리 보관과 교차오염 방지 체계를 심사합니다.",
+      "en": "We audit warehouse segregation of halal and non-halal goods and cross-contamination controls.",
+      "id": "GL HAC mengaudit pemisahan produk halal dan nonhalal serta pencegahan kontaminasi silang di gudang."
+    },
+    "service5Desc": {
+      "priority": "필수",
+      "reason": "‘보장’ 삭제",
+      "current_ko": "운송·배송 전 과정의 할랄 무결성 유지와 추적을 보장합니다.",
+      "ko": "운송·배송 과정의 할랄 무결성 관리 체계를 심사합니다.",
+      "en": "We audit how halal integrity is maintained throughout transport and delivery.",
+      "id": "GL HAC mengaudit sistem pengelolaan integritas halal selama pengangkutan dan pengiriman."
+    },
+    "scope_more": {
+      "priority": "추가",
+      "reason": "서비스 카드 아래 버튼, /scope/ 연결",
+      "current_ko": "—",
+      "ko": "인증범위 상세 보기 →",
+      "en": "View certification scope →",
+      "id": "Lihat ruang lingkup →",
+      "href": "/cakupan/"
+    },
+    "lawBtn": {
+      "priority": "필수",
+      "reason": "‘상담’ 삭제, /regulations/ 연결",
+      "current_ko": "기업 맞춤 법령 상담 →",
+      "ko": "법령 상세 보기 →",
+      "en": "View regulation details →",
+      "id": "Lihat rincian regulasi →",
+      "href": "/regulasi/"
+    },
+    "heroDesc": {
+      "priority": "권장",
+      "reason": "‘사전 진단’, ‘수출·유통 연계’는 공정성 문제로 읽힐 수 있음",
+      "current_ko": "제품과 원료의 사전 진단부터 BPJPH 등록, 현장 심사, 인증 이후의 수출·유통 연계까지. GLHAC가 기업의 할랄 시장 진입을 하나의 흐름으로 완성합니다.",
+      "ko": "BPJPH가 인정한 해외 할랄인증기관으로서, 서류심사와 현장심사, 인증 결정, BPJPH 등록까지 인도네시아 기준에 따라 할랄 인증을 수행합니다.",
+      "en": "As a foreign halal certification body recognized by BPJPH, GL HAC carries out halal certification under Indonesian standards, from document and on-site audits to the certification decision and BPJPH registration.",
+      "id": "Sebagai LHLN yang diakui BPJPH, GL HAC melaksanakan sertifikasi halal sesuai standar Indonesia, mulai dari audit dokumen dan audit lapangan hingga keputusan sertifikasi dan registrasi BPJPH."
+    },
+    "heroConsultBtn": {
+      "priority": "권장",
+      "reason": "‘상담’ 표현",
+      "current_ko": "전문가 상담 신청",
+      "ko": "인증 문의",
+      "en": "Certification Inquiry",
+      "id": "Pertanyaan Sertifikasi"
+    }
+  }
+}
