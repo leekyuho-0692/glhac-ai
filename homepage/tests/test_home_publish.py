@@ -246,29 +246,29 @@ class PublicationTest(unittest.TestCase):
 class PublishedCopyTest(unittest.TestCase):
     PROCEDURE_COPY = {
         "prosedur_41": {
-            "ko": ("유효기간 만료 전 갱신 신청이 필요합니다.", "유효기간: [확인 필요]"),
-            "en": ("Apply for renewal before the certificate expires.", "Validity: [Confirm]"),
-            "id": ("Perpanjangan diajukan sebelum masa berlaku habis.", "Masa berlaku: [Konfirmasi]"),
+            "ko": ("유효기간 만료 전 갱신 신청이 필요합니다.", "유효기간은 문의 바랍니다."),
+            "en": ("Apply for renewal before the certificate expires.", "Please contact us for the validity period."),
+            "id": ("Perpanjangan diajukan sebelum masa berlaku habis.", "Silakan hubungi kami untuk masa berlaku."),
         },
         "prosedur_117": {
             "ko": ("준비 서류 D를 현장에 비치하고, 생산·보관 구역에 할랄 포스터를 게시합니다.",
-                   "[확인: 포스터 내려받기 제공 여부]"),
+                   "포스터 원본은 GL HAC가 제공합니다."),
             "en": ("Keep group D documents on site and put up halal posters in production and storage areas.",
-                   "[Confirm: poster download]"),
+                   "GL HAC provides the original poster files."),
             "id": ("Siapkan dokumen kelompok D di lokasi dan pasang poster halal di area produksi dan gudang.",
-                   "[Konfirmasi: unduhan poster]"),
+                   "File asli poster disediakan oleh GL HAC."),
         },
         "prosedur_119": {
-            "ko": ("서류 미비: GL HAC가 보완을 요청하면 기한 안에 다시 제출합니다.", "[확인: 기한]"),
+            "ko": ("서류 미비: GL HAC가 보완을 요청하면 기한 안에 다시 제출합니다.", "보완 기한은 문의 바랍니다."),
             "en": ("Incomplete documents: when GL HAC requests completion, resubmit within the deadline.",
-                   "[Confirm: deadline]"),
+                   "Please contact us for the deadline."),
             "id": ("Dokumen belum lengkap: GL HAC meminta kelengkapan, lalu pemohon mengirim ulang dokumen dalam batas waktu.",
-                   "[Konfirmasi: batas waktu]"),
+                   "Silakan hubungi kami untuk batas waktunya."),
         },
         "prosedur_126": {
-            "ko": ("유효기간 만료 전에 갱신을 신청합니다.", "사후심사: [확인 필요]"),
-            "en": ("Apply for renewal before expiry.", "Surveillance audits: [Confirm]"),
-            "id": ("Perpanjangan diajukan sebelum masa berlaku habis.", "Audit pengawasan: [Konfirmasi]"),
+            "ko": ("유효기간 만료 전에 갱신을 신청합니다.", "사후심사는 문의 바랍니다."),
+            "en": ("Apply for renewal before expiry.", "Please contact us about surveillance audits."),
+            "id": ("Perpanjangan diajukan sebelum masa berlaku habis.", "Silakan hubungi kami mengenai audit pengawasan."),
         },
     }
 
@@ -279,6 +279,15 @@ class PublishedCopyTest(unittest.TestCase):
                 with self.subTest(page=page, language=language or "default HTML"):
                     public = PublishedPageParser(html, language)
                     self.assertNotRegex(public.text, r"\[확인|Konfirmasi|\[Confirm|\[Verify")
+
+    def test_procedure_and_fee_views_have_no_confirmation_markers(self):
+        for page in ("prosedur", "biaya"):
+            html = (HOME / page / "index.html").read_text()
+            for language in (None, *updater.LANGUAGES):
+                for preview in (False, True):
+                    with self.subTest(page=page, language=language or "default HTML", preview=preview):
+                        public = PublishedPageParser(html, language, preview=preview)
+                        self.assertNotRegex(public.text, r"확인 필요|\[확인|\[Confirm|\[Konfirmasi")
 
     def test_news_publishes_all_fifteen_cards_including_kml(self):
         html = (HOME / "berita/index.html").read_text()
@@ -307,8 +316,8 @@ class PublishedCopyTest(unittest.TestCase):
 
     def test_application_contact_placeholder_is_public(self):
         html = (HOME / "prosedur/index.html").read_text()
-        expected = {"ko": "접수처: [확인 필요]", "en": "Where to apply: [Confirm]",
-                    "id": "Tempat pengajuan: [Konfirmasi]"}
+        expected = {"ko": "접수처: glhac@naver.com", "en": "Where to apply: glhac@naver.com",
+                    "id": "Tempat pengajuan: glhac@naver.com"}
         for language in (None, *updater.LANGUAGES):
             with self.subTest(language=language or "default HTML"):
                 public = PublishedPageParser(html, language)
