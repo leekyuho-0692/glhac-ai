@@ -347,7 +347,7 @@ def test_invalid_verification_is_persisted_and_reported(case, monkeypatch, respo
 
 @pytest.mark.parametrize('response,expected_issues,doc_ok', [
     ({'verdict': 'ok', 'field_issues': None}, [], None),
-    ({'verdict': 'ok', 'field_issues': {'company_name': 'wrong'}}, [{'field': 'company_name', 'issue': 'wrong'}], None),
+    ({'verdict': 'ok', 'field_issues': {'company_name': 'wrong'}}, [{'field': 'company_name', 'issue': 'wrong', 'ai_code': 'other'}], None),
     ({'verdict': 'ok', 'doc_type_ok': 'false'}, [], False),
 ])
 def test_recoverable_verification_types_are_normalised(monkeypatch, response, expected_issues, doc_ok):

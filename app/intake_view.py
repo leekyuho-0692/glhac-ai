@@ -133,7 +133,7 @@ def build(db, case, pending, problem_reasons, explain_reason):
                           "classification": public(raw.get("_classification") or {}),
                           "advisory": ([public(raw["_analysis"])] if raw.get("_analysis") else []),
                           "measurement_excluded": public(raw.get("_measurement_excluded") or []),
-                          "verify": public({k: verify[k] for k in ("verdict", "field_issues", "advisory", "summary", "at") if k in verify}),
+                          "verify": public({k: verify[k] for k in ("verdict", "field_issues", "advisory", "superseded", "summary", "at") if k in verify}),
                           "truncated": bool(raw.get("_truncated") or raw.get("_truncations")),
                           "truncations": public(raw.get("_truncations") or ([raw["_truncated"]] if raw.get("_truncated") else [])),
                           "problem_reasons": reasons})

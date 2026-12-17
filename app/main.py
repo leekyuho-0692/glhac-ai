@@ -10398,7 +10398,7 @@ def _document_visible_fields(fields, role):
                 continue
             if role not in STAFF_ROLES:
                 if isinstance(k, str) and k.startswith("_tables") or k in (
-                        "advisory", "_analysis", "_measurement_excluded", "measurement_excluded",
+                        "advisory", "superseded", "_reconcile_shadow", "_analysis", "_measurement_excluded", "measurement_excluded",
                         "_measurement_context_exclusions", "_preassess_pdf_context", "_sds_sections", "_ocr_rotations"):
                     continue
                 if k == "measurements_meta":

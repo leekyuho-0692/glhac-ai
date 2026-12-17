@@ -186,6 +186,7 @@ def test_reserved_field_keys_have_a_policy():
         "_verify_ids",  # 인테이크 응답의 검증 큐 전달 목록
         "_registration_extraction",  # 케이스 프로필의 가입 근거
         "_doc_texts",  # 증빙 검증기의 임시 입력
+        "_reconcile_shadow",  # _verify 내부 진단 키 — 최상위 문서 필드가 아님
         "_cas", "_names",  # scripts/build_kma1360.py의 카탈로그 생성용 중간 자료
     }
     referenced = set()

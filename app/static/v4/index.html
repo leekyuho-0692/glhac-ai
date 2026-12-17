@@ -678,6 +678,8 @@ const UIV4_I18N = {
   "docs.source.rule": ["규칙 검산", "Rule check", "Pemeriksaan aturan"],
   "docs.source.fallback": ["규칙 대체 추출", "Rule fallback", "Ekstraksi cadangan aturan"],
   "intake.field.advisory": ["AI 참고 의견", "AI notes for review", "Catatan AI untuk ditinjau"],
+  "intake.superseded": ["규칙 검산으로 원문과 일치 확인된 AI 의견 {count}건", "{count} AI notes confirmed to match the source by rule checks", "{count} catatan AI dikonfirmasi sesuai sumber melalui pemeriksaan aturan"],
+  "intake.rule_evidence": ["확인된 원문 줄", "Confirmed source line", "Baris sumber yang dikonfirmasi"],
   "intake.measurement_excluded": ["측정값으로 판단해 원료에서 제외됨 — 확인", "Excluded from ingredients as a measurement — review", "Dikecualikan dari bahan sebagai hasil pengukuran — periksa"],
   "intake.measurement_reference": ["참고 항목이며 심의 진입을 차단하지 않습니다.", "Reference only; this does not block committee review.", "Hanya sebagai referensi; tidak menghalangi peninjauan komite."],
   "intake.measurement_keyword": ["제외 키워드", "Excluded keyword", "Kata kunci yang dikecualikan"],
@@ -4512,6 +4514,20 @@ document.addEventListener('DOMContentLoaded', () => { initLang(); if(S.auth==='l
 <script src="js/audit-chain.js"></script>
 <script src="js/case-tools.js"></script>
 <script src="js/aud-intake.js"></script>
+<script>
+/* Extend the auditor verification panel here, keeping the shared renderer intact. */
+function INTAKE_superseded(items){
+  if(!['auditor','admin','operator','fatwa_liaison'].includes(AUTH.role) || !Array.isArray(items) || !items.length) return '';
+  return `<details class="intake-card intake-superseded"><summary>${esc(tf('intake.superseded',{count:items.length}))}</summary><ul>${items.map(item=>`<li><p data-noi18n>${esc(item?.issue||'')}</p><b>${esc(t('intake.rule_evidence'))}</b><div data-noi18n style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(item?.rule_evidence||'')}</div></li>`).join('')}</ul></details>`;
+}
+{
+  const renderFields=INTAKE_fields;
+  INTAKE_fields=function(value,skip=[]){
+    return renderFields(value,[...skip,'superseded','ai_code']) +
+      (skip.includes('superseded')?'':INTAKE_superseded(value?.superseded));
+  };
+}
+</script>
 <script src="js/my-info.js"></script>
 <script src="js/nav-config.js"></script>
 <!--MODULES-->
