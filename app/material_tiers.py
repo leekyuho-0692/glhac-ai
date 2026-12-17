@@ -132,6 +132,12 @@ def material_row(db, material, *, certificates_by_material=None, ontology_index=
     }
 
 
+def is_preassessment_restricted(uid, category, status):
+    """Shared ontology criterion for pork/alcohol pre-assessment restrictions."""
+    return ((category == "alcohol" and (status == "haram" or uid == "ing.ethanol"))
+            or (status == "haram" and (uid in ("ing.pork", "ing.lard") or uid.startswith("ing.pork_"))))
+
+
 def preassessment_restrictions(db, material, *, ontology_index=None):
     """사전심사만 돼지·알코올로 제한한다. 별칭/부정문 처리는 기존 스크리너가 맡는다."""
     identities = {item.ingredient_uid: item for item in
@@ -139,9 +145,7 @@ def preassessment_restrictions(db, material, *, ontology_index=None):
     text = f"{material.name or ''}; {material.note or ''}"
     identities.update(screening.scan_text(text))
     restrictions = {uid: {"uid": uid, "category": item.category} for uid, item in identities.items()
-                    if (item.category == "alcohol" and (item.default_status == "haram" or uid == "ing.ethanol"))
-                    or (item.default_status == "haram" and
-                        (uid in ("ing.pork", "ing.lard") or uid.startswith("ing.pork_")))}
+                    if is_preassessment_restricted(uid, item.category, item.default_status)}
     # Reuse the merged decision and its masked HIGH1 matches, including aliases
     # resolved by token matching. A separate pre-assessment vocabulary would drift.
     candidates = {text}

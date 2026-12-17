@@ -569,7 +569,7 @@ def test_확정_원문_불일치는_항상_fail이고_GPT_의견은_참고로_�
         {"field": "document", "code": "partial_verification",
          "issue": "검증 입력 한도 초과 — 전체 원문·추출값의 담당자 검토 필요"}]
     assert [x for x in res["advisory"] if x.get("code") != "partial_analysis"] == (
-        [{"field": "company_name", "issue": "업체 대조 필요"}] if llm_verdict else [])
+        [{"field": "company_name", "issue": "업체 대조 필요", "ai_code": "other"}] if llm_verdict else [])
     assert len(calls) == 1 and calls[0].split("원문:\n", 1)[1] == text[:8000]
 
 
