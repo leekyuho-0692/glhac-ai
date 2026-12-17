@@ -140,7 +140,7 @@ class PublicationTest(unittest.TestCase):
             scripts = [a["src"] for tag, a in parsed.elements if tag == "script" and "src" in a]
             styles = [a["href"] for tag, a in parsed.elements if tag == "link" and a.get("rel") == "stylesheet"]
             self.assertIn("/assets/glhac-sub.js?v=20261216-published", scripts)
-            self.assertIn("/assets/glhac-sub.css?v=20261216-published", styles)
+            self.assertIn("/assets/glhac-sub.css?v=20261217-a11y", styles)
             links = {urlsplit(a["href"]).path for tag, a in parsed.elements if tag == "a" and "href" in a}
             self.assertTrue({f"/{p}/" for p in PUBLISHED}.issubset(links), page)
 
