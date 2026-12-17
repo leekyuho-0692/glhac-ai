@@ -107,6 +107,31 @@ def test_advisory_filtered_on_every_document_read_response(setup, role, endpoint
     assert ("STAFF_ONLY_PARTIAL" in encoded) is (role in m.STAFF_ROLES)
 
 
+def test_reconcile_metadata_hidden_from_applicant_document_response(setup):
+    client, cid, roles, _ = setup
+    did = seed_document(client, cid, roles["applicant"])
+    reconcile_metadata = {
+        "superseded": [{"field": "address", "issue": "STAFF_ONLY_OPINION",
+                        "superseded_by": "rule_label_match"}],
+        "_reconcile_shadow": [{"index": 0, "reason": "rule_label_match"}],
+    }
+    with m.SessionLocal() as db:
+        doc = db.get(models.DocumentAsset, did)
+        doc.fields = {**doc.fields, "_verify": {**doc.fields["_verify"], **reconcile_metadata}}
+        db.commit()
+
+    for role in ("applicant", "auditor"):
+        documents = ok(client.get(f"/cases/{cid}/documents", headers=roles[role]))
+        document = next(doc for doc in documents if doc["document_id"] == did)
+        for verify in (document["fields"]["_verify"], document["verify"]):
+            assert verify["verdict"] == "warn"
+            for key, value in reconcile_metadata.items():
+                if role == "applicant":
+                    assert key not in verify
+                else:
+                    assert verify[key] == value
+
+
 @pytest.mark.parametrize('role', ['applicant', 'auditor', 'consultant', 'operator', 'admin', 'fatwa_liaison'])
 def test_authorized_roles(setup, role):
     client, cid, roles, ids = setup

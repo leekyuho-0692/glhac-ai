@@ -3591,8 +3591,14 @@ def _field_value_grounded(key, value, text):
     return all(_text_value_key(item) in _text_value_key(text) for item in values)
 
 
+_VERIFY_AI_CODES = {"value_mismatch", "value_missing", "risk_ingredient", "status_invalid",
+                    "authenticity", "party_mismatch", "other"}
+_VERIFY_SYSTEM_CODES = {"partial_analysis", "partial_verification", "document_type_mismatch",
+                       "ungrounded_value", "identifier_mismatch", "company_name_mismatch"}
+
+
 def normalise_verification(response, *, internal=False):
-    """검증 경계에서 스키마를 확정한다. 복구할 수 없는 타입은 오류로 남긴다."""
+    """원시 LLM 응답은 ai_code만 신뢰한다. internal은 시스템 생성·저장본 전용."""
     bad = {"verdict": "unknown", "summary": "AI 검증 응답 형식 오류",
            "doc_type_ok": None, "detected_type": None, "field_issues": [],
            "source": "llm", "llm_error": "BAD_RESPONSE"}
@@ -3620,8 +3626,11 @@ def normalise_verification(response, *, internal=False):
                 or not issue["issue"].strip()):
             return bad
         item = {"field": issue["field"].strip(), "issue": issue["issue"].strip()}
-        if isinstance(issue.get("code"), str):
+        if internal and isinstance(issue.get("code"), str) and issue["code"] in _VERIFY_SYSTEM_CODES:
             item["code"] = issue["code"]
+        if not internal or "ai_code" in issue:
+            ai_code = issue.get("ai_code")
+            item["ai_code"] = ai_code if isinstance(ai_code, str) and ai_code in _VERIFY_AI_CODES else "other"
         if isinstance(issue.get("evidence"), str):
             item["evidence"] = issue["evidence"]
         normal.append(item)
@@ -3635,7 +3644,8 @@ def normalise_verification(response, *, internal=False):
               "summary": summary[:300], "doc_type_ok": doc_ok, "detected_type": detected,
               "field_issues": normal, "source": "llm"}
     if internal:
-        for key in ("source", "llm_error", "_truncated", "_truncations", "advisory", "applicant_action_required", "_ai_budget"):
+        for key in ("source", "llm_error", "_truncated", "_truncations", "advisory", "superseded",
+                    "_reconcile_shadow", "failures", "applicant_action_required", "_ai_budget"):
             if key in response:
                 result[key] = response[key]
     return result
@@ -3644,6 +3654,7 @@ def normalise_verification(response, *, internal=False):
 def verify_extraction(doc_type, filename, text, fields, case_company=None):
     """전체 원문으로 검산한 불일치만 field_issues로 쓴다. AI 의견은 오디터 참고용."""
     import json
+    from .advisory_reconcile import confirmable_fields, reconcile
     shown = {k: v for k, v in (fields or {}).items() if not str(k).startswith("_")}
     if not (text or "").strip():
         return {"verdict": "unknown", "summary": "전문 없음 — 재처리 필요",
@@ -3676,6 +3687,7 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
         issues.append({"field": "company_name", "code": "company_name_mismatch", "issue": "등록 업체명과 원문 업체명이 다름"})
     provider = ai_local.provider()
     shown_json = json.dumps(shown, ensure_ascii=False)
+    confirmed_fields = list(confirmable_fields(doc_type, text, shown))
     limits = {}
     if provider != "openai":
         for content, stage in ((shown_json, "verify_fields"), (text, "verify")):
@@ -3703,12 +3715,20 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
         user = ("선택된 서류 종류: %s\n파일명: %s\n신청 업체명: %s\n추출값(JSON): %s\n원문:\n%s"
                 % (doc_type, filename, case_company or "-",
                    shown_json if provider == "openai" else shown_json[:input_limit(provider, "verify_fields")], chunk))
+        if confirmed_fields:
+            user += ("\n다음 필드는 시스템이 원문 라벨 줄과 일치를 확인했다: "
+                     + json.dumps(confirmed_fields, ensure_ascii=False)
+                     + " — 이 필드들의 값 일치 여부는 지적하지 말고, 위험 성분·상태·위조 같은 의미 문제만 지적하라.")
         try:
             response = ai_local.llm_json(_VERIFY_SYS +
                 " 발급기관(세무서·담당부서·연락처)은 업체 정보가 아닙니다. "
                 "법인 형태·공백·날짜 형식 차이는 불일치가 아닙니다. "
                 "원문 근거 없는 '보통 포함하지 않는다' 같은 추측은 지적하지 마세요. "
-                "각 field_issue에는 근거 원문 구절 evidence를 덧붙이세요.", user)
+                "각 field_issue에는 근거 원문 구절 evidence를 덧붙이세요. "
+                "각 field_issue에 ai_code를 다음 중 하나로 반드시 넣으세요: "
+                "value_mismatch(추출값이 원문 값과 다름), value_missing(추출값이 원문에 없음), "
+                "risk_ingredient(돼지·알코올 등 할랄 위험 성분), status_invalid(취소·정지·만료·초안·견본 등 상태), "
+                "authenticity(위조·변조 의심), party_mismatch(업체·당사자 불일치), other.", user)
         except Exception as exc:
             response = {"error": type(exc).__name__}
         fail = _llm_failure(response)
@@ -3744,6 +3764,7 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
             "applicant_action_required": mismatch, "source": "llm" if responses else "rule",
             "_ai_budget": budget.snapshot(),
             **failures, **limits}
+    result = reconcile(doc_type, text, shown, result)
     from .cert_verify import evidence_verification
     # 원문 검산 오류는 추출 진단에 보존하고, 증빙 인정 단계에서 기간 정책을 적용한다.
     if issues:
@@ -3751,7 +3772,7 @@ def verify_extraction(doc_type, filename, text, fields, case_company=None):
     effective = evidence_verification({"doc_type": doc_type, "text_full": text,
                                       "fields": {**(fields or {}), "_verify": result}})
     # AI 참고 의견은 심사 기록에 남기되 공급사 증빙의 판정과 분리한다.
-    return {**effective, "advisory": advisory}
+    return {**effective, "advisory": result["advisory"]}
 
 
 def parse_typed(doc_type, filename, data):

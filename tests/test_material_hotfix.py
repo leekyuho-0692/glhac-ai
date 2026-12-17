@@ -391,7 +391,12 @@ def test_b2_new_verification_preserves_type_and_partial_warnings(monkeypatch, do
     fields = {k: v for k, v in doc["fields"].items() if not k.startswith("_")}
     result = intake.verify_extraction("halal_certificate", "supplier.txt", doc["text_full"], fields)
     assert result["verdict"] == "warn" and result["doc_type_ok"] is doc_type_ok
-    assert any(item.get("code") == code for item in result["advisory"])
+    if doc_type_ok:
+        # Raw LLM codes cannot impersonate system-generated partial-analysis markers.
+        assert {"field": "document", "issue": "부분 분석", "ai_code": "other"} in result["advisory"]
+        assert all("code" not in item for item in result["advisory"])
+    else:
+        assert any(item.get("code") == code for item in result["advisory"])
     doc["fields"]["_verify"] = result
     doc["review_status"] = "pending"
     assert cert_verify.verify(NUMBER, [doc])["verdict"] != "VERIFIED"

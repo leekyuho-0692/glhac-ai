@@ -10111,7 +10111,7 @@ def _document_visible_fields(fields, role):
     if isinstance(fields, dict):
         return {k: _document_visible_fields(v, role) for k, v in fields.items()
                 if k != "_upload_id" and (role in STAFF_ROLES or k not in (
-                    "advisory", "_analysis", "_measurement_excluded", "measurement_excluded"))}
+                    "advisory", "superseded", "_reconcile_shadow", "_analysis", "_measurement_excluded", "measurement_excluded"))}
     if isinstance(fields, (list, tuple)):
         return [_document_visible_fields(v, role) for v in fields]
     return fields
