@@ -616,6 +616,12 @@ def project(sources):
                 source['usage_evidence'] = [{k: s[k] for k in ('section', 'line', 'purpose', 'group')} for s in sds_uses]
             if source not in row["sources"]:
                 row["sources"].append(source)
+        elif not item.get("material_id"):
+            # Keep unresolved provenance: another SDS must not hide this source.
+            source = {"document_id": item.get("document_id"), "filename": item.get("filename"),
+                      "original_name": name, "group": "product", "group_reason": "source_unavailable"}
+            if source not in row["sources"]:
+                row["sources"].append(source)
         if item.get("material_id"):
             row["material_ids"].append(item["material_id"])
             row.update(registered=True, material_id=row["material_ids"][0])

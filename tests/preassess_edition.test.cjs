@@ -1124,6 +1124,54 @@ for (const lang of ['ko', 'en', 'id']) test(`real ${lang} material groups keep a
   assert.ok(app.get('main').textContent.includes(dict[lang].suspect_form_instruction));
 });
 
+for (const lang of ['ko', 'en', 'id']) test(`real ${lang} alcohol review rows retain evidence as text`, async () => {
+  const app = await appHarness('auditor', lang);
+  const review = [{uid: 'ing.ethanol', category: 'alcohol'}];
+  const filename = 'source_<img src=x>.pdf', evidence = 'Ethanol 70% <b> & sample';
+  Object.assign(app.model.draft.sections.materials, {
+    grounds: [{code: 'PROCESSING_AID_ALCOHOL_REVIEW', name: 'Ethanol', filename,
+      text_by_lang: {[lang]: dict[lang].processing_aid_alcohol_review},
+      review_restrictions: review, evidence: [evidence]}],
+    material_groups: [{key: 'processing_aid', rows: [{name: 'Ethanol', preassessment_verdict: 'ready',
+      review_restrictions: review, sources: [{filename}]}]}],
+    risk_keywords: [{name: 'Ethanol', filename, evidence: [evidence], disposition: 'risk_keyword',
+      review_restrictions: review}]
+  });
+  await app.click(app.company);
+  for (const className of ['material-judgments', 'risk_keywords']) {
+    const list = app.all().find(n => n.className === className);
+    assert.ok(list.textContent.includes(dict[lang].processing_aid_alcohol_review));
+    assert.ok(list.textContent.includes(filename));
+  }
+  const section = app.all().find(n => n.className === 'card material-section');
+  const grounds = section.children.find(n => n.tagName === 'ul');
+  assert.equal(grounds.children.length, 1);
+  for (const value of ['Ethanol', filename, evidence]) assert.ok(grounds.textContent.includes(value));
+  assert.equal(app.all().filter(n => n.tagName === 'img' || n.tagName === 'b').length, 0);
+});
+
+for (const lang of ['ko', 'en', 'id']) test(`final ${lang} alcohol block removes advisory badges everywhere`, async () => {
+  const app = await appHarness('auditor', lang);
+  const restrictions = [{uid: 'ing.ethanol', category: 'alcohol'}];
+  Object.assign(app.model.draft.sections.materials, {
+    verdict: 'supplement',
+    grounds: [{code: 'PREASSESSMENT_RESTRICTED', text_by_lang: {[lang]: dict[lang].preassessment_supplement},
+      restrictions, blocking: true}],
+    material_groups: [{key: 'processing_aid', rows: [{name: 'Ethanol', preassessment_verdict: 'supplement',
+      restrictions, review_restrictions: [], sources: [{filename: 'bundle.pdf'}]}]}],
+    risk_keywords: [{name: 'Ethanol', filename: 'bundle.pdf', disposition: 'risk_keyword',
+      evidence: ['Product Ingredients: Ethanol 15%'], restrictions, review_restrictions: []}]
+  });
+  await app.click(app.company);
+  const row = app.all().find(n => n.className === 'material-judgments');
+  assert.ok(row.textContent.includes('Ethanol'));
+  assert.ok(row.textContent.includes(dict[lang].preassessment_supplement));
+  assert.ok(!row.textContent.includes(dict[lang].preassessment_ready));
+  const section = app.all().find(n => n.className === 'card material-section');
+  assert.ok(!section.textContent.includes(dict[lang].processing_aid_alcohol_review));
+  assert.ok(section.textContent.includes('Product Ingredients: Ethanol 15%'));
+});
+
 test('applicant result and history resolve document labels without exposing internal codes', async () => {
   const app = await appHarness();
   app.model.status = 'supplement'; app.model.result = {verdict: 'supplement', sections: {},

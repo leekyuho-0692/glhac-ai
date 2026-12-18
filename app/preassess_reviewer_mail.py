@@ -91,6 +91,8 @@ def priority_table(draft, lang, tr):
     for row in preassess_cases.priority_rows(draft):
         code = row.get("code", "")
         text = (row.get("text_by_lang") or {}).get(lang) or row.get("text", "")
+        if row.get("review_restrictions"):
+            text = " · ".join(filter(None, [text, row.get("name"), *(row.get("evidence") or [])]))
         conflicts = row.get("conflicts", []) if code == "OWNERSHIP_MISMATCH" else []
         if code == "OWNERSHIP_MISMATCH" and not conflicts:
             # Older snapshots may contain only the rendered field/reason pairs.
@@ -178,13 +180,14 @@ def render(case_id, company, draft, lang, *, at):
     group_rows = [(tr.get("material_group_" + g.get("key", ""), tr["other"]), len(g.get("rows", []))) for g in groups]
     tables.append((tr["reviewer_material_groups"], [tr["intake_mail_category"], tr["reviewer_count"]], group_rows))
     relevant = [r for r in materials if r.get("needs_confirmation") or r.get("certificate_review_required")
-                or r.get("blocked") or r.get("preassessment_verdict") == "supplement"]
+                or r.get("blocked") or r.get("preassessment_verdict") == "supplement" or r.get("review_restrictions")]
     tables.append((tr["intake_mail_materials"], [tr["intake_mail_material"], tr["intake_mail_makers"], tr["qc_judgment"],
                                               tr["material_evidence_tier"], tr["reason"]],
         [(r.get("name") or r.get("value", ""), mail._makers(r) or "—",
           tr.get("preassessment_" + (r.get("preassessment_verdict") or ""), "—"),
           tr.get("material_evidence_" + r.get("evidence_tier", ""), "—"),
-          " / ".join(tr.get("risk_" + k, k) for k in r.get("risk_reasons", [])) or tr["needs_confirmation"])
+          " / ".join([*([tr["processing_aid_alcohol_review"]] if r.get("review_restrictions") else []),
+                      *(tr.get("risk_" + k, k) for k in r.get("risk_reasons", []))]) or tr["needs_confirmation"])
          for r in relevant]))
     keyword_rows = []
     for finding in risk_keywords:
@@ -195,7 +198,8 @@ def render(case_id, company, draft, lang, *, at):
             evidence = [evidence]
         keyword_rows.append((finding.get("name") or finding.get("uid") or "—",
             finding.get("filename") or "—",
-            tr.get("keyword_" + (finding.get("disposition") or ""), "—"),
+            " / ".join([*([tr["processing_aid_alcohol_review"]] if finding.get("review_restrictions") else []),
+                        tr.get("keyword_" + (finding.get("disposition") or ""), "—")]),
             "\n".join(str(value) for value in evidence)))
     if keyword_rows:
         tables.append((tr["risk_keywords"], [tr["intake_mail_material"], tr["intake_mail_filename"],

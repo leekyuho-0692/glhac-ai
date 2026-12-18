@@ -40,10 +40,34 @@ def material_ontology(db, material, *, ontology=None, ontology_index=None):
             or numbers.intersection(screening.extract_e_numbers(item.e_number or ""))]
 
 
+def _is_preassessment_alcohol(uid, category, status):
+    return category == "alcohol" and (status == "haram" or uid == "ing.ethanol")
+
+
 def is_preassessment_restricted(uid, category, status):
     """Shared ontology criterion for pork/alcohol pre-assessment restrictions."""
-    return ((category == "alcohol" and (status == "haram" or uid == "ing.ethanol"))
+    return (_is_preassessment_alcohol(uid, category, status)
             or (status == "haram" and (uid in ("ing.pork", "ing.lard") or uid.startswith("ing.pork_"))))
+
+
+def is_pork(uid):
+    return uid in ("ing.pork", "ing.lard") or str(uid or "").startswith("ing.pork_")
+
+
+def split_processing_aid_alcohol(restrictions, processing_aid: bool, *, ontology_index=None):
+    """Only verified alcohol identities may use the separately proven SDS exception."""
+    restrictions = list(restrictions)
+    if not processing_aid or any(is_pork(r.get("uid")) for r in restrictions):
+        return restrictions, []
+    blocking, review = [], []
+    by_uid = (ontology_index or {}).get("by_uid", {})
+    for restriction in restrictions:
+        uid = restriction.get("uid") or ""
+        item = by_uid.get(uid)
+        alcohol = bool(uid and (uid == "ing.ethanol" or item and item.category == "alcohol"))
+        target = review if alcohol else blocking
+        target.append(restriction)
+    return blocking, review
 
 
 def preassessment_restrictions(db, material, *, ontology_index=None):

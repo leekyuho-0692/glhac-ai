@@ -31,7 +31,7 @@ from starlette.routing import get_route_path
 
 from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
 from .. import preassess_mail, preassess_cases, preassess_reviewer_mail, preassess_facility
-from .. import mail_features, material_tiers, preassess_quick_check as quick_check
+from .. import mail_features, material_tiers, preassess_sds, preassess_quick_check as quick_check
 
 
 def enabled():
@@ -700,6 +700,39 @@ def _build_draft(db, c, docs, *, sources=None):
     # Evidence tiers and stored main-assessment BLOCKs remain advisory here.
     registered = {m.material_id: m for m in sources.get("materials", [])}
     restrictions = []
+    by_document = {d.document_id: d for d in docs if d.document_id}
+    original_documents = {}
+    for original in sources.get("all_docs", docs):
+        did = sources.get("duplicates", {}).get(original.document_id, original.document_id)
+        original_documents.setdefault(did, []).append(original)
+    alcohol_reviews, blocked_reviews = {}, set()
+
+    def alcohol_evidence(document_id, restriction, name, evidence=None):
+        doc = by_document.get(document_id) if document_id else None
+        if not doc:
+            return []
+        try:
+            # Duplicate projection may build text_full from excerpts. Check
+            # original inputs before trusting that synthetic combined body.
+            originals = original_documents.get(document_id, [])
+            if not originals or any(not preassess_sds.complete_document(d.text_full, d.fields)
+                                    for d in originals):
+                return []
+            return preassess_sds.processing_aid_alcohol_evidence(
+                doc.text_full, restriction.get("uid"), name=name, evidence=evidence, fields=doc.fields,
+                ontology_index=ontology_index)
+        except Exception:
+            return []  # An unavailable document-wide decision cannot grant an exception.
+
+    def remember_alcohol_review(restriction, document_id, name, evidence):
+        key = (document_id, restriction["uid"])
+        ground = alcohol_reviews.setdefault(key, {
+            **_ground("materials", "PROCESSING_AID_ALCOHOL_REVIEW", "processing_aid_alcohol_review"),
+            "uid": restriction["uid"], "name": name, "document_id": document_id,
+            "filename": by_document[document_id].filename, "evidence": [],
+            "review_restrictions": [restriction], "blocking": False, "priority": "high"})
+        ground["evidence"] = list(dict.fromkeys([*ground["evidence"], *evidence]))
+
     for row in material_rows:
         matches = {}
         candidates = [registered[mid] for mid in row.get("material_ids", []) if mid in registered]
@@ -708,10 +741,23 @@ def _build_draft(db, c, docs, *, sources=None):
         for material in candidates:
             matches.update((r["uid"], r) for r in material_tiers.preassessment_restrictions(
                 db, material, ontology_index=ontology_index))
-        row["preassessment_verdict"] = "supplement" if matches else "ready"
-        row["restrictions"] = list(matches.values())
+        row_sources = row.get("sources") or []
+        source_evidence = {(r["uid"], i): alcohol_evidence(source.get("document_id"), r,
+            source.get("original_name") or row.get("name", ""))
+            for r in matches.values() for i, source in enumerate(row_sources)}
+        processing_aid = bool(row_sources and not row.get("registered") and not row.get("material_ids")
+                              and source_evidence and all(source_evidence.values()))
+        blocking, review = material_tiers.split_processing_aid_alcohol(
+            matches.values(), processing_aid=processing_aid, ontology_index=ontology_index)
+        row["restrictions"] = blocking
+        row["review_restrictions"] = review
         restrictions.extend({**r, "name": row.get("name", ""), "material_ids": row.get("material_ids", [])}
-                            for r in matches.values())
+                            for r in blocking)
+        blocked_reviews.update((s.get("document_id"), r["uid"]) for s in row_sources for r in blocking)
+        for restriction in review:
+            for i, source in enumerate(row_sources):
+                remember_alcohol_review(restriction, source["document_id"], row.get("name", ""),
+                                        source_evidence[(restriction["uid"], i)])
     # Only reproduced source evidence can restrict a case; stale keywords,
     # negative declarations and unrelated SDS contexts stay informational.
     for finding in presentation["risk_keywords"]:
@@ -719,11 +765,45 @@ def _build_draft(db, c, docs, *, sources=None):
             continue
         evidence = finding.get("evidence") or []
         text = "; ".join(evidence) if isinstance(evidence, list) else evidence
-        for restriction in material_tiers.preassessment_restrictions(db, SimpleNamespace(
-                name=text, note="", matched_uid=finding.get("uid"), e_number=None), ontology_index=ontology_index):
+        matches = material_tiers.preassessment_restrictions(db, SimpleNamespace(
+            name=text, note="", matched_uid=finding.get("uid"), e_number=None), ontology_index=ontology_index)
+        located = alcohol_evidence(finding.get("document_id"), finding, finding.get("name", ""), evidence or None)
+        processing_aid = bool(located and finding.get("uid") and
+            all(r["uid"] == finding["uid"] and (finding.get("document_id"), r["uid"]) not in blocked_reviews
+                for r in matches))
+        blocking, review = material_tiers.split_processing_aid_alcohol(
+            matches, processing_aid=processing_aid, ontology_index=ontology_index)
+        finding["restrictions"] = blocking
+        finding["review_restrictions"] = review
+        for restriction in blocking:
             restrictions.append({**restriction, "name": finding.get("name", ""),
                                  "document_id": finding.get("document_id"), "filename": finding.get("filename"),
                                  "evidence": evidence})
+        blocked_reviews.update((finding.get("document_id"), r["uid"]) for r in blocking)
+        for restriction in review:
+            remember_alcohol_review(restriction, finding["document_id"], finding.get("name", ""), located)
+    # Finalize only after every source path has spoken. Merged rows can connect
+    # several documents, so propagate revoked reviews until no decision changes.
+    decisions = [(row, [s.get("document_id") for s in row.get("sources", [])]) for row in material_rows]
+    decisions += [(finding, [finding.get("document_id")]) for finding in presentation["risk_keywords"]]
+    changed = True
+    while changed:
+        changed = False
+        for item, document_ids in decisions:
+            revoked = [r for r in item.get("review_restrictions", [])
+                       if any((did, r["uid"]) in blocked_reviews for did in document_ids)]
+            if not revoked:
+                continue
+            changed = True
+            item["review_restrictions"] = [r for r in item["review_restrictions"] if r not in revoked]
+            item["restrictions"].extend(revoked)
+            restrictions.extend({**r, "name": item.get("name", ""),
+                                 **{k: item[k] for k in ("material_ids", "document_id", "filename", "evidence")
+                                    if k in item}} for r in revoked)
+            blocked_reviews.update((did, r["uid"]) for did in document_ids for r in revoked)
+    for row in material_rows:
+        row["preassessment_verdict"] = "supplement" if row["restrictions"] else "ready"
+    reasons.extend(ground for key, ground in alcohol_reviews.items() if key not in blocked_reviews)
     measurements = _edition_measurements(db, c.case_id, docs)
     halal_parameters = {"ethanol_pct", "pork_dna"}
     exclusions = []
@@ -1854,6 +1934,9 @@ def build_report_pdf(db, c, lang, *, draft=None, draft_only=False, result=...):
             blocks.append({"type": "heading", "text": tr[key], "level": 2})
             for ground in section.get("grounds", []):
                 blocks.append({"type": "para", "text": (ground.get("text_by_lang") or {}).get(lang) or ground.get("text") or ground["code"]})
+                if ground.get("review_restrictions"):
+                    blocks.append({"type": "para", "text": " · ".join(filter(None, [
+                        ground.get("name"), ground.get("filename"), *(ground.get("evidence") or [])]))})
             if key == "materials":
                 blocks.append({"type": "heading", "text": tr["material_judgments"], "level": 2})
             for item in section.get("materials", []):
@@ -1862,13 +1945,15 @@ def build_report_pdf(db, c, lang, *, draft=None, draft_only=False, result=...):
                     tr["preassessment_" + item["preassessment_verdict"]] if item.get("preassessment_verdict")
                     else tr["needs_confirmation"] if item["needs_confirmation"] else "PASS",
                     *([tr["material_evidence_" + item["evidence_tier"]]] if item.get("evidence_tier") else []), *reasons,
-                    *item.get("certificate_numbers", [])])})
+                    *item.get("certificate_numbers", []),
+                    *([tr["processing_aid_alcohol_review"]] if item.get("review_restrictions") else [])])})
             for item in section.get("confirmation_needed", []):
                 blocks.append({"type": "para", "text": " · ".join([str(item.get("value", "")),
                     tr["preassessment_" + item["preassessment_verdict"]] if item.get("preassessment_verdict") else tr["needs_confirmation"],
                     *([tr["material_evidence_" + item["evidence_tier"]]] if item.get("evidence_tier") else []),
                     *[tr["risk_" + code] for code in item.get("risk_reasons", [])],
-                    *item.get("certificate_numbers", [])])})
+                    *item.get("certificate_numbers", []),
+                    *([tr["processing_aid_alcohol_review"]] if item.get("review_restrictions") else [])])})
             if section.get("risk_keywords"):
                 blocks.append({"type": "heading", "text": tr["risk_keywords"], "level": 2})
                 for finding in section["risk_keywords"]:
@@ -1877,7 +1962,8 @@ def build_report_pdf(db, c, lang, *, draft=None, draft_only=False, result=...):
                         evidence = [evidence]
                     blocks.append({"type": "para", "text": " · ".join(filter(None, [
                         finding.get("name"), finding.get("filename"),
-                        tr.get("keyword_" + finding.get("disposition", ""), ""), *evidence]))})
+                        tr.get("keyword_" + finding.get("disposition", ""), ""),
+                        *([tr["processing_aid_alcohol_review"]] if finding.get("review_restrictions") else []), *evidence]))})
             if section.get("suspect_candidates"):
                 blocks.append({"type": "heading", "text": tr["suspect_candidates"], "level": 2})
                 for item in section["suspect_candidates"]:

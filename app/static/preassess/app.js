@@ -1084,6 +1084,10 @@
         if (ground.param_key && ground.filename) item.append(el('p', ground.filename));
         if (ground.param_key && ground.reason_text) item.append(el('p', ground.reason_text));
         if (ground.param_key && typeof ground.evidence === 'string') item.append(el('p', ground.evidence));
+        if (ground.review_restrictions?.length) {
+          item.append(el('p', [ground.name, ground.filename].filter(Boolean).join(' · ')));
+          for (const evidence of ground.evidence || []) item.append(el('p', evidence));
+        }
         list.append(item);
       }
       for (const step of section.process_steps || []) list.append(el('li', step));
@@ -1101,6 +1105,7 @@
               : material.status ? t('material_status_' + material.status)
               : (material.needs_confirmation ? t('needs_confirmation') : 'PASS');
             const row = el('li', (material.name || material.value) + ' · ' + status);
+            if (material.review_restrictions?.length) row.append(el('span', t('processing_aid_alcohol_review'), 'badge'));
             if (material.evidence_tier) row.append(el('span', t('material_evidence_' + material.evidence_tier), 'badge'));
             for (const reason of material.risk_reasons || []) row.append(el('span', t('risk_' + reason), 'badge'));
             for (const number of material.certificate_numbers || []) row.append(el('span', number, 'badge'));
@@ -1135,6 +1140,7 @@
           for (const finding of section[field]) {
             const row = el('li', (finding.name || finding.declaration) + ' · ' + finding.filename);
             if (finding.disposition) row.append(el('span', t('keyword_' + finding.disposition), 'badge'));
+            if (finding.review_restrictions?.length) row.append(el('span', t('processing_aid_alcohol_review'), 'badge'));
             if (finding.reason) row.append(el('p', t('context_' + finding.reason)));
             for (const evidence of Array.isArray(finding.evidence) ? finding.evidence : [finding.evidence]) {
               if (evidence) row.append(el('p', evidence));
