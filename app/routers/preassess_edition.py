@@ -155,10 +155,9 @@ def _case(db, case_id, user, *, finalize=False):
     if role == "applicant" and not finalize and bool(c.org_id) and c.org_id == user.get("org_id"):
         return c
     if role == "auditor":
-        assigned = _assignment(db, case_id).get("auditor_id") == user["uid"]
-        if assigned:
-            return c
-    raise HTTPException(403, {"code": "NOT_ASSIGNED" if role == "auditor" else "NOT_AUTHORIZED"})
+        # 2026-12-21 사용자 지시: 사전심사판에서는 배정과 상관없이 오디터 모두가 확인한다.
+        return c
+    raise HTTPException(403, {"code": "NOT_AUTHORIZED"})
 
 
 def _guard_intake(path, method, authorization):
@@ -1390,7 +1389,7 @@ def _case_data(db, c, user, *, detail=False, lang=None):
         if user["role"] in ("auditor", "admin"):
             data["draft"] = _event_data(draft)
             data["review_outdated"] = data["draft_outdated"]
-            data["can_finalize"] = not closed and (user["role"] == "admin" or asg.get("auditor_id") == user["uid"])
+            data["can_finalize"] = not closed  # admin·오디터 모두(12-21 사용자 지시)
             all_cases = db.query(_m.models.CaseApplication).all()
             assignments = _m._ops_latest_assignment(db, [row.case_id for row in all_cases])
             data["duplicate_cases"] = preassess_cases.duplicate_map(db, all_cases, assignments, user).get(c.case_id, [])

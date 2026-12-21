@@ -111,8 +111,7 @@ def duplicate_map(db, cases, assignments=None, user=None):
         result[cid] = [{"case_id": oid, "org_id": by_id[oid].org_id,
                         "company_name": None if pe.company_name_pending(by_id[oid].company_name) else by_id[oid].company_name,
                         "href": "/pre/?case=" + oid,
-                        "can_open": not user or user["role"] == "admin" or
-                            (assignments or {}).get(oid, {}).get("auditor_id") == user["uid"]}
+                        "can_open": not user or user["role"] in ("admin", "auditor")}
                        for oid in sorted(ids)]
     return result
 
@@ -141,8 +140,6 @@ def list_items(db, cases, user):
     items = []
     for c in cases:
         asg = assignments[c.case_id]
-        if user["role"] == "auditor" and asg.get("auditor_id") != user["uid"]:
-            continue
         events = grouped[c.case_id]
         draft = latest(events, "pe.draft")
         final = current_result(events, draft)

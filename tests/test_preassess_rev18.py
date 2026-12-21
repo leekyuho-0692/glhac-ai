@@ -245,7 +245,7 @@ def test_applicant_reprocess_authorization_and_worker_identity(client, actors, m
     monkeypatch.setattr(m, "_autoparse_q", queue.Queue())
     monkeypatch.setattr(m, "_autoparse_inflight", set())
     path = f"/pe/cases/{cid}/documents/{did}/reprocess"
-    for who in ("other", "auditor", "consultant"):
+    for who in ("other", "consultant"):  # 12-21: 오디터는 모두 사전심사에 들어온다
         assert client.post(path, headers=actors[who]["headers"]).status_code == 403
     assert client.post(path, headers=actors["applicant"]["headers"]).status_code == 200
     item = m._autoparse_q.get_nowait()

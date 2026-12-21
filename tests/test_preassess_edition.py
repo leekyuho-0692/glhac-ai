@@ -431,15 +431,20 @@ def test_private_drafts_lists_current_assignment_and_file_abac(client, actors):
     assert d["status"] == "in_review" and d["result"] is None
     assert client.get(f"/pe/cases/{cid}", headers=actors["reviewer"]["headers"]).json()["draft"]
     assert cid in [c["case_id"] for c in client.get("/pe/cases", headers=actors["reviewer"]["headers"]).json()["items"]]
-    for who in ("other", "auditor", "consultant"):
+    for who in ("other", "consultant"):
         for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents", f"/documents/{did}/file", f"/pe/cases/{cid}/report.pdf"):
             assert client.get(path, headers=actors[who]["headers"]).status_code == 403, path
         assert client.post(f"/pe/cases/{cid}/finalize", headers=actors[who]["headers"], json=finalize_body()).status_code == 403
+    # 12-21 사용자 지시: 배정되지 않은 오디터도 사전심사를 보고 확정할 수 있다.
+    for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents"):
+        assert client.get(path, headers=actors["auditor"]["headers"]).status_code == 200, path
+    assert client.get(f"/pe/cases/{cid}", headers=actors["auditor"]["headers"]).json()["can_finalize"]
+    assert cid in [c["case_id"] for c in client.get("/pe/cases", headers=actors["auditor"]["headers"]).json()["items"]]
     with SessionLocal() as db:
         c = db.get(models.CaseApplication, cid)
         m.sm.record_event(db, c, c.status, c.status, "ops.auditor_assigned", "admin", actors["admin"]["uid"],
                           {"auditor_id": actors["auditor"]["uid"], "auditor_name": actors["auditor"]["username"]}); db.commit()
-    assert client.get(f"/cases/{cid}/documents", headers=actors["reviewer"]["headers"]).status_code == 403
+    assert client.get(f"/cases/{cid}/documents", headers=actors["reviewer"]["headers"]).status_code == 200
 
 
 def test_finalize_validation_and_supplement_resubmit(client, actors):
@@ -556,14 +561,23 @@ def test_suspect_candidates_are_retained_without_mutating_sources(client, actors
         assert before == {d.document_id: d.fields for d in db.query(models.DocumentAsset).filter_by(case_id=cid)}
 
 
-def test_co_assignment_does_not_grant_edition_access(client, actors):
+def test_every_auditor_has_edition_access(client, actors):
+    """12-21 사용자 지시: 배정·공동배정과 상관없이 오디터 모두가 사전심사를 보고 확인한다."""
     cid = create(client, actors); did = documents(cid); submit(client, actors, cid)
     with SessionLocal() as db:
         db.add(models.CaseAuditor(case_id=cid, user_id=actors["co"]["uid"], role="co")); db.commit()
-    assert client.get("/pe/cases", headers=actors["co"]["headers"]).json()["items"] == []
-    for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents", f"/documents/{did}/file", f"/pe/cases/{cid}/report.pdf"):
-        assert client.get(path, headers=actors["co"]["headers"]).status_code == 403
-    assert client.post(f"/pe/cases/{cid}/finalize", headers=actors["co"]["headers"], json=finalize_body()).status_code == 403
+    assert cid in [c["case_id"] for c in client.get("/pe/cases", headers=actors["co"]["headers"]).json()["items"]]
+    for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents"):
+        assert client.get(path, headers=actors["co"]["headers"]).status_code == 200, path
+    assert client.get(f"/pe/cases/{cid}", headers=actors["co"]["headers"]).json()["can_finalize"]
+    assert did
+
+
+def test_main_app_keeps_assignment_rule_for_auditors(client, actors, monkeypatch):
+    """사전심사판이 꺼진 본 앱에서는 배정되지 않은 오디터가 여전히 막힌다."""
+    cid = create(client, actors); documents(cid); submit(client, actors, cid)
+    monkeypatch.delenv("GLHAC_EDITION")
+    assert client.get(f"/cases/{cid}/documents", headers=actors["auditor"]["headers"]).status_code == 403
 
 
 def test_upload_endpoint_is_reused_and_finalize_rejects_stale_document(client, actors):
@@ -2596,9 +2610,10 @@ def test_intake_notice_language_fallback_without_body(client, actors, intake_mai
 
 def test_intake_notice_other_company_cannot_read_or_submit(client, actors, intake_mail):
     cid = create(client, actors); documents(cid); submit(client, actors, cid)
-    for who in ("other", "auditor", "consultant"):
+    for who in ("other", "consultant"):
         assert client.get(f"/pe/cases/{cid}?lang=ko", headers=actors[who]["headers"]).status_code == 403
         assert client.post(f"/pe/cases/{cid}/submit", headers=actors[who]["headers"], json={}).status_code == 403
+    assert client.post(f"/pe/cases/{cid}/submit", headers=actors["auditor"]["headers"], json={}).status_code == 403
     assert public_intake(client, actors, cid, who="reviewer")["intake_notice"]["status"] == "sent"
     assert len(intake_mail) == 1
 
@@ -2732,7 +2747,7 @@ def test_manual_resend_checks_assignment_active_lease_and_dedup(client, actors, 
     cid = create(client, actors); complete_intake(cid)
     claim = abandon_intake_notice(client, actors, cid, monkeypatch)
     url = f"/pe/cases/{cid}/intake-notice/resend"
-    allowed = who in ("reviewer", "admin")
+    allowed = who in ("reviewer", "admin", "auditor", "co")  # 12-21: 오디터 모두
     assert client.post(url, headers=actors[who]["headers"]).status_code == (409 if allowed else 403)
     assert not intake_mail  # Even an authorized resend cannot steal an active lease.
     expire_notice_clock(monkeypatch, claim)

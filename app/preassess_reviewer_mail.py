@@ -392,6 +392,25 @@ def queue(db, c, draft, reviewer, actor, *, manual=False):
     _record(db, c, payload, actor)
 
 
+def recipients(db, reviewer):
+    """보고서를 받을 사람: 활성 admin·오디터 중 메일을 등록한 사람(배정 담당자가 먼저).
+
+    2026-12-21 사용자 지시 — 각자 등록한 메일로 보낸다. 같은 주소는 한 번만.
+    """
+    pe = _pe()
+    users = (pe._m.models.User,)
+    rows = db.query(*users).filter(pe._m.models.User.role.in_(("admin", "auditor"))).all()
+    rows.sort(key=lambda u: (not reviewer or u.user_id != reviewer.user_id, u.role != "admin", u.username))
+    seen, found = set(), []
+    for user in rows:
+        email = (user.contact_email or "").strip()
+        if not email or email.lower() in seen or pe._m._user_suspended(db, user.user_id):
+            continue
+        seen.add(email.lower())
+        found.append((user.user_id, email))
+    return found
+
+
 def status(db, case_id, draft):
     return preassess_cases.report_status(_current(db, case_id, draft.event_id)) if draft else None
 
@@ -432,8 +451,9 @@ def deliver(case_id, draft_id):
                 return
             reviewer_id = pe._assignment(db, case_id).get("auditor_id")
             reviewer = db.get(pe._m.models.User, reviewer_id) if reviewer_id else None
-            recipient = (reviewer.contact_email or "").strip() if reviewer else ""
-            payload.update(reviewer_id=reviewer_id, to=recipient)
+            people = recipients(db, reviewer)
+            recipient = ", ".join(email for _, email in people)
+            payload.update(reviewer_id=reviewer_id, to=recipient, recipient_ids=[uid for uid, _ in people])
             if pe._m.sm.is_terminal(c.status):
                 payload.update(status="skipped_closed")
             elif not reviewer or reviewer.role not in ("admin", "auditor") or pe._m._user_suspended(db, reviewer.user_id):
@@ -468,7 +488,7 @@ def deliver(case_id, draft_id):
                                                draft.payload or {}, payload["lang"], at=draft.created_at.isoformat())
             pdf = render_pdf(markup, title=pe._dictionary()[payload["lang"]]["reviewer_mail_title"],
                              document_no=document_no, digest=digest)
-            payload["content_hash"] = hashlib.sha256(json.dumps([draft_id, recipient, payload["lang"], subject, text, markup,
+            payload["content_hash"] = hashlib.sha256(json.dumps([draft_id, sorted(e for _, e in people), payload["lang"], subject, text, markup,
                 hashlib.sha256(pdf).hexdigest()], ensure_ascii=False).encode()).hexdigest()
             with pe._m.SessionLocal() as db:
                 c = pe._m._lock_case(db, case_id)
@@ -487,9 +507,21 @@ def deliver(case_id, draft_id):
                 db.commit()
             if payload["status"] != "sending":
                 return
-            pe.mail_delivery.send(recipient, subject, text, markup, subject_prefix="", attachments=[{
-                "filename": f"{document_no}_{case_id}.pdf", "content_type": "application/pdf", "data": pdf}])
-            result = "sent"
+            # 받는 사람마다 따로 보낸다. 이미 받은 사람은 다시 시도할 때 건너뛴다.
+            delivered = list(payload.get("delivered") or [])
+            failed = False
+            for uid, email in people:
+                if uid in delivered:
+                    continue
+                try:
+                    pe.mail_delivery.send(email, subject, text, markup, subject_prefix="", attachments=[{
+                        "filename": f"{document_no}_{case_id}.pdf", "content_type": "application/pdf", "data": pdf}])
+                    delivered.append(uid)
+                except Exception:
+                    failed = True
+                    pe._m.log.exception("PE_REVIEWER_REPORT_SEND_FAILED case=%s recipient=%s", case_id, uid)
+            payload["delivered"] = delivered
+            result = "failed" if failed else "sent"
         except Exception:
             result = "failed"
             pe._m.log.exception("PE_REVIEWER_REPORT_SEND_FAILED case=%s", case_id)

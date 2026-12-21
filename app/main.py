@@ -1278,6 +1278,8 @@ def _assert_case_access(db, user, c):
         raise HTTPException(403, {"code": "ORG_FORBIDDEN", "hint": "현재 배정된 동반자만 볼 수 있습니다"})
     if role in CERTIFIER_ROLES:
         return
+    if role == "auditor" and os.environ.get("GLHAC_EDITION") == "preassess":
+        return  # 2026-12-21 사용자 지시: 사전심사판에서는 오디터 모두가 확인한다(본 앱은 배정 그대로)
     if c.org_id == user.get("org_id"):
         return
     if _is_my_client_org(db, user, c.org_id):

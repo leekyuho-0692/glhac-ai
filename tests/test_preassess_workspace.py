@@ -218,7 +218,7 @@ def test_duplicate_links_are_staff_only_and_close_preserves_evidence(client, act
     for secret in ("duplicate_cases", first, "Private other company", "reviewer_report", "recommendation"):
         assert secret not in json.dumps(public)
     path = f"/pe/cases/{second}/close-duplicate"
-    for who in ("applicant", "other", "auditor"):
+    for who in ("applicant", "other", "consultant"):
         assert client.post(path, headers=actors[who]["headers"], json={"reason": "Duplicate"}).status_code == 403
     assert client.post(path, headers=actors["reviewer"]["headers"], json={"reason": " "}).status_code == 422
     with SessionLocal() as db:
@@ -239,11 +239,12 @@ def test_duplicate_links_are_staff_only_and_close_preserves_evidence(client, act
     assert create(client, actors, "other") != second
 
 
-def test_nonduplicate_cannot_be_closed_and_unassigned_staff_cannot_open_links(client, actors):
+def test_nonduplicate_cannot_be_closed_and_any_auditor_can_open(client, actors):
     cid = create(client, actors)
     assert client.post(f"/pe/cases/{cid}/close-duplicate", headers=actors["admin"]["headers"],
                        json={"reason": "No collision"}).status_code == 409
-    assert client.get(f"/pe/cases/{cid}", headers=actors["auditor"]["headers"]).status_code == 403
+    assert client.get(f"/pe/cases/{cid}", headers=actors["auditor"]["headers"]).status_code == 200
+    assert client.get(f"/pe/cases/{cid}", headers=actors["consultant"]["headers"]).status_code == 403
 
 
 def test_staff_list_summary_uses_snapshots_and_constant_query_count(client, actors, monkeypatch):
@@ -375,6 +376,17 @@ def test_internal_writes_do_not_show_applicant_document_changed(client, actors, 
     assert client.post(f"/pe/cases/{cid}/finalize", headers=actors["reviewer"]["headers"], json=finalize_body()).status_code == 200
 
 
+@pytest.fixture(autouse=True)
+def only_this_test_staff(monkeypatch, request):
+    """시험 DB를 여러 시험이 함께 쓴다. 보고서 받는 사람은 이 시험이 만든 계정으로만 센다."""
+    if "actors" not in request.fixturenames:
+        return
+    people = request.getfixturevalue("actors")
+    mine = {person["uid"] for person in people.values()}
+    original = reports.recipients
+    monkeypatch.setattr(reports, "recipients", lambda db, reviewer: [p for p in original(db, reviewer) if p[0] in mine])
+
+
 @pytest.fixture
 def smtp(monkeypatch, actors):
     messages = []
@@ -421,7 +433,7 @@ def test_draft_sends_pdf_rendered_from_mail_html(client, actors, smtp, monkeypat
         assert markup.rstrip() == html
         assert attached_pdf == reports.render_pdf(html, title=pe._dictionary()[lang]["reviewer_mail_title"],
                                                   document_no=document_no, digest=draft.row_hash)
-        expected_hash = hashlib.sha256(json.dumps([draft.event_id, "reviewer@example.test", lang,
+        expected_hash = hashlib.sha256(json.dumps([draft.event_id, ["reviewer@example.test"], lang,
             subject, plain, html, hashlib.sha256(attached_pdf).hexdigest()], ensure_ascii=False).encode()).hexdigest()
         assert reports._current(db, cid, draft.event_id).payload["content_hash"] == expected_hash
     assert attached_pdf != endpoint.content
@@ -548,7 +560,7 @@ def test_report_queue_and_abandoned_lease_recover(client, actors, smtp, monkeypa
 def test_report_resend_permissions_and_live_lease(client, actors, smtp, monkeypatch):
     cid = create(client, actors); documents(cid); submit(client, actors, cid)
     path = f"/pe/cases/{cid}/reviewer-report/resend"
-    for who in ("applicant", "other", "auditor"):
+    for who in ("applicant", "other", "consultant"):
         assert client.post(path, headers=actors[who]["headers"]).status_code == 403
     assert client.post(path, headers=actors["reviewer"]["headers"]).status_code == 200
     assert len(smtp) == 2
@@ -784,3 +796,31 @@ def test_list_action_count_includes_current_staff_requests(client, actors):
     submit(client, actors, cid)
     assert client.post(f'/pe/cases/{cid}/finalize', headers=actors['reviewer']['headers'], json=finalize_body()).status_code == 200
     assert count() == 0
+
+
+def test_report_goes_to_each_staff_email_once(client, actors, smtp, monkeypatch):
+    """12-21 사용자 지시: admin·오디터 각자 등록한 메일로 따로 간다. 배정 담당자가 먼저, 같은 주소는 한 번,
+    메일 없는 사람·정지된 사람·신청자는 받지 않는다. 일부 실패 뒤 다시 보낼 때 이미 받은 사람은 건너뛴다."""
+    with SessionLocal() as db:
+        db.get(models.User, actors["admin"]["uid"]).contact_email = "admin@example.test"
+        db.get(models.User, actors["auditor"]["uid"]).contact_email = "auditor@example.test"
+        db.get(models.User, actors["co"]["uid"]).contact_email = "REVIEWER@example.test"  # 같은 주소
+        db.get(models.User, actors["applicant"]["uid"]).contact_email = "applicant@example.test"
+        db.commit()
+    failing = {"auditor@example.test"}
+    real = pe.mail_delivery.send
+    def send(to, *args, **kwargs):
+        if to in failing:
+            raise RuntimeError("smtp failed once")
+        return real(to, *args, **kwargs)
+    monkeypatch.setattr(pe.mail_delivery, "send", send)
+    cid = create(client, actors); documents(cid)
+    clock = fixed_notice_clock(monkeypatch, cid)
+    assert submit(client, actors, cid).status_code == 200
+    assert [m["To"] for m in smtp] == ["reviewer@example.test", "admin@example.test"]
+    report = events(cid, "pe.reviewer_report")[-1]
+    assert report["status"] == "failed" and report["delivered"] == [actors["reviewer"]["uid"], actors["admin"]["uid"]]
+    failing.clear()
+    clock.advance(60); reports.reap()
+    assert [m["To"] for m in smtp] == ["reviewer@example.test", "admin@example.test", "auditor@example.test"]
+    assert events(cid, "pe.reviewer_report")[-1]["status"] == "sent"
