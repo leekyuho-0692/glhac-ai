@@ -13,7 +13,10 @@ const template = bundle.match(/\bWf=`([\s\S]*?)`,zs=/)[1];
 const published = new Set(['keunggulan', 'berita', 'cakupan', 'prosedur', 'auditor',
   'struktur', 'halal-haram', 'ketentuan-logo', 'biaya', 'regulasi', 'layanan-kontak', 'kegiatan']);
 const destinations = {navAbout: '#about', navHalal: '#halal', navProcess: '/prosedur/', navServices: '/cakupan/'};
-const preAssessmentLinks = '[data-pre-assessment-menu], a[data-i18n="nav_pre"], a[href^="https://pre.glhac.co.kr"]';
+// 사전심사 '메뉴'만 센다. 신청 계열 버튼은 2026-12-21부터 사전점검으로 간다(data-pre-cta).
+const preAssessmentLinks = '[data-pre-assessment-menu], a[data-i18n="nav_pre"], a[href^="https://pre.glhac.co.kr"]:not([data-pre-cta])';
+const PRE = 'https://pre.glhac.co.kr/';
+const PRE_LABEL = {ko: '사전점검', en: 'Pre-assessment', id: 'Pra-penilaian'};
 
 async function fixture(t, query = '') {
   const errors = [];
@@ -60,12 +63,18 @@ function assertOpenPublication(document, originals, ref) {
   assert.equal(contact.getAttribute('href'), '#contact');
   assert.equal(contact.nextElementSibling, originals.navContact);
   assert.equal(menu.querySelector('a[data-board]'), originals.navContact);
-  for (const link of [originals.navContact, document.querySelector('[data-i18n="heroConsultBtn"]')]) {
-    const url = new URL(link.href);
-    assert.equal(url.pathname, '/board/');
-    assert.equal(url.searchParams.get('ref'), ref);
+  const board = new URL(originals.navContact.href);
+  assert.equal(board.pathname, '/board/');
+  assert.equal(board.searchParams.get('ref'), ref);
+  // 신청 계열 버튼은 모두 사전점검으로, 이름도 사전점검이다.
+  const language = ['en', 'id'].includes(document.documentElement.lang) ? document.documentElement.lang : 'ko';
+  for (const [selector, suffix] of [['header a.apply', ''], ['[data-i18n="heroConsultBtn"]', ''], ['[data-i18n="ctaBtn"]', ' →']]) {
+    const link = document.querySelector(selector);
+    assert.equal(link.getAttribute('href'), PRE, selector);
+    assert.equal(link.hasAttribute('target'), false, selector);
+    assert.equal(link.textContent, PRE_LABEL[language] + suffix, selector);
   }
-  assert.equal(new URL(document.querySelector('header a.apply').href).searchParams.get('ref'), ref);
+  assert.equal(document.querySelector('[data-apply-cta]').getAttribute('href'), PRE);
   const actual = new Set();
   for (const link of menu.querySelectorAll('[data-page-href]')) {
     assert.equal(link.hidden, false);
@@ -149,7 +158,7 @@ test('dropdown keyboard navigation and escape keep published links usable', asyn
   }
 });
 
-test('application retains its existing handoff with pre-assessment removed', async t => {
+test('application buttons go to pre-assessment without handoff', async t => {
   const {window, document, settle} = await fixture(t, '?ref=QA-123');
   const calls = [];
   window.localStorage.setItem('glhac_home_token', 'offline-test-token');
@@ -159,15 +168,15 @@ test('application retains its existing handoff with pre-assessment removed', asy
   };
   assert.equal(document.querySelector('header').querySelectorAll(preAssessmentLinks).length, 0);
   assert.equal(calls.length, 0);
-  const click = new window.MouseEvent('click', {bubbles: true, cancelable: true});
-  document.querySelector('header a.apply').dispatchEvent(click);
-  await settle();
-  assert.equal(click.defaultPrevented, true);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, 'https://glhac.co.kr/auth/handoff/issue');
-  assert.equal(calls[0].options.method, 'POST');
-  assert.equal(calls[0].options.headers.Authorization, 'Bearer offline-test-token');
-  assert.equal(window.location.hash, '#handoff-test');
+  for (const selector of ['header a.apply', '[data-i18n="heroConsultBtn"]', '[data-i18n="ctaBtn"]', '[data-apply-cta]']) {
+    const link = document.querySelector(selector);
+    link.addEventListener('click', event => event.preventDefault());  // 실제로 떠나지는 않게
+    const click = new window.MouseEvent('click', {bubbles: true, cancelable: true});
+    link.dispatchEvent(click);
+    await settle();
+    assert.equal(link.getAttribute('href'), PRE, selector);  // ?ref 도 붙이지 않는다(계정이 따로)
+  }
+  assert.equal(calls.length, 0);  // 사전점검은 계정이 따로라 인계코드를 받지 않는다
 });
 
 test('all 12 subpage headers keep pre-assessment removed on desktop, mobile and language changes', () => {

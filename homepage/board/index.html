@@ -201,7 +201,7 @@ input:focus,textarea:focus{outline:2px solid var(--gold-soft);outline-offset:-1p
         <button class="btn ghost" id="s-mine">내 담당</button>
         <button class="btn ghost" id="s-qr">내 QR</button>
         <span class="nav-sp"></span>
-        <button class="btn ghost" id="s-app">인증 시스템 열기 →</button>
+        <button class="btn ghost" id="s-app">사전점검 열기 →</button>
         <button class="btn ghost" id="s-out">로그아웃</button>
       </div>
       <div id="s-qrbox" class="hide" style="margin-top:18px"></div>
@@ -762,12 +762,8 @@ $("s-qr").onclick = async function(){
   }catch(e){ box.innerHTML="<div class='msg bad' style='display:block'>"+esc(emsg(e))+"</div>"; box.classList.remove("hide"); }
 };
 
-/* 로그인 상태 그대로 AI 시스템으로 — 다시 로그인시키지 않는다(인계코드) */
-$("s-app").onclick = async function(){
-  try{ var r = await api("/auth/handoff/issue", {method:"POST", body:"{}"});
-       location.href = r.redirect; }
-  catch(e){ location.href = API_BASE; }
-};
+/* 2026-12-21 사용자 지시: '인증 시스템 열기' → 사전점검(pre.glhac.co.kr). 계정이 따로라 인계하지 않는다. */
+$("s-app").onclick = function(){ location.href = "https://pre.glhac.co.kr/"; };
 
 if(tok()){
   staffUI(true, (localStorage.getItem("glhac_home_user")||"")+" · "+(localStorage.getItem("glhac_home_role")||""));

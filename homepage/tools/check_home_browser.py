@@ -21,7 +21,9 @@ PUBLISHED = ("keunggulan", "berita", "cakupan", "prosedur",
            "biaya", "regulasi", "layanan-kontak", "kegiatan")
 HOME_COPY = json.loads((Path(__file__).resolve().parents[2]
                        / "docs/homepage_source/home-patch/03_home_i18n.json").read_text())["replace_existing_keys"]
-PRE_ASSESSMENT_LINKS = '[data-pre-assessment-menu], a[data-i18n="nav_pre"], a[href^="https://pre.glhac.co.kr"]'
+PRE_ASSESSMENT_LINKS = '[data-pre-assessment-menu], a[data-i18n="nav_pre"], a[href^="https://pre.glhac.co.kr"]:not([data-pre-cta])'
+PRE = 'https://pre.glhac.co.kr/'
+PRE_LABEL = {'ko': '사전점검', 'en': 'Pre-assessment', 'id': 'Pra-penilaian'}
 
 
 def context_for(browser, width, language):
@@ -89,8 +91,8 @@ def interaction_check(page, language):
     for target in LANGUAGES:
         page.locator(f'{buttons} button[data-lang="{target}"]').click()
         expect(page.locator('html')).to_have_attribute('lang', target)
-        for key in ('heroDesc', 'heroConsultBtn'):
-            expect(page.locator(f'[data-i18n="{key}"]')).to_have_text(HOME_COPY[key][target])
+        expect(page.locator('[data-i18n="heroDesc"]')).to_have_text(HOME_COPY['heroDesc'][target])
+        expect(page.locator('[data-i18n="heroConsultBtn"]')).to_have_text(PRE_LABEL[target])
         assert page.evaluate("localStorage.getItem('glhac-language')") == target
         assert_all_published(page)
     page.locator(f'{buttons} button[data-lang="{language}"]').click()
@@ -132,11 +134,11 @@ def language_and_ref_check(browser, base):
         page = context.new_page()
         page.goto(base + '/?ref=QA-123', wait_until='load')
         expect(page.locator('header').locator(PRE_ASSESSMENT_LINKS)).to_have_count(0)
-        for selector in ('#root header a[data-board]', 'a[data-i18n=heroConsultBtn]', '#root header a.apply'):
-            assert 'ref=QA-123' in page.locator(selector).get_attribute('href'), selector
+        assert 'ref=QA-123' in page.locator('#root header a[data-board]').get_attribute('href')
+        for selector in ('a[data-i18n=heroConsultBtn]', '#root header a.apply', 'a[data-i18n=ctaBtn]'):
+            assert page.locator(selector).get_attribute('href') == PRE, selector
         page.goto(base + '/', wait_until='load')
-        for selector in ('#root header a[data-board]', 'a[data-i18n=heroConsultBtn]', '#root header a.apply'):
-            assert 'ref=' not in page.locator(selector).get_attribute('href'), selector
+        assert 'ref=' not in page.locator('#root header a[data-board]').get_attribute('href')
         requests = []
 
         def mock_handoff(route):
@@ -148,10 +150,11 @@ def language_and_ref_check(browser, base):
                           body=json.dumps({'redirect': base + '/?handoff=browser-check'}))
 
         page.route('**/auth/handoff/issue', mock_handoff)
+        page.route('https://pre.glhac.co.kr/**', lambda route: route.fulfill(status=200, body='pre'))
         page.evaluate("localStorage.setItem('glhac_home_token', 'browser-check-token')")
         page.locator('#root header a.apply').click()
-        page.wait_for_url('**/?handoff=browser-check')
-        assert requests.count('POST') == 1, requests
+        page.wait_for_url(PRE)
+        assert requests.count('POST') == 0, requests  # 사전점검은 인계하지 않는다
     finally:
         context.close()
     return checks

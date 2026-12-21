@@ -692,9 +692,9 @@ body.hslides .glhac-home-more:focus-visible{outline-color:var(--white)}
     id:'Tentang GLHAC — Benar sejak awal, bersama hingga akhir. Sertifikasi bukan tujuan akhir; pasar berikutnya adalah tujuan Anda.'
   };
 
-  /* 마지막 화면의 인증 신청 버튼 — 로그인 상태면 인계로 넘어간다(헤더와 같은 규칙). */
-  var APPLY_LABEL = {ko:'인증 신청 바로가기 →', en:'Apply for Certification →',
-                     id:'Ajukan Sertifikasi →'};
+  /* 마지막 화면의 바로가기 버튼 — 2026-12-21 사용자 지시로 사전점검(pre.glhac.co.kr)으로 간다. */
+  var APPLY_LABEL = {ko:'사전점검 바로가기 →', en:'Go to Pre-assessment →',
+                     id:'Ke Pra-penilaian →'};
   function addApplyButton(){
     var cta = document.querySelector('#contact .cta-box') || document.querySelector('#contact .wrap');
     if(!cta) return;
@@ -703,7 +703,7 @@ body.hslides .glhac-home-more:focus-visible{outline-color:var(--white)}
       a = document.createElement('a');
       a.setAttribute('data-apply-cta','1');
       a.className = 'hs-apply';
-      a.href = 'https://glhac.co.kr';
+      a.href = 'https://pre.glhac.co.kr/';
       a.rel = 'noopener';
       cta.appendChild(a);
     }
@@ -745,10 +745,38 @@ body.hslides .glhac-home-more:focus-visible{outline-color:var(--white)}
      ① 메뉴 '문의하기' → 익명 비공개 게시판(/board/)
      ② QR 로 들어온 ?ref= 를 기억 — 게시판 문의가 그 영업자 담당으로 붙는다
      ③ '인증 신청' 버튼: 로그인 상태면 다시 로그인시키지 않고 인계코드로 넘긴다
+     ④ 2026-12-21 사용자 지시: 신청 계열 버튼(머리글 인증 신청, 전문가 상담 신청, 인증 상담 신청,
+        마지막 바로가기)은 사전점검(pre.glhac.co.kr)으로 보낸다. 계정이 따로라 인계는 하지 않는다.
+        되돌리려면 PRE_CTA_ENABLED 를 false 로 바꾼다. 머리글 '사전심사' 메뉴는 여전히 뺀 상태다.
 */
 (function(){
   var APP = (window.GLHAC_API_BASE || "https://glhac.co.kr").replace(/\/+$/,"");
   var TK  = "glhac_home_token";
+  var PRE_CTA_ENABLED = true;
+  var PRE = "https://pre.glhac.co.kr/";
+  var PRE_LABEL = {ko:"사전점검", en:"Pre-assessment", id:"Pra-penilaian"};
+  var PRE_KEYS = {apply:"", heroConsultBtn:"", ctaBtn:" →"};   // 원래 화살표가 있던 것만 화살표
+  function preLang(){
+    var on = document.querySelector('.language-switcher .active, .language-switcher [aria-pressed="true"]');
+    var txt = ((on && on.textContent) || document.documentElement.lang || '').toLowerCase();
+    if(/english|^en/.test(txt)) return 'en';
+    if(/indone|^id/.test(txt)) return 'id';
+    return 'ko';
+  }
+  // ④ 신청 계열 버튼을 사전점검으로. 값이 이미 맞으면 건드리지 않는다(관찰자가 다시 돌지 않게).
+  function toPre(a){
+    var key = a.dataset.i18n, own = a.hasAttribute('data-apply-cta');
+    if(!PRE_CTA_ENABLED || !(own || Object.prototype.hasOwnProperty.call(PRE_KEYS, key))) return false;
+    if(a.dataset.preCta !== "1") a.dataset.preCta = "1";
+    if(a.dataset.handoff !== "1") a.dataset.handoff = "1";      // 인계 대상에서 뺀다
+    if(a.getAttribute("href") !== PRE) a.setAttribute("href", PRE);
+    if(a.hasAttribute("target")) a.removeAttribute("target");
+    if(!own){                                                   // 마지막 바로가기 글자는 그 버튼 스크립트가 맡는다
+      var want = PRE_LABEL[preLang()] + PRE_KEYS[key];
+      if(a.textContent !== want) a.textContent = want;
+    }
+    return true;
+  }
 
   // ② ?ref= 기억. 주소창에서 지워도 세션 동안 유지된다.
   var m = location.search.match(/[?&]ref=([A-Za-z0-9\-]+)/);
@@ -788,6 +816,7 @@ body.hslides .glhac-home-more:focus-visible{outline-color:var(--white)}
       if(a.getAttribute('href') !== href) a.setAttribute('href',href);
     });
     document.querySelectorAll('a[href]').forEach(function(a){
+      if(toPre(a)) return;
       var h = a.getAttribute("href")||"";
       // ① 문의하기 — #contact 앵커(CTA 로 내려가기만 한다)를 게시판으로
       // '전문가 상담 신청'(히어로)도 문의하기 게시판으로 보낸다.
@@ -823,6 +852,7 @@ body.hslides .glhac-home-more:focus-visible{outline-color:var(--white)}
   // SPA 가 언어 전환 등으로 다시 그리면 다시 걸어 준다
   var root = document.getElementById("root");
   if(root && window.MutationObserver) new MutationObserver(wire).observe(root,{childList:true,subtree:true});
+  if(window.MutationObserver) new MutationObserver(wire).observe(document.documentElement,{attributes:true,attributeFilter:['lang']});
 })();
 </script>
 
@@ -966,7 +996,7 @@ body.hslides .glhac-home-more:focus-visible{outline-color:var(--white)}
     // 이전 타임 슬라이드 메뉴 대신 GROUPS의 패키지 활동 메뉴를 사용한다.
     document.querySelectorAll('header a[data-kegiatan-menu]').forEach(function(a){ a.remove(); });
     if(!PRE_ASSESSMENT_MENU_ENABLED){
-      document.querySelectorAll('header a[data-pre-assessment-menu], header a[data-i18n="nav_pre"], header a[href^="https://pre.glhac.co.kr"]').forEach(function(a){ a.remove(); });
+      document.querySelectorAll('header a[data-pre-assessment-menu], header a[data-i18n="nav_pre"], header a[href^="https://pre.glhac.co.kr"]:not([data-pre-cta])').forEach(function(a){ a.remove(); });
     }
     document.querySelectorAll('#root header .menu').forEach(function(menu){
       var board = menu.querySelector('a[data-board], a[data-i18n="navContact"]');
