@@ -3,7 +3,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const state = {token: sessionStorage.getItem('pe.token'), user: null, dictionary: {}, config: {},
-    lang: localStorage.getItem('pe.lang'), signup: false, auth: false, quickCheck: null, quickConsent: false,
+    lang: localStorage.getItem('pe.lang'), signup: false, auth: false, quickCheck: null, quickConsent: false, quickDraft: null,
     quickChecks: {total: 0, items: []}, cases: [], selected: null, filter: '',
     uploads: [], uploadTask: null, submitting: false, extracting: false, controller: new AbortController(), editor: null,
     loading: false, documentFilter: 'all', documentGroups: {}, intakeExpanded: false, search: '', sort: 'updated'};
@@ -380,6 +380,7 @@
     const main = $('main'); main.className = 'band';
     const content = el('div', null, 'wrap'), form = el('form'); form.noValidate = true;
     const fields = {}, boxes = {}, errors = {}, radios = [], key = 'halal-pre-draft';
+    const draft = state.quickDraft ||= {files: [], chips: []};
     const section = (index, hint) => {
       const node = el('section'), heading = el('div', null, 'sh'), h2 = el('h2', t('qc_step_' + index));
       h2.id = 'qc-heading-' + index; node.setAttribute('aria-labelledby', h2.id);
@@ -388,8 +389,7 @@
     const requiredLabel = text => {const label = el('label', text, 'f'); label.append(el('em', '*')); return label;};
     const inputField = (parent, name, type, full, placeholder, maxLength = 200) => {
       const box = el('div', null, full ? 'full' : ''), label = requiredLabel(t('qc_' + name));
-      const input = el(type === 'textarea' ? 'textarea' : 'input');
-      if (type !== 'textarea') input.type = type;
+      const input = el('input'); input.type = type;
       input.id = 'qc-' + name; input.name = name; input.required = true; input.maxLength = maxLength;
       input.placeholder = t(placeholder); label.htmlFor = input.id;
       const msg = el('div', null, 'msg'); msg.id = input.id + '-error'; input.setAttribute('aria-describedby', msg.id);
@@ -418,19 +418,22 @@
     const categoryError = el('div', null, 'msg'); categoryError.id = 'qc-category-error';
     boxes.category = categoryBox; errors.category = categoryError;
     categoryBox.append(categoryLabel, cats, otherBox, categoryError); productGrid.append(categoryBox);
-    const ingredients = inputField(productGrid, 'ingredients', 'textarea', true, 'qc_ingredients_placeholder', 20000);
-    ingredients.label.append(el('small', t('qc_ingredients_separators')));
-    const chips = el('div', null, 'chips'); ingredients.box.insertBefore(chips, errors.ingredients);
-    ingredients.box.insertBefore(el('div', t('qc_ingredients_hint'), 'hint'), errors.ingredients);
-    const fileTools = el('div', null, 'qc-file-tools'), fileInput = el('input');
-    fileInput.type = 'file'; fileInput.id = 'qc-ingredients-file-input'; fileInput.hidden = true;
-    fileInput.accept = '.jpg,.jpeg,.png,.pdf,.docx,.xlsx'; fileInput.multiple = false;
-    const fileButton = button('qc_file_button', () => fileInput.click(), 'sec'); fileButton.id = 'qc-ingredients-file';
+    const attachments = el('div', null, 'full'), fileInput = el('input');
+    fileInput.type = 'file'; fileInput.id = 'qc-files-input'; fileInput.hidden = true;
+    fileInput.accept = '.jpg,.jpeg,.png,.pdf,.docx,.xlsx'; fileInput.multiple = true;
+    const dropzone = el('div', t('qc_file_drop'), 'qc-dropzone'); dropzone.id = 'qc-files-drop';
+    dropzone.setAttribute('role', 'button'); dropzone.tabIndex = 0;
+    dropzone.setAttribute('aria-describedby', 'qc-file-limits qc-ingredients-error');
+    const fileLimits = el('p', t('qc_file_limits'), 'hint'); fileLimits.id = 'qc-file-limits';
+    const fileList = el('ul', null, 'qc-files'); fileList.id = 'qc-files';
+    fileList.setAttribute('aria-live', 'polite'); fileList.setAttribute('aria-label', t('qc_files'));
     const fileStatus = el('p', null, 'hint qc-file-status'); fileStatus.id = 'qc-file-status';
     fileStatus.setAttribute('role', 'status'); fileStatus.setAttribute('aria-live', 'polite');
-    ingredients.input.setAttribute('aria-describedby', errors.ingredients.id + ' ' + fileStatus.id);
-    fileButton.setAttribute('aria-describedby', fileStatus.id);
-    fileTools.append(fileButton, fileInput, fileStatus); ingredients.box.insertBefore(fileTools, errors.ingredients);
+    const chips = el('div', null, 'chips'); chips.id = 'qc-chips'; chips.setAttribute('aria-live', 'polite');
+    const ingredientsError = el('div', null, 'msg'); ingredientsError.id = 'qc-ingredients-error';
+    boxes.ingredients = attachments; errors.ingredients = ingredientsError;
+    attachments.append(dropzone, fileInput, fileLimits, fileStatus, fileList, chips, ingredientsError);
+    productGrid.append(attachments);
     const footer = el('section', null, 'foot'), agreement = el('label', null, 'agree'), consent = el('input');
     consent.type = 'checkbox'; consent.id = 'qc-consent'; consent.required = true; consent.checked = state.quickConsent;
     const agreementText = el('span', t('qc_consent')); agreementText.append(el('em', '*'));
@@ -441,81 +444,267 @@
     const buttons = el('div', null, 'btns'), submit = el('button', t('qc_submit'), 'pri'); submit.type = 'submit';
     const reset = button('qc_reset', () => {
       form.reset(); state.quickConsent = false; state.quickCheck = null;
+      draft.files = []; draft.chips = []; fileInput.value = '';
+      for (const name of ['company', 'product', 'email', 'phone', 'category', 'category_other']) draft[name] = '';
       try {localStorage.removeItem(key);} catch (_) { /* Storage may be unavailable. */ }
       for (const name of Object.keys(boxes)) setError(name, '');
       formStatus.textContent = ''; fileStatus.textContent = ''; fileStatus.classList.remove('error');
-      update(); quickResult(result);
+      dropzone.classList.remove('dragging'); update(); renderFiles(); quickResult(result);
     }, 'sec');
     buttons.append(reset, submit); footer.append(agreementWrap, buttons); form.append(footer);
     const formStatus = el('p', null, 'msg qc-form-status'); formStatus.setAttribute('role', 'alert'); form.append(formStatus);
     const result = el('div', null, 'qc-result'); result.setAttribute('aria-live', 'polite');
     content.append(form, result, access); main.append(content);
     const category = () => radios.find(radio => radio.checked)?.value || '';
+    const ingredientText = () => draft.chips.map(chip => chip.value).join('\n');
+    const chipLabel = chip => [...chip.value].length > 300 ? [...chip.value].slice(0, 300).join('') + '…' : chip.value;
+    function ingredientError() {
+      const chip = draft.chips.find(chip => quickParts(chip.value).error);
+      const text = ingredientText();
+      const key = [...text].length > 20000 ? 'qc_error_ingredients_length'
+        : chip ? quickParts(chip.value).error : quickParts(text).error;
+      return {chip, message: key ? t(key) + (chip ? ' · ' + chipLabel(chip) : '') : ''};
+    }
     function update() {
-      const parts = quickParts(fields.ingredients.value).parts; chips.replaceChildren();
-      for (const value of parts.slice(0, 200)) chips.append(el('span', value));
-      if (parts.length) chips.append(el('span', qcText('qc_chips_count', {count: parts.length}), 'ct'));
+      chips.replaceChildren();
+      for (const chip of draft.chips) {
+        const item = el('span', null, 'qc-chip'), name = el('b', chipLabel(chip), 'qc-chip-name');
+        const source = el('small', [...new Set(chip.sources.map(source => source.name))].join(', '), 'qc-chip-source');
+        const outside = chip.sources.some(source => source.outside);
+        const invalid = !!quickParts(chip.value).error;
+        item.setAttribute('aria-invalid', String(invalid));
+        if (invalid) item.setAttribute('aria-describedby', ingredientsError.id);
+        item.title = source.textContent + (outside ? ' · ' + t('qc_file_risk_note') : '');
+        const remove = button('qc_chip_remove', () => {
+          draft.chips = draft.chips.filter(value => value !== chip); update(); save();
+        }, 'qc-remove', state.submitting);
+        remove.textContent = '×'; remove.setAttribute('aria-label', qcText('qc_chip_remove_name', {name: chipLabel(chip)}));
+        if (invalid) remove.setAttribute('aria-describedby', ingredientsError.id);
+        item.append(name, source);
+        if (outside) item.append(el('small', t('qc_file_risk_note'), 'qc-chip-risk'));
+        item.append(remove); chips.append(item);
+      }
+      chips.append(el('span', qcText('qc_chips_count', {count: draft.chips.length}), 'ct'));
+      submit.hidden = !draft.chips.length;
+      setError('ingredients', ingredientError().message);
       otherBox.hidden = category() !== 'other'; other.required = !otherBox.hidden;
     }
     function save() {
-      const draft = {cat: category()};
-      for (const [field, stored] of Object.entries({company: 'company', email: 'email', phone: 'phone', product: 'product',
-        ingredients: 'ingr', category_other: 'catEtc'})) draft[stored] = fields[field].value;
+      for (const name of ['company', 'email', 'phone', 'product', 'category_other']) draft[name] = fields[name].value;
+      draft.category = category();
       state.quickConsent = consent.checked;
-      try {localStorage.setItem(key, JSON.stringify(draft));} catch (_) { /* Storage may be unavailable. */ }
+      try {localStorage.setItem(key, JSON.stringify({company: draft.company, product: draft.product,
+        chips: draft.chips}));} catch (_) { /* Storage may be unavailable. */ }
     }
-    function fileMessage(keys, failed = false) {
-      fileStatus.textContent = keys.map(key => t(key)).join('\n');
-      fileStatus.classList.toggle('error', failed);
+    function renderFiles() {
+      fileList.replaceChildren();
+      for (const item of draft.files) {
+        const row = el('li', null, 'qc-file-row'), name = el('span', item.name, 'qc-file-name');
+        let text = t('qc_file_' + item.status);
+        if (item.status === 'done') {
+          const parts = [];
+          if (item.kindKey && item.kindKey !== 'qc_kind_other') parts.push(qcText('qc_file_read_as', {kind: t(item.kindKey)}));
+          if (item.count) parts.push(qcText('qc_file_ingredients_read', {count: item.count}));
+          if (item.riskCount) parts.push(qcText('qc_file_risk_read', {count: item.riskCount}));
+          text = parts.join(' · ') || t('qc_file_no_ingredients');
+        } else if (item.status === 'error') text = t(item.error);
+        const status = el('span', [text, ...(item.notices || []).map(key => t(key))].join('\n'), 'qc-file-state');
+        if (item.status === 'error' || item.notices?.length) status.classList.add('error');
+        const remove = button('qc_file_remove', () => {
+          draft.files = draft.files.filter(value => value !== item);
+          draft.chips = draft.chips.map(chip => ({...chip, sources: chip.sources.filter(source => source.id !== item.id)}))
+            .filter(chip => chip.sources.length);
+          renderFiles(); update(); save();
+        }, 'sec qc-remove', state.submitting);
+        remove.setAttribute('aria-label', qcText('qc_file_remove_name', {name: item.name}));
+        row.append(name, status, remove); fileList.append(row);
+      }
     }
-    fileInput.addEventListener('change', async event => {
-      event.stopPropagation();
-      const file = fileInput.files?.[0]; fileInput.value = '';
-      if (!file || state.extracting || state.submitting) return;
-      if (file.size === 0) {fileMessage(['qc_file_invalid'], true); return;}
-      if (file.size > 20 * 1024 * 1024) {fileMessage(['qc_file_too_large'], true); return;}
-      const controls = [fileButton, fileInput, submit, reset, language,
+    function addChips(text, item, outside) {
+      if (!text) return new Set();
+      const parsed = quickParts(text);
+      function lineParts(line) {
+        const parsed = quickParts(line);
+        if (!parsed.error || parsed.error === 'qc_error_item_count') return parsed.parts;
+        if (!['qc_error_item_length', 'qc_error_parentheses', 'qc_error_ingredients'].includes(parsed.error)) return [line];
+        const pairs = {'(': ')', '（': '）', '[': ']', '{': '}'}, stack = [], spans = [];
+        for (let index = 0; index < line.length; index++) {
+          const char = line[index];
+          if (pairs[char]) stack.push([index, pairs[char]]);
+          else if (Object.values(pairs).includes(char)) {
+            if (stack.length && stack.at(-1)[1] === char) spans.push([stack.pop()[0], index]);
+            else stack.length = 0;
+          }
+        }
+        spans.sort((a, b) => a[0] - b[0]);
+        const pieces = [];
+        let cursor = 0, spanIndex = 0, protectedEnd = -1;
+        for (const separator of line.matchAll(/(?<![0-9]),|,(?![0-9])|[;；，|｜\t]|\.\s+/g)) {
+          while (spanIndex < spans.length && spans[spanIndex][0] <= separator.index) {
+            protectedEnd = Math.max(protectedEnd, spans[spanIndex++][1]);
+          }
+          if (separator.index > protectedEnd) {pieces.push(line.slice(cursor, separator.index)); cursor = separator.index + separator[0].length;}
+        }
+        pieces.push(line.slice(cursor));
+        const fragments = pieces.filter(piece => piece.trim()).flatMap(piece => {
+          const words = piece.trim().split(/\s+/);
+          if ([...piece.trim()].length <= 300 || words.length < 2) return [pieces.length > 1 ? piece.trim() : piece];
+          // Use code points, matching Python, and protect balanced groups up to
+          // 300 characters even inside an oversized or broken outer group.
+          const chars = [...words.join(' ')], groupStack = [], groups = new Map();
+          for (let index = 0; index < chars.length; index++) {
+            const char = chars[index];
+            if (pairs[char]) groupStack.push([index, pairs[char]]);
+            else if (Object.values(pairs).includes(char)) {
+              if (groupStack.length && groupStack.at(-1)[1] === char) {
+                const [start] = groupStack.pop();
+                if (index + 1 - start <= 300) groups.set(start, index + 1);
+              } else groupStack.length = 0;
+            }
+          }
+          const units = [];
+          for (let start = 0; start < chars.length;) {
+            if (chars[start] === ' ') {start++; continue;}
+            let end = groups.get(start) ?? start + 1;
+            if (!groups.has(start)) {
+              while (end < chars.length && chars[end] !== ' ' && !groups.has(end)) end++;
+            }
+            // Keep a compound name attached to its group when the item fits.
+            if (units.length && units.at(-1)[1] === start && end - units.at(-1)[0] <= 300) units.at(-1)[1] = end;
+            else units.push([start, end]);
+            start = end;
+          }
+          const chunks = [];
+          let chunk = '';
+          for (const [start, end] of units) {
+            const word = chars.slice(start, end).join('');
+            let gap = chunk && start && chars[start - 1] === ' ' ? ' ' : '';
+            if (chunk && [...chunk].length + gap.length + end - start > 200) {chunks.push(chunk); chunk = ''; gap = '';}
+            chunk += gap + word;
+          }
+          if (chunk) chunks.push(chunk);
+          return chunks;
+        });
+        return fragments.flatMap(fragment => {
+          const part = quickParts(fragment);
+          return !part.error || part.error === 'qc_error_item_count' ? part.parts : [fragment];
+        });
+      }
+      // A bad OCR fragment must not trap readable risks in the same chip.
+      // The count error already contains every parsed item, ready for removal.
+      const values = !parsed.error || parsed.error === 'qc_error_item_count' ? parsed.parts
+        : text.split(/\r\n|\n|\r/).filter(line => line.trim()).flatMap(lineParts);
+      if (parsed.error) item.notices.push('qc_file_review');
+      const valueKey = value => value.trim().toLowerCase();
+      const byValue = new Map(draft.chips.map(chip => [valueKey(chip.value), chip]));
+      for (const value of values) {
+        const key = valueKey(value);
+        if (!key) continue;
+        let chip = byValue.get(key);
+        if (!chip) {chip = {value, sources: []}; draft.chips.push(chip); byValue.set(key, chip);}
+        const source = chip.sources.find(source => source.id === item.id);
+        if (source) source.outside ||= outside;
+        else chip.sources.push({id: item.id, name: item.name, outside});
+      }
+      return new Set(values.map(valueKey).filter(Boolean));
+    }
+    async function readFiles() {
+      const controls = [fileInput, submit, language,
         ...access.querySelectorAll('button'), ...result.querySelectorAll('button')];
       state.extracting = true; controls.forEach(node => {node.disabled = true;});
-      fileMessage(['qc_file_reading']);
+      dropzone.setAttribute('aria-disabled', 'true');
       try {
-        const file_b64 = await fileBase64(file);
-        if (!file_b64) throw codeError('QC_FILE_INVALID');
-        const extension = file.name.match(/\.[^.]*$/)?.[0] || '', extensionLength = [...extension].length;
-        if (extensionLength > 200) throw codeError('QC_FILE_TYPE');
-        const filename = [...file.name].length <= 200 ? file.name
-          : [...file.name].slice(0, 200 - extensionLength).join('') + extension;
-        const response = await json('/pe/quick-check/extract', 'POST', {filename, file_b64});
-        if (!response.ok) throw codeError(response.code || 'QC_NO_TEXT');
-        // Read the current value after extraction so edits made while waiting survive.
-        const previous = ingredients.input.value, prefix = previous ? previous + '\n' : '';
-        const characters = [...response.text], room = Math.max(0, 20000 - [...prefix].length);
-        const added = characters.slice(0, room).join('');
-        ingredients.input.value = added ? prefix + added : previous;
-        update(); save();
-        const messages = ['qc_file_review'];
-        if (response.mode === 'full_no_label') messages.push('qc_file_no_label');
-        if (response.mode === 'full_risk_outside') messages.push('qc_file_risk_outside');
-        if (response.truncated) messages.push('qc_file_truncated');
-        if (characters.length > room) messages.push('qc_file_append_truncated');
-        fileMessage(messages);
-      } catch (error) {
-        const key = {QC_FILE_TYPE: 'qc_file_type', QC_FILE_TOO_LARGE: 'qc_file_too_large',
-          QC_FILE_INVALID: 'qc_file_invalid', QC_NO_TEXT: 'qc_file_no_text', QC_EXTRACT_BUSY: 'qc_file_busy',
-          QC_FILE_TOO_MANY_PAGES: 'qc_file_too_many_pages', QC_TIMEOUT: 'qc_file_timeout',
-          RATE_LIMITED: 'qc_file_rate_limited'}[error.code];
-        fileMessage([key || (error.status === 429 ? 'qc_file_rate_limited' :
-          error.status === 413 ? 'qc_file_too_large' : 'qc_file_error')], true);
-      } finally {state.extracting = false; controls.forEach(node => {node.disabled = false;});}
+        let item;
+        while ((item = draft.files.find(item => item.status === 'queued'))) {
+          item.status = 'reading'; renderFiles();
+          try {
+            const file_b64 = await fileBase64(item.file);
+            if (!draft.files.includes(item)) continue;
+            if (!file_b64) throw codeError('QC_FILE_INVALID');
+            const extension = item.name.match(/\.[^.]*$/)?.[0] || '';
+            const filename = [...item.name].length <= 200 ? item.name
+              : [...item.name].slice(0, 200 - [...extension].length).join('') + extension;
+            const response = await json('/pe/quick-check/extract', 'POST', {filename, file_b64});
+            if (!draft.files.includes(item)) continue;
+            if (!response.ok) throw codeError(response.code || 'QC_NO_TEXT');
+            if (response.kind === 'nib_business_license' && !fields.company.value.trim() && response.company_name) {
+              fields.company.value = response.company_name;
+            }
+            if (!fields.product.value.trim() && response.product_name) fields.product.value = response.product_name;
+            if (!category() && qcCategories.includes(response.category) && response.category !== 'other') {
+              radios.find(radio => radio.value === response.category).checked = true;
+            }
+            item.notices = [];
+            const ingredientKeys = addChips(response.ingredients_text, item, response.mode === 'full_risk_outside');
+            const riskKeys = addChips(response.risk_text, item, true);
+            item.count = ingredientKeys.size;
+            item.riskCount = [...riskKeys].filter(key => !ingredientKeys.has(key)).length;
+            if (response.mode === 'full_risk_outside') item.notices.push('qc_file_risk_outside');
+            else if (response.risk_text) item.notices.push('qc_file_risk_note');
+            if (response.truncated) item.notices.push('qc_file_truncated');
+            item.notices = [...new Set(item.notices)];
+            item.kindKey = response.kind_key; item.status = 'done';
+            update(); save();
+          } catch (error) {
+            item.status = 'error';
+            item.error = {QC_FILE_TYPE: 'qc_file_type', QC_FILE_TOO_LARGE: 'qc_file_too_large',
+              QC_FILE_INVALID: 'qc_file_invalid', QC_NO_TEXT: 'qc_file_no_text', QC_EXTRACT_BUSY: 'qc_file_busy',
+              QC_FILE_TOO_MANY_PAGES: 'qc_file_too_many_pages', QC_TIMEOUT: 'qc_file_timeout',
+              RATE_LIMITED: 'qc_file_rate_limited'}[error.code] || (error.status === 429 ? 'qc_file_rate_limited' :
+              error.status === 413 ? 'qc_file_too_large' : 'qc_file_error');
+          } finally {item.file = null; renderFiles();}
+        }
+      } finally {
+        state.extracting = false; controls.forEach(node => {node.disabled = false;});
+        dropzone.setAttribute('aria-disabled', 'false'); update();
+      }
+    }
+    function attachFiles(files) {
+      if (state.extracting || state.submitting || !files.length) return;
+      fileStatus.textContent = ''; fileStatus.classList.remove('error');
+      if (draft.files.length + files.length > 10) {
+        fileStatus.textContent = t('qc_file_limit'); fileStatus.classList.add('error'); return;
+      }
+      for (const file of files) {
+        const error = !/\.(jpe?g|png|pdf|docx|xlsx)$/i.test(file.name) ? 'qc_file_type'
+          : file.size === 0 ? 'qc_file_invalid' : file.size > 20 * 1024 * 1024 ? 'qc_file_too_large' : '';
+        draft.files.push({id: crypto.randomUUID(), name: file.name, file: error ? null : file,
+          status: error ? 'error' : 'queued', error});
+      }
+      renderFiles();
+      if (draft.files.some(item => item.status === 'queued')) return readFiles();
+    }
+    fileInput.addEventListener('change', event => {
+      event.stopPropagation();
+      const files = Array.from(fileInput.files || []); fileInput.value = '';
+      return attachFiles(files);
+    });
+    dropzone.addEventListener('click', () => {if (!state.extracting && !state.submitting) fileInput.click();});
+    dropzone.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') {event.preventDefault(); dropzone.click();}
+    });
+    let dragDepth = 0;
+    dropzone.addEventListener('dragenter', event => {
+      event.preventDefault(); dragDepth++;
+      if (!state.extracting && !state.submitting) dropzone.classList.add('dragging');
+    });
+    dropzone.addEventListener('dragover', event => {event.preventDefault();});
+    dropzone.addEventListener('dragleave', event => {
+      event.preventDefault(); if (--dragDepth <= 0) {dragDepth = 0; dropzone.classList.remove('dragging');}
+    });
+    dropzone.addEventListener('drop', event => {
+      event.preventDefault(); event.stopPropagation(); dragDepth = 0; dropzone.classList.remove('dragging');
+      return attachFiles(Array.from(event.dataTransfer?.files || []));
     });
     function setError(name, error) {
       boxes[name].classList.toggle('bad', !!error); errors[name].textContent = error;
       if (fields[name]) fields[name].setAttribute('aria-invalid', String(!!error));
+      if (name === 'ingredients') dropzone.setAttribute('aria-invalid', String(!!error));
       if (name === 'category') for (const input of [...radios, other]) input.setAttribute('aria-invalid', String(!!error));
     }
     function check() {
       const value = name => fields[name].value.trim(), length = name => [...fields[name].value].length;
-      const parsed = quickParts(fields.ingredients.value);
+      const ingredients = ingredientError();
       const messages = {
         company: !value('company') ? 'qc_error_company' : length('company') > 200 ? 'qc_error_length' : '',
         email: !value('email') ? 'qc_error_email' : length('email') > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value('email')) ? 'qc_error_email_format' : '',
@@ -523,12 +712,16 @@
         product: !value('product') ? 'qc_error_product' : length('product') > 200 ? 'qc_error_length' : '',
         category: !category() ? 'qc_error_category' : category() === 'other' && !value('category_other') ? 'qc_error_category_other'
           : length('category_other') > 200 ? 'qc_error_length' : '',
-        ingredients: length('ingredients') > 20000 ? 'qc_error_ingredients_length' : parsed.error,
+        ingredients: ingredients.message,
         consent: consent.checked ? '' : 'qc_error_consent'
       };
-      for (const [name, error] of Object.entries(messages)) setError(name, error ? t(error) : '');
+      for (const [name, error] of Object.entries(messages)) setError(name, name === 'ingredients' ? error : error ? t(error) : '');
       const first = Object.keys(messages).find(name => messages[name]);
-      if (first) {(first === 'category' ? category() === 'other' ? other : radios[0] : fields[first]).focus(); return false;}
+      if (first) {
+        const chipRemove = ingredients.chip && chips.children[draft.chips.indexOf(ingredients.chip)]?.querySelectorAll('button')[0];
+        (first === 'ingredients' ? chipRemove || dropzone : first === 'category' ? category() === 'other' ? other : radios[0] : fields[first]).focus();
+        return false;
+      }
       return true;
     }
     phone.addEventListener('input', event => {
@@ -540,9 +733,12 @@
     form.addEventListener('submit', async event => {
       event.preventDefault(); if (state.submitting || state.extracting || !check()) return;
       const request = {category: category(), consent: consent.checked, lang: state.lang};
-      for (const name of ['company', 'email', 'phone', 'product', 'category_other', 'ingredients']) request[name] = fields[name].value.trim();
-      const controls = [...form.querySelectorAll('input, textarea, button'), language, ...access.querySelectorAll('button')];
-      state.submitting = true; controls.forEach(node => {node.disabled = true;}); submit.textContent = t('qc_submitting'); formStatus.textContent = '';
+      for (const name of ['company', 'email', 'phone', 'product', 'category_other']) request[name] = fields[name].value.trim();
+      request.ingredients = ingredientText().trim();
+      const controls = [...form.querySelectorAll('input, textarea, button'), language,
+        ...access.querySelectorAll('button'), ...result.querySelectorAll('button')];
+      state.submitting = true; controls.forEach(node => {node.disabled = true;}); dropzone.setAttribute('aria-disabled', 'true');
+      submit.textContent = t('qc_submitting'); formStatus.textContent = '';
       try {
         const response = await json('/pe/quick-check', 'POST', request);
         state.quickCheck = {...response, request}; quickResult(result);
@@ -551,15 +747,26 @@
       } catch (error) {
         formStatus.textContent = t(error.status === 429 ? 'qc_error_rate_limit' : error.status === 422 ?
           (Object.hasOwn(state.dictionary[state.lang], error.message) ? error.message : 'qc_error_validation') : 'qc_error_request');
-      } finally {state.submitting = false; controls.forEach(node => {node.disabled = false;}); submit.textContent = t('qc_submit');}
+      } finally {state.submitting = false; controls.forEach(node => {node.disabled = false;});
+        dropzone.setAttribute('aria-disabled', 'false'); submit.textContent = t('qc_submit');}
     });
     try {
-      const draft = JSON.parse(localStorage.getItem(key) || '{}');
-      for (const [name, stored] of Object.entries({company: 'company', email: 'email', phone: 'phone', product: 'product',
-        ingredients: 'ingr', category_other: 'catEtc'})) if (typeof draft?.[stored] === 'string') fields[name].value = draft[stored];
-      for (const radio of radios) radio.checked = draft?.cat === radio.value || draft?.cat === state.dictionary.ko['qc_category_' + radio.value];
+      if (!draft.loaded) {
+        const stored = JSON.parse(localStorage.getItem(key) || '{}');
+        for (const name of ['company', 'product']) if (typeof stored?.[name] === 'string') draft[name] = stored[name];
+        if (Array.isArray(stored?.chips)) draft.chips = stored.chips.filter(chip => typeof chip?.value === 'string' && chip.value.trim())
+          .map(chip => ({value: chip.value, sources: (Array.isArray(chip.sources) ? chip.sources : [])
+            .filter(source => typeof source?.name === 'string').map(source => ({id: String(source.id || ''),
+              name: source.name, outside: source.outside === true}))}));
+        // Purge contact details and legacy textarea data from older drafts.
+        if (localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({company: draft.company || '',
+          product: draft.product || '', chips: draft.chips}));
+      }
     } catch (_) { /* Ignore malformed drafts. */ }
-    update(); quickResult(result);
+    draft.loaded = true;
+    for (const name of ['company', 'product', 'email', 'phone', 'category_other']) fields[name].value = draft[name] || '';
+    for (const radio of radios) radio.checked = draft.category === radio.value;
+    update(); renderFiles(); quickResult(result);
   }
   function adminTable(cases, parent) {
     const wrap = el('div', null, 'table-scroll'), table = el('table', null, 'case-table');

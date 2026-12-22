@@ -218,7 +218,7 @@ def extract_quick_check(body: QuickCheckExtractInput, request: Request):
     _m._check_public_ocr_rate_limit(request)
     ip_hash = hashlib.sha256(mail_features._client_ip(request).encode()).hexdigest()
     try:
-        mail_features.rate_limit(("pe-quick-extract-ip", ip_hash), 30)
+        mail_features.rate_limit(("pe-quick-extract-ip", ip_hash), 60)
     except HTTPException as exc:
         if exc.status_code != 429:
             raise
@@ -262,19 +262,23 @@ def extract_quick_check(body: QuickCheckExtractInput, request: Request):
                     intake._check_archive_work()
                     raise HTTPException(422, {"code": "QC_FILE_INVALID"}) from None
                 intake._check_archive_work()
-                parsed = intake.parse_file(filename, raw)
+                ocr_lines = []
+                parsed = (intake.parse_file(filename, raw, ocr_sink=ocr_lines) if ext in {"jpg", "jpeg", "png"}
+                          else intake.parse_file(filename, raw))
                 intake._check_archive_work()
                 parse_fields = getattr(parsed, "parse_fields", {}) or {}
                 if parse_fields.get("_ocr_error"):
                     return {"ok": False, "code": "QC_NO_TEXT", "ocr_error": True}
+                if ocr_lines:
+                    parsed = "\n".join(intake._ocr_kept(ocr_lines))
                 if not parsed or not parsed.strip():
                     return {"ok": False, "code": "QC_NO_TEXT"}
-                text, mode = quick_check.ingredient_section(parsed)
+                ingredients = quick_check.document_ingredients(parsed)
                 intake._check_archive_work()
-                if not text:
-                    return {"ok": False, "code": "QC_NO_TEXT"}
-                return {"ok": True, "text": text[:20000], "mode": mode,
-                        "truncated": len(text) > 20000 or bool(parse_fields.get("_truncated"))}
+                fields = quick_check.document_fields(parsed)
+                intake._check_archive_work()
+                return {"ok": True, **fields, **ingredients,
+                        "truncated": ingredients["truncated"] or bool(parse_fields.get("_truncated"))}
         except HTTPException:
             if stopped.is_set() or time.monotonic() >= deadline:
                 return {"ok": False, "code": "QC_TIMEOUT"}

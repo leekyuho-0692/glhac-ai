@@ -42,6 +42,7 @@ _INGREDIENT_LABEL = re.compile(
 _OFFICE_STRUCTURE = re.compile(
     r"\[(?:원재료목록|원문 시트|전성분표|제품목록|원재료 확인대기|구조:제품×원재료매트릭스|"
     r"(?:제품/시트|시트/제품명):[^\]\r\n]*)\]")
+_SHEET_MARKER_LINE = re.compile(r"(?m)^[ \t]*\[시트/제품명:[^\]\r\n]*\][ \t]*\r?$\n?")
 
 
 def _splits_label_word(text, offset):
@@ -75,6 +76,10 @@ def _ingredient_labels(pattern, text):
 def ingredient_section(text):
     """Select convenient sections only when the existing analyzer clears every discarded span."""
     full = text.strip()
+    sheet_markers = _SHEET_MARKER_LINE.findall(text)
+    body = _SHEET_MARKER_LINE.sub("", text)
+    if not _OFFICE_STRUCTURE.search(body):
+        text = body
     if _OFFICE_STRUCTURE.search(text):
         return full, "full_no_label"
     labels = {match.start(): match for match in _ingredient_labels(_INGREDIENT_LABEL, text)}
@@ -110,7 +115,7 @@ def ingredient_section(text):
     if not sections:
         return full, "full_no_label"
 
-    discarded, cursor = [], 0
+    discarded, cursor = list(sheet_markers), 0
     for begin, end in spans:
         discarded.append(text[cursor:begin])
         cursor = end
@@ -128,6 +133,313 @@ def ingredient_section(text):
         except Exception:
             return full, "full_risk_outside"
     return "\n".join(sections), "section"
+
+
+def _field_stops(labels):
+    return re.compile(r"(?<![^\s:：|｜,;·/()（）\[\]{}-])(?:"
+                      + "|".join(_label_spelling(label) for label in labels) + r")(?=[:：\s])")
+
+
+_PRODUCT_FIELD_STOP = _field_stops((
+    "식품의 유형", "품목유형", "유통기한", "소비기한", "원재료명", "품목제조보고번호", "보고번호", "내용량", "제품명",
+    "전성분", "제조사", "제조원", "보관방법", "포장재질", "명칭", "영업등록번호"))
+_COMPANY_FIELD_STOP = _field_stops((
+    "대표자", "성명", "개업연월일", "법인등록번호", "사업장소재지", "생년월일"))
+_PRODUCT_CELL_HEADERS = {"분류", "품목유형", "함량", "규격", "비고", "내용량", "category", "type", "note"}
+_OCR_PRODUCT_LABEL = re.compile(
+    r"(?<![가-힣A-Za-z0-9])" + _label_spelling("제품명") + r"(?:[ \t]*[:：|｜][ \t]*|[ \t]+)")
+_COSMETICS_TITLE = (r"화장품[ \t]*(?:제조판매|책임판매|제조)[ \t]*(?:업[ \t]*)?"
+                    r"(?:등록증|등록필증|신고서|신고증|보고서)")
+_BUSINESS_TITLE = _label_spelling("사업자등록증") + r"(?:" + _LABEL_SPACE + r"명)?(?:" + _LABEL_SPACE + r"원)?"
+_REPORT_SECTORS = {"축산물": "livestock", "건강기능식품": "supplements", "식품첨가물": "food",
+                   "식품": "food", "화장품": "cosmetics", "의약품": None}
+
+
+def _report_category(evidence):
+    compact = re.sub(r"\s+", "", evidence)
+    # Longest labels first: 건강기능식품 is one sector, not also 식품.
+    sectors = {_REPORT_SECTORS[match[0]] for match in re.finditer(
+        "|".join(sorted(_REPORT_SECTORS, key=len, reverse=True)), compact)}
+    return sectors.pop() if len(sectors) == 1 else None
+
+
+def _report_titles(titles):
+    from .manufacturing_report import TITLE
+
+    evidence = []
+    for line in titles.splitlines():
+        if not TITLE.search(line):
+            continue
+        remainder = re.sub(r"\s+", "", TITLE.sub("", line))
+        remainder = re.sub("|".join(sorted(_REPORT_SECTORS, key=len, reverse=True)), "", remainder)
+        if not re.sub(r"[()（）·ㆍ/,:：-]|갑|을|앞쪽|뒤쪽|[rR]", "", remainder):
+            evidence.append(line)
+    return "\n".join(evidence)
+
+
+def _document_name(value, stops, limit=200):
+    if not isinstance(value, str):
+        return None
+    value = value.strip(" \r\n\t:：|｜·*_\"'•")
+    value = stops.split(value, maxsplit=1)[0]
+    value = re.split(r"[|｜\t]|\s{2,}|[\r\n]", value, maxsplit=1)[0].strip(" :：|｜·*_\"'•")
+    if 0 < len(value) <= limit:
+        return value
+    return None
+
+
+def _inline_document_kind(text):
+    """Recognize explicit OCR titles with corroborating fields, without line ends."""
+    from .manufacturing_report import TITLE
+
+    if len([line for line in text.splitlines() if line.strip()]) != 1:
+        return None
+    head = text[:12000]
+    def title(pattern):
+        match = re.search(r"(?<![가-힣A-Za-z0-9])" + pattern + r"(?=$|[\s:：（(])", head[:300])
+        if not match or re.search(r"안내문|체크리스트|거래명세서|계약서|제출서류|상호|대표자|제품명", head[:match.start()]):
+            return None
+        if re.match(r"\s*[:：]?\s*(?:사본|첨부|제출|필요|해당)", head[match.end():]):
+            return None
+        return match
+
+    candidates = []
+    if (title(_BUSINESS_TITLE)
+            and re.search(r"(?<![가-힣A-Za-z0-9])(?:" + _label_spelling("사업자") + r")?"
+                          + _label_spelling("등록번호"), head)
+            and sum(bool(re.search(pattern, head)) for pattern in (
+                _label_spelling("상호") + "|" + _label_spelling("법인명"),
+                _label_spelling("대표자"), _label_spelling("사업장소재지"))) >= 2):
+        candidates.append("nib_business_license")
+    if _OCR_PRODUCT_LABEL.search(head):
+        if title(TITLE.pattern):
+            candidates.append("manufacturing_report")
+        if title(r"(?:제품\s*)?규격서"):
+            candidates.append("product_specification")
+    if title(_COSMETICS_TITLE) and re.search(
+            r"(?:등록번호|상호|대표자|제품명)(?:\s*[:：]\s*|\s+)\S", head):
+        candidates.append("cosmetics_registration")
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def document_fields(text):
+    """Public, rules-only document hints. Never enter intake's AI dispatchers."""
+    from . import intake, manufacturing_report
+    from .biz_doc import _parse_biz_doc
+
+    kind, _ = intake.refine_doctype_reason("", None, text)
+    kind = kind or "other"
+    report = manufacturing_report.parse(text)
+    # Only explicit document titles support a category; ingredient names and
+    # filenames are not evidence that a product belongs to a particular sector.
+    titles = "\n".join([line.strip() for line in text.splitlines() if line.strip()][:12])
+    report_titles = _report_titles(titles)
+    cosmetics = bool(re.search(r"(?m)^[ \t]*" + _COSMETICS_TITLE + r"[ \t]*$", titles))
+    specification = bool(re.search(
+        r"(?im)^\s*(?:(?:제품\s*)?규격서|제품\s*설명서|product[ _-]+(?:specification|description)|spesifikasi\s+produk)\s*[:：]?\s*$", titles))
+    category = None
+    if report or report_titles:
+        kind = "manufacturing_report"
+        category = _report_category(report_titles or report["title"])
+    elif cosmetics:
+        kind, category = "cosmetics_registration", "cosmetics"
+    elif specification:
+        kind = "product_specification"
+
+    inline_kind = None
+    if not (report or report_titles or cosmetics or specification):
+        # A short, flattened Korean scan can match intake's broad title rule.
+        # Require the same corroboration as a long flattened scan in that case.
+        korean_business = re.search(_BUSINESS_TITLE, text)
+        business_title = re.search(r"(?m)^[ \t]*" + _BUSINESS_TITLE + r"[ \t\r]*$", text)
+        if kind == "nib_business_license" and korean_business and not business_title:
+            kind = "other"
+        if kind != "nib_business_license":
+            inline_kind = _inline_document_kind(text)
+            if inline_kind:
+                kind = inline_kind
+                category = (_report_category(text[:120]) if kind == "manufacturing_report"
+                            else "cosmetics" if kind == "cosmetics_registration" else None)
+
+    limit = 60 if inline_kind else 200
+    biz = _parse_biz_doc(text) if kind == "nib_business_license" else {}
+    company = _document_name(biz.get("company_name") or biz.get("company_name_en"), _COMPANY_FIELD_STOP, limit)
+    if not company and kind == "nib_business_license":
+        matches = re.finditer(r"(?<![가-힣A-Za-z0-9])상\s*호(?:\s*[（(]\s*법인명\s*[)）])?"
+                              r"\s*[:：]?\s*([^\r\n]+)", text)
+        names = list(dict.fromkeys(value for match in matches
+                                  if (value := _document_name(match[1], _COMPANY_FIELD_STOP, 60))))
+        if len(names) == 1:
+            company = names[0]
+
+    def product_name(value, maximum=limit):
+        name = _document_name(value, _PRODUCT_FIELD_STOP, maximum)
+        return name if name and name.casefold() not in _PRODUCT_CELL_HEADERS else None
+
+    product = product_name(report.get("product_name")) if report else None
+    if not product and kind in {"product_specification", "manufacturing_report", "material_list", "product_list"}:
+        names = list(dict.fromkeys(name for match in intake._SOURCE_PRODUCT_LABEL.finditer(text)
+                                  if (name := product_name(match["name"]))))
+        if len(names) == 1:
+            product = names[0]
+        elif not names and kind in {"manufacturing_report", "product_specification"}:
+            names = list(dict.fromkeys(name for match in _OCR_PRODUCT_LABEL.finditer(text)
+                                      if (name := product_name(text[match.end():].split("\n", 1)[0], 60))))
+            if len(names) == 1:
+                product = names[0]
+    # Other intake types remain useful internally but share a generic UI label.
+    named = {"nib_business_license", "manufacturing_report", "cosmetics_registration",
+             "product_specification", "material_list", "product_list"}
+    return {"kind": kind, "kind_key": "qc_kind_" + (kind if kind in named else "other"),
+            "company_name": company, "product_name": product, "category": category}
+
+
+def _document_line_parts(line):
+    """Recover flat OCR at delimiters, then word boundaries; never cut a word."""
+    try:
+        split_ingredients(line)
+        return [line]
+    except ValueError as error:
+        if str(error) == "qc_error_item_count":
+            return [part.strip() for part in _split_top_level(line, ",;\n\r") if part.strip()]
+        if str(error) not in {"qc_error_item_length", "qc_error_parentheses", "qc_error_ingredients"}:
+            return [line]
+
+    # A broken group must not make an otherwise balanced compound split at
+    # its internal commas. Matched inner groups remain protected as well.
+    stack, spans = [], []
+    for index, char in enumerate(line):
+        if char in _BRACKETS:
+            stack.append((index, _BRACKETS[char]))
+        elif char in _BRACKETS.values():
+            if stack and stack[-1][1] == char:
+                spans.append((stack.pop()[0], index))
+            else:
+                stack.clear()
+    spans.sort()
+    pieces, cursor, span_index, protected_end = [], 0, 0, -1
+    for separator in re.finditer(r"(?<![0-9]),|,(?![0-9])|[;；，|｜\t]|\.\s+", line):
+        while span_index < len(spans) and spans[span_index][0] <= separator.start():
+            protected_end = max(protected_end, spans[span_index][1])
+            span_index += 1
+        if separator.start() > protected_end:
+            pieces.append(line[cursor:separator.start()])
+            cursor = separator.end()
+    pieces.append(line[cursor:])
+    parts = []
+    for piece in pieces:
+        if not piece.strip():
+            continue
+        words = piece.split()
+        if len(piece.strip()) <= 300 or len(words) < 2:
+            parts.append(piece.strip() if len(pieces) > 1 else piece)
+            continue
+        # Treat balanced groups up to the item limit as indivisible units.
+        # Even inside an oversized/broken outer group, protect bounded children.
+        compact = " ".join(words)
+        group_stack, groups = [], {}
+        for index, char in enumerate(compact):
+            if char in _BRACKETS:
+                group_stack.append((index, _BRACKETS[char]))
+            elif char in _BRACKETS.values():
+                if group_stack and group_stack[-1][1] == char:
+                    start, _ = group_stack.pop()
+                    if index + 1 - start <= 300:
+                        groups[start] = index + 1
+                else:
+                    group_stack.clear()
+        units, start = [], 0
+        while start < len(compact):
+            if compact[start] == " ":
+                start += 1
+                continue
+            end = groups.get(start, start + 1)
+            if start not in groups:
+                while end < len(compact) and compact[end] != " " and end not in groups:
+                    end += 1
+            # Keep a compound name attached to its group when the item fits.
+            if units and units[-1][1] == start and end - units[-1][0] <= 300:
+                units[-1] = (units[-1][0], end)
+            else:
+                units.append((start, end))
+            start = end
+        chunk = ""
+        for start, end in units:
+            word = compact[start:end]
+            gap = " " if chunk and start and compact[start - 1] == " " else ""
+            if chunk and len(chunk) + len(gap) + len(word) > 200:
+                parts.append(chunk)
+                chunk, gap = "", ""
+            chunk += gap + word
+        if chunk:
+            parts.append(chunk)
+    return parts
+
+
+def _document_risk_lines(text):
+    """An unreadable line and a readable risk line must survive independently."""
+    from . import intake
+
+    risks = []
+    parts = (part for line in text.splitlines() if line.strip() for part in _document_line_parts(line))
+    for line in parts:
+        intake._check_archive_work()
+        if not line.strip():
+            continue
+        try:
+            rows = list(analyze(line)["rows"])
+            while rows:
+                row = rows.pop()
+                if row.get("restrictions") or any(item.get("key") == "qc_basis_risk"
+                                                  for item in row.get("basis", [])):
+                    risks.append(line)
+                    break
+                rows.extend(row.get("sub_results", []))
+        except Exception:
+            # An unreadable/oversized line cannot be silently cleared as safe.
+            risks.append(line)
+    return "\n".join(risks)
+
+
+def _document_marked_ingredients(text):
+    from . import intake
+
+    markers = list(_OFFICE_STRUCTURE.finditer(text))
+    material_markers = {"[원재료목록]", "[원재료 확인대기]"}
+    if not any(marker[0] in material_markers | {"[전성분표]"} for marker in markers):
+        return None
+    materials, outside = [], [text[:markers[0].start()]]
+    for index, marker in enumerate(markers):
+        intake._check_archive_work()
+        end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
+        body = text[marker.end():end]
+        outside.append(marker[0])
+        if marker[0] in material_markers:
+            # The shared parser expects both markers and excludes form hints.
+            # Feed each material block separately, including pending OCR names.
+            _, names = intake._parse_ingredient_markers("[전성분표]\n[원재료목록]\n" + body)
+            materials.extend(names)
+            accepted = set(names)
+            outside.extend(line for line in body.splitlines() if line.strip() not in accepted)
+        else:
+            outside.append(body)
+    return "\n".join(dict.fromkeys(materials)), "\n".join(outside)
+
+
+def document_ingredients(text):
+    """Use Office material markers; unlabelled spans contribute only risk lines."""
+    marked = _document_marked_ingredients(text)
+    if marked is not None:
+        selected, outside = marked
+        risk_text = _document_risk_lines(outside)
+        mode = "section" if selected else "full_no_label"
+    else:
+        selected, mode = ingredient_section(text)
+        risk_text = ""
+        if mode == "full_no_label":
+            selected, risk_text = "", _document_risk_lines(text)
+    return {"ingredients_text": selected[:20000], "risk_text": risk_text[:20000], "mode": mode,
+            "truncated": len(selected) > 20000 or len(risk_text) > 20000}
 
 
 _BRACKETS = {"(": ")", "（": "）", "[": "]", "{": "}"}

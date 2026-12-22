@@ -90,14 +90,26 @@ def extract_payload(filename="ingredients.png", raw=_PNG):
 
 @pytest.fixture
 def extract_parser(monkeypatch):
+    def no_ai(*args, **kwargs):
+        pytest.fail("Public extraction must never enter an AI path")
+    for name in ("provider", "llm_json"):
+        monkeypatch.setattr(intake.ai_local, name, no_ai)
+    for name in ("classify", "_classify_text", "parse_typed_text", "_parse_typed_text"):
+        monkeypatch.setattr(intake, name, no_ai)
     parsed = {"text": "제품명: 검사제품\n원재료명 및 함량：정제수, 돼지젤라틴, 에탄올\n영양정보: 100kcal", "calls": []}
-    def parse(filename, raw):
+    def parse(filename, raw, *, ocr_sink=None):
         parsed["calls"].append((filename, raw))
         if parsed.get("error"):
             raise parsed["error"]
         return parsed["text"]
     monkeypatch.setattr(intake, "parse_file", parse)
     return parsed
+
+
+def extracted(ingredients_text="", **changes):
+    return {"ok": True, "ingredients_text": ingredients_text, "risk_text": "", "mode": "section",
+            "truncated": False, "kind": "other", "kind_key": "qc_kind_other",
+            "company_name": None, "product_name": None, "category": None, **changes}
 
 
 def test_quick_extract_png_only_fills_ingredients_without_saving(client, extract_parser, monkeypatch):
@@ -110,7 +122,7 @@ def test_quick_extract_png_only_fills_ingredients_without_saving(client, extract
         count = db.query(models.PreassessQuickCheck).count()
     response = client.post("/pe/quick-check/extract", json=extract_payload())
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "text": "정제수, 돼지젤라틴, 에탄올", "mode": "section", "truncated": False}
+    assert response.json() == extracted("정제수, 돼지젤라틴, 에탄올")
     assert extract_parser["calls"] == [("upload.png", _PNG)]
     assert len(discarded) == 1 and "제품명" in discarded[0] and "영양정보" in discarded[0]
     assert not any(word in discarded[0] for word in ("돼지젤라틴", "에탄올"))
@@ -127,11 +139,11 @@ def test_quick_extract_supported_signatures(client, extract_parser, filename):
     assert extract_parser["calls"] == [(f"upload.{ext}", raw)]
 
 
-def test_quick_extract_without_heading_keeps_all_text(client, extract_parser):
+def test_quick_extract_without_heading_keeps_only_risk_lines(client, extract_parser):
     extract_parser["text"] = "정제수, 돼지, 에탄올\n영양성분: 별도 표시\n출처 확인 필요"
     response = client.post("/pe/quick-check/extract", json=extract_payload())
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "text": extract_parser["text"], "mode": "full_no_label", "truncated": False}
+    assert response.json() == extracted(mode="full_no_label", risk_text="정제수, 돼지, 에탄올")
 
 
 def test_quick_extract_bilingual_sections_keep_risks_and_stop_at_next_heading(client, extract_parser):
@@ -140,8 +152,383 @@ def test_quick_extract_bilingual_sections_keep_risks_and_stop_at_next_heading(cl
                              "Komposisi: babi, etanol Nutrition: 10 kcal\nBahan: air\nManufactured: example")
     response = client.post("/pe/quick-check/extract", json=extract_payload())
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "text": "정제수, 돼지, 에탄올\npork gelatin, ethanol\nbabi, etanol\nair",
-                               "mode": "section", "truncated": False}
+    assert response.json() == extracted("정제수, 돼지, 에탄올\npork gelatin, ethanol\nbabi, etanol\nair")
+
+
+@pytest.mark.parametrize("company,risk", [("한빛식품", ""), ("돼지국밥 상사", "상호: 돼지국밥 상사")])
+def test_quick_extract_business_registration_only_fills_company_and_keeps_risks(client, extract_parser, company, risk):
+    extract_parser["text"] = f"사업자등록증\n등록번호: 123-45-67890\n상호: {company}\n대표자: 홍길동\n사업장 소재지: 서울"
+    response = client.post("/pe/quick-check/extract", json=extract_payload())
+    assert response.status_code == 200
+    assert response.json() == extracted(mode="full_no_label", kind="nib_business_license",
+        kind_key="qc_kind_nib_business_license", company_name=company, risk_text=risk)
+
+
+@pytest.mark.parametrize("text,kind,product,category", [
+    ("식품(식품첨가물) 품목제조보고서\n제품명: 합성쿠키\n원재료명: 밀가루, 설탕",
+     "manufacturing_report", "합성쿠키", "food"),
+    ("식품 품목제조보고서\n제품명: 합성쿠키\n원재료명: 밀가루, 설탕",
+     "manufacturing_report", "합성쿠키", "food"),
+    ("품목제조보고서\n제품명: 합성제품\n원재료명: 정제수", "manufacturing_report", "합성제품", None),
+    ("제품 규격서\n제품명: 합성로션\n전성분: 정제수", "product_specification", "합성로션", None),
+    ("Product specification\nProduct name: Example cream\nIngredients: water", "product_specification", "Example cream", None),
+    ("Spesifikasi produk\nNama produk: Krim contoh\nKomposisi: air", "product_specification", "Krim contoh", None),
+    ("화장품 제조판매업 등록증\n상호: 합성회사", "cosmetics_registration", None, "cosmetics"),
+    ("제품 규격서\n제품명: 합성원료\n화장품 제조판매업 등록번호: 123",
+     "product_specification", "합성원료", None),
+    ("제품 규격서\n제품명: A\n제품명: B\n원재료명: 정제수", "product_specification", None, None),
+    ("설명 자료\n제품명: 식품과 화장품\n연락처: 010-0000-0000", "other", None, None),
+])
+def test_quick_extract_rules_only_document_hints(client, extract_parser, text, kind, product, category):
+    extract_parser["text"] = text
+    result = client.post("/pe/quick-check/extract", json=extract_payload("사업자등록증.png")).json()
+    assert result["ok"] and result["kind"] == kind
+    assert result["product_name"] == product and result["category"] == category
+    assert result["company_name"] is None
+    assert "email" not in result and "phone" not in result
+    assert "text" not in result and "label_found" not in result
+
+
+@pytest.mark.parametrize("row", [{"restrictions": ["pork"]},
+    {"sub_results": [{"basis": [{"key": "qc_basis_risk"}]}]}])
+def test_unlabelled_risk_lines_use_existing_recursive_analyzer(monkeypatch, row):
+    monkeypatch.setattr(qc, "analyze", lambda text: {"rows": [row] if text == "위험 줄" else []})
+    assert qc.document_ingredients("서류 제목\n위험 줄\n일반 줄") == {
+        "ingredients_text": "", "risk_text": "위험 줄", "mode": "full_no_label", "truncated": False}
+
+
+def test_unlabelled_analyzer_failure_cannot_silently_drop_text(monkeypatch):
+    def fail(text):
+        raise ValueError("unreadable")
+    monkeypatch.setattr(qc, "analyze", fail)
+    assert qc.document_ingredients("상호: 돼지국밥 상사")["risk_text"] == "상호: 돼지국밥 상사"
+
+
+@pytest.mark.parametrize("markers", [
+    "[전성분표]\n[제품/시트: 쿠키]\n[원재료목록]\n정제수\n소맥분\n팜유\n글리세린",
+    "[전성분표]\n[원재료 확인대기]\n글리세린\n[원재료목록]\n정제수\n소맥분\n팜유",
+    "[원재료목록]\n정제수\n소맥분\n팜유\n[원재료 확인대기]\n글리세린",
+])
+def test_quick_extract_office_markers_preserve_all_materials_and_outside_risks(
+        client, extract_parser, monkeypatch, markers):
+    original, calls = intake._parse_ingredient_markers, []
+    def parse(text):
+        calls.append(text)
+        return original(text)
+    monkeypatch.setattr(intake, "_parse_ingredient_markers", parse)
+    extract_parser["text"] = markers + "\n[원문 시트]\n[시트/제품명: 성분표]\n1) 판독 오류\n일반 안내\n돼지"
+    response = client.post("/pe/quick-check/extract", json=extract_payload("ingredients.xlsx", office_bytes("xlsx")))
+    result = response.json()
+    assert response.status_code == 200 and result["ok"]
+    assert set(result["ingredients_text"].splitlines()) == {"정제수", "소맥분", "팜유", "글리세린"}
+    assert result["risk_text"].splitlines() == ["1) 판독 오류", "돼지"]
+    assert calls and result["truncated"] is False
+
+
+def test_quick_extract_plain_sheet_marker_and_product_only_document():
+    result = qc.document_ingredients("[시트/제품명: 성분표]\n원재료명: 정제수, 소맥분")
+    assert [row["input_name"] for row in qc.split_ingredients(result["ingredients_text"])] == ["정제수", "소맥분"]
+    assert result["risk_text"] == ""
+    assert qc.document_ingredients("[제품목록]\n[제품/시트: 쿠키]\n제품명 | 쿠키")["ingredients_text"] == ""
+
+
+@pytest.mark.parametrize("sheet,mode", [("돼지불고기", "full_risk_outside"),
+    ("알코올 원료", "full_risk_outside"), ("성분표", "section")])
+def test_sheet_title_is_checked_before_discarding(sheet, mode, monkeypatch):
+    original, inspected = qc.analyze, []
+    def inspect(text):
+        inspected.append(text)
+        return original(text)
+    monkeypatch.setattr(qc, "analyze", inspect)
+    text = f"[시트/제품명: {sheet}]\n원재료명: 정제수, 간장, 설탕"
+    selected, actual_mode = qc.ingredient_section(text)
+    assert actual_mode == mode
+    assert selected == (text if mode == "full_risk_outside" else "정제수, 간장, 설탕")
+    assert any(f"[시트/제품명: {sheet}]" in outside for outside in inspected)
+
+
+@pytest.mark.parametrize("extension", ["png", "jpg", "jpeg"])
+@pytest.mark.parametrize("company", ["한빛식품", "돼지국밥 상사"])
+def test_image_ocr_sink_keeps_filtered_line_boundaries(client, extract_parser, monkeypatch, extension, company):
+    lines = ["사업자등록증", "등록번호: 123-45-67890", f"상호: {company}",
+             "대표자: 홍길동", "사업장 소재지: 서울", "일반 안내 " * 50]
+    ocr = [{"text": line, "confidence": 1.0} for line in lines]
+    ocr.insert(3, {"text": "오인식 에탄올", "confidence": 0.0})
+    def parse(filename, raw, *, ocr_sink=None):
+        if ocr_sink is not None:
+            ocr_sink.extend(ocr)
+        return intake._ParsedText(" ".join(lines), {"_truncated": True})
+    observed, original = [], qc.document_fields
+    def fields(text):
+        observed.append(text)
+        return original(text)
+    monkeypatch.setattr(intake, "parse_file", parse)
+    monkeypatch.setattr(qc, "document_fields", fields)
+    raw = _PNG if extension == "png" else image_bytes("JPEG")
+    result = client.post("/pe/quick-check/extract", json=extract_payload(f"scan.{extension}", raw)).json()
+    assert result["ok"] and result["kind"] == "nib_business_license"
+    assert result["company_name"] == company and result["truncated"] is True
+    assert observed == ["\n".join(lines)]
+    assert result["risk_text"].splitlines() == ([f"상호: {company}"] if "돼지" in company else [])
+
+
+@pytest.mark.parametrize("separator", [", ", "; ", ". "])
+def test_long_flat_document_keeps_only_separate_risk_and_broken_fragments(separator):
+    normal = "일반 안내 " * 100
+    text = separator.join([normal, "돼지", "판독 오류(", "정제수"])
+    assert len(text) > 600
+    assert qc.document_ingredients(text)["risk_text"].splitlines() == ["돼지", "판독 오류("]
+
+
+def test_oversized_document_item_count_still_checks_individual_risks():
+    text = ", ".join(["돼지", *(f"일반안내{i}" for i in range(200))])
+    assert qc.document_ingredients(text)["risk_text"] == "돼지"
+
+
+def test_flat_ocr_fallback_keeps_balanced_compounds_and_numeric_commas():
+    text = "판독 오류(, 간장(대두, 돼지), 1,3-Butylene Glycol, 정제수"
+    assert qc.document_ingredients(text)["risk_text"].splitlines() == ["판독 오류(", "간장(대두, 돼지)"]
+
+
+_BROKEN_DOCUMENT_LINES = [
+    ("원재료명: 정제수, (), 돼지고기", ["정제수", "()", "돼지고기"]),
+    ("원재료명: 소맥분, (국산)(50%), 에탄올", ["소맥분", "(국산)(50%)", "에탄올"]),
+    ("일반안내, [], 상호: 돼지국밥 상사", ["일반안내", "[]", "상호: 돼지국밥 상사"]),
+]
+_DOCUMENT_BOUNDARY_GROUPS = [
+    "(서울특별시 강남구 테헤란로 123)", "(주식회사 한빛식품)",
+    "복합조미료(정제수 간장 돼지)", "（서울특별시 강남구 테헤란로 123）",
+    "[서울특별시 강남구 테헤란로 123]", "{서울특별시 강남구 테헤란로 123}",
+    "복합조미료(정제수 간장[대두 돼지])",
+    *("(" + "가 " * ((size - 3) // 2) + "나" * (size - 2 - 2 * ((size - 3) // 2)) + ")"
+      for size in (200, 201, 250, 300)),
+]
+
+
+def _document_boundary_case(group, character="가"):
+    prefix = character * (199 - len(group.split()[0]))
+    suffix = "후" * 150
+    text = f"{prefix} {group} {suffix}, 돼지국밥 상사, 에탄올"
+    expected = [prefix, *([f"{group} {suffix}"] if len(group) + 151 <= 200 else [group, suffix]),
+                "돼지국밥 상사", "에탄올"]
+    return text, expected
+
+
+@pytest.mark.parametrize("text,expected", _BROKEN_DOCUMENT_LINES)
+def test_document_empty_group_does_not_trap_risk(client, extract_parser, text, expected):
+    extract_parser["text"] = text
+    result = client.post("/pe/quick-check/extract", json=extract_payload()).json()
+    selected, _ = qc.ingredient_section(text)
+    parts = qc._document_line_parts(selected)
+    assert parts == expected
+    assert qc._document_risk_lines(selected).splitlines() == expected[1:]
+    assert result["ok"]
+    assert result["ingredients_text"] == (selected if text.startswith("원재료명:") else "")
+    assert result["risk_text"] == ("" if text.startswith("원재료명:") else "\n".join(expected[1:]))
+    with pytest.raises(ValueError, match="qc_error_ingredients"):
+        qc.split_ingredients("\n".join(parts))
+    response = client.post("/pe/quick-check", json=payload(ingredients="\n".join([parts[0], parts[2]])))
+    assert response.status_code == 200
+    risk = next(row for row in response.json()["result"]["rows"] if row["input_name"] == expected[2])
+    assert risk["tier"] == "certificate"
+
+
+@pytest.mark.parametrize("group", _DOCUMENT_BOUNDARY_GROUPS)
+@pytest.mark.parametrize("character", ["가", "😀"])
+def test_document_word_chunks_keep_bounded_groups_whole(group, character):
+    text, expected = _document_boundary_case(group, character)
+    assert len(text) > 300
+    parts = qc._document_line_parts(text)
+    assert parts == expected
+    assert any(group in part for part in parts)
+    assert all(len(part) <= 300 and qc.split_ingredients(part) for part in parts)
+    risks = qc.document_ingredients(text)["risk_text"].splitlines()
+    assert risks[-2:] == ["돼지국밥 상사", "에탄올"]
+    assert all(qc.split_ingredients(part) for part in risks)
+    assert qc._document_line_parts(" ".join([group, "후" * 150])) == (
+        [group, "후" * 150] if len(group) + 151 > 300 else [group + " " + "후" * 150])
+
+
+def test_document_only_oversized_groups_allow_internal_word_cuts():
+    group = "(" + "가 " * 149 + "나)"
+    assert len(group) == 301
+    text = group + ", 돼지국밥 상사, 에탄올"
+    parts = qc._document_line_parts(text)
+    assert len(parts) > 3 and parts[-2:] == ["돼지국밥 상사", "에탄올"]
+    assert " ".join(parts[:-2]) == group
+    assert all(len(part) <= 200 for part in parts)
+    assert qc.document_ingredients(text)["risk_text"].splitlines()[-2:] == parts[-2:]
+
+
+def test_document_line_recovery_matches_frontend():
+    cases = [(qc.ingredient_section(text)[0], expected) for text, expected in _BROKEN_DOCUMENT_LINES]
+    cases += [_document_boundary_case(group, character)
+              for group in _DOCUMENT_BOUNDARY_GROUPS for character in ("가", "😀")]
+    cases += [("(" + "가 " * 149 + "나), 돼지국밥 상사, 에탄올", None)]
+    script = """
+const fs = require('node:fs'), vm = require('node:vm');
+const source = fs.readFileSync('app/static/preassess/app.js', 'utf8');
+const parse = source.slice(source.indexOf('  function quickParts('), source.indexOf('  function quickMailText('));
+const recover = source.slice(source.indexOf('      function lineParts('), source.indexOf('      // A bad OCR fragment'));
+const lineParts = vm.runInNewContext(parse + recover + '; lineParts');
+process.stdout.write(JSON.stringify(JSON.parse(fs.readFileSync(0, 'utf8')).map(lineParts)));
+"""
+    frontend = json.loads(subprocess.run(["node", "-e", script], input=json.dumps([raw for raw, _ in cases]),
+        text=True, capture_output=True, check=True, cwd=Path(__file__).resolve().parents[1]).stdout)
+    for (raw, expected), actual in zip(cases, frontend):
+        assert actual == qc._document_line_parts(raw), raw
+        if expected is not None:
+            assert actual == expected, raw
+
+
+@pytest.mark.parametrize("separator", ["\n", " "])
+@pytest.mark.parametrize("title", ["사업자등록증명", "사업자등록증명원", "사 업 자 등 록 증 명 원"])
+def test_business_certificate_title_variants(separator, title):
+    result = qc.document_fields(separator.join([title, "등록번호: 123-45-67890", "상호: 한빛식품",
+        "대표자: 홍길동", "사업장 소재지: 서울"]))
+    assert result["kind"] == "nib_business_license"
+    assert result["company_name"] == "한빛식품"
+
+
+@pytest.mark.parametrize("separator", ["\n", " "])
+@pytest.mark.parametrize("prefix,category", [("축산물", "livestock"), ("건강기능식품", "supplements"),
+    ("식품", "food"), ("식품첨가물", "food"), ("식품(식품첨가물)", "food"), ("화장품", "cosmetics"),
+    ("", None), ("식품·화장품", None), ("축산물 건강기능식품", None), ("의약품", None), ("의약품 식품", None)])
+def test_report_category_uses_unambiguous_title_sector(separator, prefix, category):
+    result = qc.document_fields(separator.join([prefix + " 품목제조보고서", "제품명: 합성제품", "원재료명: 정제수"]))
+    assert result["kind"] == "manufacturing_report"
+    assert result["category"] == category
+    assert result["product_name"] == "합성제품"
+
+
+@pytest.mark.parametrize("sector", ["축산물", "건강기능식품", "식품", "화장품"])
+@pytest.mark.parametrize("separator", ["\n", " "])
+def test_report_body_sector_does_not_autofill_category(separator, sector):
+    result = qc.document_fields(separator.join(["품목제조보고서", "제품명: 합성제품", "내용량: 100g",
+        "일반 안내 " * 30, sector + " 관련 안내"]))
+    assert result["kind"] == "manufacturing_report"
+    assert result["category"] is None
+
+
+def test_inline_report_category_does_not_extend_the_120_character_evidence_window():
+    text = "민원 서류 발급번호 " + "1234 " * 30 + "식품 품목제조보고서 제품명: 합성제품 내용량: 100g"
+    result = qc.document_fields(text)
+    assert result["kind"] == "manufacturing_report" and result["product_name"] == "합성제품"
+    assert result["category"] is None
+
+
+@pytest.mark.parametrize("separator", ["\n", " "])
+@pytest.mark.parametrize("mention", ["사업자등록증 첨부", "화장품 제조판매업 등록증 사본(해당 시)"])
+def test_document_title_mentions_do_not_override_checklists(separator, mention):
+    result = qc.document_fields(separator.join(["제출서류 체크리스트", "등록번호: 123-45-67890",
+        "상호: 공급사", "대표자: 홍길동", mention]))
+    assert result["kind"] == "other"
+    assert result["category"] is None and result["company_name"] is None
+
+
+@pytest.mark.parametrize("company", ["삼성명가", "화성명과", "성명무역", "대표자상사"])
+def test_company_stop_labels_need_both_boundaries(company):
+    text = f"사업자등록증 등록번호: 123-45-67890 상호: {company} 대표자: 홍길동 사업장소재지: 서울"
+    assert qc.document_fields(text)["company_name"] == company
+
+
+@pytest.mark.parametrize("label", ["전성분", "제조사", "제조원", "보관방법", "포장재질", "명칭", "영업등록번호"])
+def test_product_stop_labels_after_inline_product_name(label):
+    assert qc.document_fields(f"제품 규격서 제품명: 김치라면 {label}: 별도표시")["product_name"] == "김치라면"
+
+
+def test_quick_extract_real_xlsx_sheet_marker(client, monkeypatch):
+    from openpyxl import Workbook
+    workbook, output = Workbook(), BytesIO()
+    workbook.active.title = "성분표"
+    workbook.active.append(["원재료명: 정제수, 소맥분"])
+    workbook.save(output)
+    workbook.close()
+    monkeypatch.setattr(intake.ai_local, "llm_json", lambda *a, **kw: pytest.fail("No AI"))
+    result = client.post("/pe/quick-check/extract", json=extract_payload("ingredients.xlsx", output.getvalue())).json()
+    assert result["ok"]
+    assert [row["input_name"] for row in qc.split_ingredients(result["ingredients_text"])] == ["정제수", "소맥분"]
+
+
+@pytest.mark.parametrize("filename", ["scan.png", "scan.pdf"])
+@pytest.mark.parametrize("text,kind,company,product,category", [
+    ("사업자등록증 등록번호 : 123-45-67890 상호(법인명) : 합성식품 주식회사 대표자 : 홍길동 "
+     "개업연월일 : 2020년 01월 02일 사업장소재지 : 서울", "nib_business_license", "합성식품 주식회사", None, None),
+    ("사업자등록증 사업자등록번호 : 123-45-67890 상호 : 합성회사 생년월일 : 1980년 "
+     "대표자 : 홍길동 사업장소재지 : 서울", "nib_business_license", "합성회사", None, None),
+    ("품목제조보고서 제품명 : 합성쿠키 식품의 유형 : 과자 소비기한 : 6개월 원재료명 : 밀가루, 설탕",
+     "manufacturing_report", None, "합성쿠키", "food"),
+    ("식품(식품첨가물) 품목제조보고서 제품명 : 합성쿠키 품목유형 : 과자 내용량 : 120g",
+     "manufacturing_report", None, "합성쿠키", "food"),
+    ("제품 규격서 제품명 : 합성로션 내용량 : 120g 원재료명 : 정제수",
+     "product_specification", None, "합성로션", None),
+    ("화장품 제조판매업 등록증 등록번호 : 제123호 상호 : 합성회사 대표자 : 홍길동",
+     "cosmetics_registration", None, None, "cosmetics"),
+    ("설명 자료 제품명 : 식품과 화장품 화장품 제조판매업 등록번호 : 123", "other", None, None, None),
+])
+def test_quick_extract_one_line_ocr_hints(client, extract_parser, filename, text, kind, company, product, category):
+    extract_parser["text"] = text
+    result = client.post("/pe/quick-check/extract", json=extract_payload(
+        filename, pdf_bytes() if filename.endswith("pdf") else _PNG)).json()
+    assert result["ok"] and result["kind"] == kind
+    assert (result["company_name"], result["product_name"], result["category"]) == (company, product, category)
+
+
+@pytest.mark.parametrize("text,kind,company,product,category", [
+    ("사업자등록증 등록번호 : 123-45-67890 상호 : 합성식품 대표자 : 홍길동 사업장소재지 : 서울",
+     "nib_business_license", "합성식품", None, None),
+    ("품목제조보고서 제품명 : 합성쿠키 식품의 유형 : 과자 원재료명 : 밀가루",
+     "manufacturing_report", None, "합성쿠키", "food"),
+    ("제품 규격서 제품명 : 합성로션 내용량 : 120g",
+     "product_specification", None, "합성로션", None),
+    ("화장품 책임판매업 등록필증 등록번호 : 제123호 상호 : 합성회사",
+     "cosmetics_registration", None, None, "cosmetics"),
+    ("화장품 제조업 등록필증 등록번호 제123호 상호 합성회사",
+     "cosmetics_registration", None, None, "cosmetics"),
+])
+def test_inline_document_titles_after_ocr_preface(text, kind, company, product, category):
+    result = qc.document_fields("민원 서류 발급번호 1234 " + text)
+    assert result["kind"] == kind
+    assert (result["company_name"], result["product_name"], result["category"]) == (company, product, category)
+
+
+@pytest.mark.parametrize("title,category", [("식품 품목제조보고서", "food"), ("제품 규격서", None)])
+def test_inline_product_field_falls_back_after_existing_title_match(title, category):
+    result = qc.document_fields(title + "\n보고번호: 123 제품명: 합성쿠키 소비기한: 6개월 원재료명: 밀가루")
+    assert result["product_name"] == "합성쿠키" and result["category"] == category
+
+
+@pytest.mark.parametrize("separator", [" | ", " ｜ ", "\t", "  "])
+@pytest.mark.parametrize("name", ["김치라면", "분류", "품목유형", "함량", "규격", "비고", "내용량", "Category", "Type", "Note"])
+def test_document_product_name_stops_at_first_cell(separator, name):
+    result = qc.document_fields("제품 규격서\n제품명: " + name + separator + "내용량" + separator + "120g")
+    assert result["product_name"] == (name if name == "김치라면" else None)
+
+
+def test_document_product_table_header_is_not_a_name():
+    assert qc.document_fields("제품 목록\n제품명 | 분류 | 비고\n김치라면 | 면류 | -")["product_name"] in (None, "김치라면")
+    assert qc.document_fields("제품 규격서\n제품명 | 김치라면 | 내용량 | 120g")["product_name"] == "김치라면"
+
+
+@pytest.mark.parametrize("text", [
+    "사업자등록증 등록번호: 123-45-67890 상호(법인명): 합성회사",
+    "사업자등록증 법인등록번호: 123456-1234567 상호: 합성회사 대표자: 홍길동",
+    "안내문: 품목제조보고서와 제품명 정보를 제출하세요",
+    "안내문: 화장품 제조판매업 등록증 사본을 제출하세요",
+    "품목제조보고서 제품명: A 제품명: B 내용량: 120g",
+    "제품 규격서 제품명: " + "가" * 61 + " 내용량: 120g",
+])
+def test_ambiguous_inline_document_fields_remain_empty(text):
+    result = qc.document_fields(text)
+    assert result["company_name"] is None and result["product_name"] is None
+    if text.startswith("안내문"):
+        assert result["category"] is None
+
+
+@pytest.mark.parametrize("broken", ["긴" * 301, "소금" + " " * 299, "  판독 오류(  "])
+def test_document_risk_lines_keep_errors_separate_from_real_risks(broken):
+    text = "1) 판독 오류\n정제수\n돼지\n" + broken + "\n에탄올"
+    assert qc.document_ingredients(text)["risk_text"].splitlines() == ["1) 판독 오류", "돼지", broken, "에탄올"]
 
 
 @pytest.mark.parametrize("label", ["원재료명 및 함량", "원재료명", "원재료", "전성분", "성분명", "성분",
@@ -174,7 +561,7 @@ def test_ingredient_section_keeps_repeated_lists_and_ambiguous_words():
     ("제품 성분 검사서\n제품명: 라면\n내용량: 120g\n정제수, 돼지젤라틴, 주정",
      "full_no_label", ["돼지젤라틴", "주정"]),
     ("정제수, 돼지젤라틴, 에탄올\n원재료명:\n내용량: 100g", "full_no_label", ["돼지젤라틴", "에탄올"]),
-    ("원재료: \n내용량: 100g", "full_no_label", ["내용량"]),
+    ("원재료: \n내용량: 100g", "full_no_label", []),
     ("원재료명(함량): 정제수, 돼지고기", "section", ["돼지고기"]),
     ("원재료명 | 함량(%) | 제조사\n정제수 | 50 | A사\n돼지젤라틴 | 5 | B사", "section", ["돼지젤라틴"]),
     ("원재료명 | 제조사: 공급업체\n돼지젤라틴 | B사", "section", ["돼지젤라틴"]),
@@ -191,9 +578,11 @@ def test_quick_extract_keeps_risk_text(client, extract_parser, text, mode, conta
     result = response.json()
     assert result["ok"] and result["mode"] == mode and "label_found" not in result
     for word in contains:
-        assert word in result["text"]
-    if mode.startswith("full_"):
-        assert result["text"] == text
+        assert word in result["ingredients_text"] + result["risk_text"]
+    if mode == "full_risk_outside":
+        assert result["ingredients_text"] == text
+    if mode == "full_no_label":
+        assert result["ingredients_text"] == ""
 
 
 def test_ingredient_section_safe_packaging_still_selects_only_ingredients():
@@ -263,12 +652,17 @@ def test_ingredient_section_removes_table_delimiter():
 
 
 @pytest.mark.parametrize("marker", ["[원재료목록]", "[원문 시트]", "[전성분표]", "[제품목록]",
-                                    "[원재료 확인대기]", "[제품/시트: 제품A]", "[시트/제품명: 제품A]",
+                                    "[원재료 확인대기]", "[제품/시트: 제품A]",
                                     "[구조:제품×원재료매트릭스]"])
 def test_ingredient_section_office_structure_keeps_everything(marker, monkeypatch):
     monkeypatch.setattr(qc, "analyze", lambda _: pytest.fail("Structured Office text must not be sectioned"))
     text = f"{marker}\n돼지젤라틴\n원재료명: 정제수\n제조사: A사"
     assert qc.ingredient_section(text) == (text, "full_no_label")
+
+
+def test_ingredient_section_plain_sheet_marker_keeps_outside_risk():
+    text = "[시트/제품명: 제품A]\n돼지젤라틴\n원재료명: 정제수\n제조사: A사"
+    assert qc.ingredient_section(text) == (text, "full_risk_outside")
 
 
 @pytest.mark.parametrize("label", ["성분 검사서", "Bahan pengemas: plastik", "All ingredients are halal"])
@@ -393,17 +787,17 @@ def test_quick_extract_truncates_at_20000_characters(client, extract_parser):
     extract_parser["text"] = "원재료명: " + text
     response = client.post("/pe/quick-check/extract", json=extract_payload())
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "text": text[:20000], "mode": "section", "truncated": True}
-    assert len(response.json()["text"]) == 20000
+    assert response.json() == extracted(text[:20000], truncated=True)
+    assert len(response.json()["ingredients_text"]) == 20000
 
 
 def test_quick_extract_hourly_ip_budget(client, extract_parser):
-    for index in range(31):
+    for index in range(61):
         response = client.post("/pe/quick-check/extract", json=extract_payload(),
             headers={"X-Forwarded-For": f"198.51.100.{index}, 203.0.113.92"})
-        assert response.status_code == (200 if index < 30 else 429)
+        assert response.status_code == (200 if index < 60 else 429)
     assert response.json()["detail"] == {"code": "RATE_LIMITED"}
-    assert len(extract_parser["calls"]) == 30
+    assert len(extract_parser["calls"]) == 60
     assert list(mail_features._hits) == [("pe-quick-extract-ip", hashlib.sha256(b"203.0.113.92").hexdigest())]
 
 
@@ -706,7 +1100,7 @@ def test_quick_extract_timeout_restores_control_and_releases_semaphore(client, e
         finally:
             contexts.append((intake._ARCHIVE_CONTROL.get(), intake._INTAKE_TOTAL_DEADLINE.get(), intake._INTAKE_STOPPED.get()))
             assert contexts[-1] == previous
-    def timeout(name, raw):
+    def timeout(name, raw, *, ocr_sink=None):
         stopped, deadline = intake._ARCHIVE_CONTROL.get()
         assert not stopped.is_set() and 59 <= deadline - pe.time.monotonic() <= 60
         assert intake._INTAKE_TOTAL_DEADLINE.get() == deadline
@@ -726,7 +1120,7 @@ def test_quick_extract_timeout_restores_control_and_releases_semaphore(client, e
     assert len(contexts) == 1
     assert pe._QC_EXTRACT_SEMAPHORE.acquire(blocking=False)
     pe._QC_EXTRACT_SEMAPHORE.release()
-    monkeypatch.setattr(intake, "parse_file", lambda *a: "원재료: 정제수")
+    monkeypatch.setattr(intake, "parse_file", lambda *a, **kw: "원재료: 정제수")
     assert client.post("/pe/quick-check/extract", json=extract_payload()).json()["ok"]
 
 
@@ -734,7 +1128,7 @@ def test_quick_extract_preserves_parser_truncation(client, extract_parser):
     extract_parser["text"] = intake._ParsedText("원재료명: 정제수", {"_truncated": {"kind": "chars", "limit": 20000}})
     response = client.post("/pe/quick-check/extract", json=extract_payload())
     assert response.status_code == 200
-    assert response.json() == {"ok": True, "text": "정제수", "mode": "section", "truncated": True}
+    assert response.json() == extracted("정제수", truncated=True)
 
 
 @pytest.mark.parametrize("cancel", [True, False])
@@ -749,7 +1143,7 @@ def test_quick_extract_deadline_signals_existing_ocr_cancellation_and_cleans_tim
             self.started = True
         def cancel(self):
             self.cancelled = True
-    def parse(name, raw):
+    def parse(name, raw, *, ocr_sink=None):
         assert timers[0].seconds == 60 and timers[0].started and timers[0].daemon
         if cancel:
             timers[0].callback()
@@ -759,14 +1153,13 @@ def test_quick_extract_deadline_signals_existing_ocr_cancellation_and_cleans_tim
     monkeypatch.setattr(intake, "parse_file", parse)
     response = client.post("/pe/quick-check/extract", json=extract_payload())
     assert response.status_code == 200
-    assert response.json() == ({"ok": False, "code": "QC_TIMEOUT"} if cancel else {
-        "ok": True, "text": "정제수", "mode": "section", "truncated": False})
+    assert response.json() == ({"ok": False, "code": "QC_TIMEOUT"} if cancel else extracted("정제수"))
     assert timers[0].cancelled
     assert pe._QC_EXTRACT_SEMAPHORE.acquire(blocking=False)
     pe._QC_EXTRACT_SEMAPHORE.release()
 
 
-@pytest.mark.parametrize("stage", ["decode", "office", "pdf", "validate", "section"])
+@pytest.mark.parametrize("stage", ["decode", "office", "pdf", "validate", "section", "fields"])
 @pytest.mark.parametrize("expire", [False, True])
 def test_quick_extract_deadline_covers_all_work_after_semaphore(client, extract_parser, monkeypatch, stage, expire):
     timers, checked = [], []
@@ -783,6 +1176,7 @@ def test_quick_extract_deadline_covers_all_work_after_semaphore(client, extract_
         "decode": (pe.base64, "b64decode"), "office": (pe, "_quick_check_office_limits"),
         "pdf": (pe, "_quick_check_pdf_limits"), "validate": (m, "_validate_upload_type"),
         "section": (qc, "ingredient_section"),
+        "fields": (qc, "document_fields"),
     }[stage]
     original = getattr(owner, attribute)
     def run(*args, **kwargs):
@@ -805,7 +1199,7 @@ def test_quick_extract_deadline_covers_all_work_after_semaphore(client, extract_
     assert response.status_code == 200 and checked == [stage]
     if expire:
         assert response.json() == {"ok": False, "code": "QC_TIMEOUT"}
-        if stage != "section":
+        if stage not in {"section", "fields"}:
             assert not extract_parser["calls"]
     else:
         assert response.json()["ok"]
