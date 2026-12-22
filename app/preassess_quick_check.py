@@ -42,6 +42,8 @@ _INGREDIENT_LABEL = re.compile(
 _OFFICE_STRUCTURE = re.compile(
     r"\[(?:원재료목록|원문 시트|전성분표|제품목록|원재료 확인대기|구조:제품×원재료매트릭스|"
     r"(?:제품/시트|시트/제품명):[^\]\r\n]*)\]")
+_MATERIAL_MARKERS = {"[원재료목록]", "[원재료 확인대기]"}
+_INGREDIENT_MARKERS = _MATERIAL_MARKERS | {"[전성분표]"}
 _SHEET_MARKER_LINE = re.compile(r"(?m)^[ \t]*\[시트/제품명:[^\]\r\n]*\][ \t]*\r?$\n?")
 
 
@@ -73,6 +75,25 @@ def _ingredient_labels(pattern, text):
             yield match
 
 
+def _top_level_ingredient_labels(text, markers=()):
+    """Share section boundaries without treating compound-ingredient fields as headings."""
+    from . import intake
+
+    intake._check_archive_work()
+    labels = {match.start(): match for match in _ingredient_labels(_INGREDIENT_LABEL, text)}
+    labels.update((match.start(), match) for match in markers)
+    stack = []
+    for offset, char in enumerate(text):
+        if offset % 4096 == 0:
+            intake._check_archive_work()
+        if offset in labels and not stack:
+            yield labels[offset]
+        if char in _BRACKETS:
+            stack.append(_BRACKETS[char])
+        elif stack and char == stack[-1]:
+            stack.pop()
+
+
 def ingredient_section(text):
     """Select convenient sections only when the existing analyzer clears every discarded span."""
     full = text.strip()
@@ -82,16 +103,9 @@ def ingredient_section(text):
         text = body
     if _OFFICE_STRUCTURE.search(text):
         return full, "full_no_label"
-    labels = {match.start(): match for match in _ingredient_labels(_INGREDIENT_LABEL, text)}
-    stack, starts, outside_ends = [], [], []
-    for offset, char in enumerate(text):
-        if offset in labels and not stack:
-            match = labels[offset]
-            (starts if match.lastgroup == "start" else outside_ends).append(match)
-        if char in _BRACKETS:
-            stack.append(_BRACKETS[char])
-        elif stack and char == stack[-1]:
-            stack.pop()
+    starts, outside_ends = [], []
+    for match in _top_level_ingredient_labels(text):
+        (starts if match.lastgroup == "start" else outside_ends).append(match)
     if not starts:
         return full, "full_no_label"
     sections, spans = [], []
@@ -146,6 +160,7 @@ _PRODUCT_FIELD_STOP = _field_stops((
 _COMPANY_FIELD_STOP = _field_stops((
     "대표자", "성명", "개업연월일", "법인등록번호", "사업장소재지", "생년월일"))
 _PRODUCT_CELL_HEADERS = {"분류", "품목유형", "함량", "규격", "비고", "내용량", "category", "type", "note"}
+_FIELD_ANNOTATION = r"(?:[ \t]*[（(][^()（）\r\n]*[)）])?"
 _OCR_PRODUCT_LABEL = re.compile(
     r"(?<![가-힣A-Za-z0-9])" + _label_spelling("제품명") + r"(?:[ \t]*[:：|｜][ \t]*|[ \t]+)")
 _COSMETICS_TITLE = (r"화장품[ \t]*(?:제조판매|책임판매|제조)[ \t]*(?:업[ \t]*)?"
@@ -188,6 +203,114 @@ def _document_name(value, stops, limit=200):
     return None
 
 
+_INGREDIENT_PRODUCT_LABEL = (
+    r"(?:제품명|품명|상품명|product[ \t]+name)"
+    r"(?:[ \t]*(?:\([^()（）\r\n]*\)|（[^()（）\r\n]*）))?[ \t]*[:：|]")
+_INGREDIENT_PRODUCT_LINE = re.compile(r"^[ \t•※-]*" + _INGREDIENT_PRODUCT_LABEL, re.IGNORECASE)
+_INGREDIENT_PRODUCT_MENTION = re.compile(r"(?<!\w)" + _INGREDIENT_PRODUCT_LABEL, re.IGNORECASE)
+_INGREDIENT_PRODUCT_WORDS = set("""
+    원재료 원재료명 원료명 성분 성분명 전성분 Ingredients Komposisi Bahan
+    내용량 중량 용량 Net weight 유통기한 소비기한 제조원 제조사 판매원 수입원 업소명
+    식품유형 영양정보 영양성분 품목보고번호 Manufactured Expiry Lot 제품명 품명 상품명 product name
+    유통전문판매원 제조업소 상호 회사명 업체명 사용방법 사용법 보관방법 포장재질 명칭
+    영업등록번호 영업허가번호 품목제조보고번호 보고번호 등록요청 요청하는 원산지
+    분류 품목유형 함량 규격 비고 브랜드 수량 공급사 규격(g) 함량(%) 원재료명/함량
+    식품 유형 영양 정보 유통 전문 소재지
+    category type note origin manufacturer company brand description remark remarks
+    Nutrition Storage Shelf life Best before date Reg. No. Mfg.
+""".casefold().split())
+_INGREDIENT_PRODUCT_PLACEHOLDERS = {"-", "—", "해당없음", "해당 없음", "없음", "n/a", "na", "미정"}
+
+
+def _ingredient_product_candidate(value):
+    """Validate the whole value; never salvage a prefix before another field."""
+    if any(char in value for char in ":：|｜"):
+        return None
+    name = value.strip(" \r\n\t·*_\"'•※-—–")
+    words = name.casefold().split()
+    if (" ".join(words) in _INGREDIENT_PRODUCT_PLACEHOLDERS
+            or _INGREDIENT_PRODUCT_WORDS.intersection(words)
+            or not any(char.isalpha() for char in name)):
+        return None
+    try:
+        _split_top_level(name, "")
+    except ValueError:
+        return None
+    # Keep an overlong name until the document's ambiguity check has finished.
+    return name
+
+
+def _ingredient_product_lines(text, markers):
+    """Walk boundaries and complete lines once, without manufacturing shorter lines."""
+    from . import intake
+
+    boundaries = iter(_top_level_ingredient_labels(text, markers))
+    boundary = next(boundaries, None)
+    offset, inside = 0, False
+    for line in text.splitlines(keepends=True):
+        intake._check_archive_work()
+        offset += len(line)
+        outside, table_header = not inside, False
+        while boundary and boundary.start() < offset:
+            if boundary.re is _OFFICE_STRUCTURE:
+                inside = boundary[0] in _MATERIAL_MARKERS
+                outside = False
+            elif boundary.lastgroup == "start":
+                inside, outside = True, False
+                table_header = "|" in line
+            elif inside and not table_header:
+                inside, outside = False, False
+            boundary = next(boundaries, None)
+        if outside:
+            yield offset - len(line), line
+
+
+def _ingredient_product_has_extra_label(text, markers, selected_line):
+    """Check the full document without promoting hidden labels to candidates."""
+    from . import intake
+
+    intake._check_archive_work()
+    labels = [*markers, *_INGREDIENT_PRODUCT_MENTION.finditer(text)]
+    inside_office_materials = False
+    for label in _top_level_ingredient_labels(text, labels):
+        intake._check_archive_work()
+        if label.re is _OFFICE_STRUCTURE:
+            inside_office_materials = label[0] in _MATERIAL_MARKERS
+        elif label.re is _INGREDIENT_PRODUCT_MENTION and not inside_office_materials:
+            if not (selected_line[0] <= label.start() < selected_line[1]):
+                return True
+    return False
+
+
+def _ingredient_product_name(text, markers):
+    if "\n" not in text and "\r" not in text:
+        return None
+    if sum(marker[0].startswith(("[제품/시트:", "[시트/제품명:")) for marker in markers) > 1:
+        return None
+    names = set()
+    selected_line = None
+    for offset, line in _ingredient_product_lines(text, markers):
+        label = _INGREDIENT_PRODUCT_LINE.match(line)
+        if not label:
+            # A label buried in prose cannot supply a name or make a previously
+            # ambiguous document look like it contains only one product.
+            if _INGREDIENT_PRODUCT_MENTION.search(line):
+                return None
+            continue
+        name = _ingredient_product_candidate(line[label.end():])
+        if name is None:
+            return None
+        names.add(name)
+        if len(names) > 1:
+            return None
+        if selected_line is None:
+            selected_line = (offset, offset + len(line))
+    name = next(iter(names), None)
+    if not name or len(name) > 40:
+        return None
+    return None if _ingredient_product_has_extra_label(text, markers, selected_line) else name
+
+
 def _inline_document_kind(text):
     """Recognize explicit OCR titles with corroborating fields, without line ends."""
     from .manufacturing_report import TITLE
@@ -222,7 +345,7 @@ def _inline_document_kind(text):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def document_fields(text):
+def document_fields(text, *, ingredient_mode=None):
     """Public, rules-only document hints. Never enter intake's AI dispatchers."""
     from . import intake, manufacturing_report
     from .biz_doc import _parse_biz_doc
@@ -251,7 +374,8 @@ def document_fields(text):
         # A short, flattened Korean scan can match intake's broad title rule.
         # Require the same corroboration as a long flattened scan in that case.
         korean_business = re.search(_BUSINESS_TITLE, text)
-        business_title = re.search(r"(?m)^[ \t]*" + _BUSINESS_TITLE + r"[ \t\r]*$", text)
+        business_title = re.search(
+            r"(?m)^[ \t]*" + _BUSINESS_TITLE + _FIELD_ANNOTATION + r"[ \t\r]*$", text)
         if kind == "nib_business_license" and korean_business and not business_title:
             kind = "other"
         if kind != "nib_business_license":
@@ -287,6 +411,13 @@ def document_fields(text):
                                       if (name := product_name(text[match.end():].split("\n", 1)[0], 60))))
             if len(names) == 1:
                 product = names[0]
+    elif not product and kind != "nib_business_license":
+        markers = list(_OFFICE_STRUCTURE.finditer(text))
+        has_ingredients = any(marker[0] in _INGREDIENT_MARKERS for marker in markers) or (
+            ingredient_mode if ingredient_mode is not None else ingredient_section(text)[1]
+        ) in {"section", "full_risk_outside"}
+        if has_ingredients:
+            product = _ingredient_product_name(text, markers)
     # Other intake types remain useful internally but share a generic UI label.
     named = {"nib_business_license", "manufacturing_report", "cosmetics_registration",
              "product_specification", "material_list", "product_list"}
@@ -405,8 +536,7 @@ def _document_marked_ingredients(text):
     from . import intake
 
     markers = list(_OFFICE_STRUCTURE.finditer(text))
-    material_markers = {"[원재료목록]", "[원재료 확인대기]"}
-    if not any(marker[0] in material_markers | {"[전성분표]"} for marker in markers):
+    if not any(marker[0] in _INGREDIENT_MARKERS for marker in markers):
         return None
     materials, outside = [], [text[:markers[0].start()]]
     for index, marker in enumerate(markers):
@@ -414,7 +544,7 @@ def _document_marked_ingredients(text):
         end = markers[index + 1].start() if index + 1 < len(markers) else len(text)
         body = text[marker.end():end]
         outside.append(marker[0])
-        if marker[0] in material_markers:
+        if marker[0] in _MATERIAL_MARKERS:
             # The shared parser expects both markers and excludes form hints.
             # Feed each material block separately, including pending OCR names.
             _, names = intake._parse_ingredient_markers("[전성분표]\n[원재료목록]\n" + body)

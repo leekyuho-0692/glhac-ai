@@ -275,7 +275,7 @@ def extract_quick_check(body: QuickCheckExtractInput, request: Request):
                     return {"ok": False, "code": "QC_NO_TEXT"}
                 ingredients = quick_check.document_ingredients(parsed)
                 intake._check_archive_work()
-                fields = quick_check.document_fields(parsed)
+                fields = quick_check.document_fields(parsed, ingredient_mode=ingredients["mode"])
                 intake._check_archive_work()
                 return {"ok": True, **fields, **ingredients,
                         "truncated": ingredients["truncated"] or bool(parse_fields.get("_truncated"))}

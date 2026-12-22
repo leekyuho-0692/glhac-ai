@@ -112,7 +112,7 @@ def extracted(ingredients_text="", **changes):
             "company_name": None, "product_name": None, "category": None, **changes}
 
 
-def test_quick_extract_png_only_fills_ingredients_without_saving(client, extract_parser, monkeypatch):
+def test_quick_extract_png_fills_product_and_ingredients_without_saving(client, extract_parser, monkeypatch):
     analyze, discarded = qc.analyze, []
     def check_outside(raw):
         discarded.append(raw)
@@ -122,7 +122,7 @@ def test_quick_extract_png_only_fills_ingredients_without_saving(client, extract
         count = db.query(models.PreassessQuickCheck).count()
     response = client.post("/pe/quick-check/extract", json=extract_payload())
     assert response.status_code == 200
-    assert response.json() == extracted("정제수, 돼지젤라틴, 에탄올")
+    assert response.json() == extracted("정제수, 돼지젤라틴, 에탄올", product_name="검사제품")
     assert extract_parser["calls"] == [("upload.png", _PNG)]
     assert len(discarded) == 1 and "제품명" in discarded[0] and "영양정보" in discarded[0]
     assert not any(word in discarded[0] for word in ("돼지젤라틴", "에탄올"))
@@ -187,6 +187,429 @@ def test_quick_extract_rules_only_document_hints(client, extract_parser, text, k
     assert result["company_name"] is None
     assert "email" not in result and "phone" not in result
     assert "text" not in result and "label_found" not in result
+
+
+@pytest.mark.parametrize("label", ["제품명", "품명", "상품명", "Product name"])
+@pytest.mark.parametrize("separator", ["\n", " "])
+def test_quick_extract_ingredient_label_fills_product(client, extract_parser, label, separator):
+    ingredients = "소맥분, 양배추, 돼지고기" if separator == "\n" else "소맥분, 돼지고기"
+    extract_parser["text"] = separator.join([
+        f"{label}: 시험용 만두", f"원재료명: {ingredients}", "내용량: 500g"])
+    response = client.post("/pe/quick-check/extract", json=extract_payload())
+    assert response.status_code == 200
+    assert response.json() == extracted(ingredients, product_name="시험용 만두" if separator == "\n" else None)
+
+
+@pytest.mark.parametrize("heading,product", [
+    ("표시사항 제품명: 시험용 만두", None),
+    ("제품명 | 시험용 만두 | 내용량 | 500g", None),
+    ("Product name (Korean): 시험용 만두", "시험용 만두"),
+    ("제품명: A만두\n제품명: B만두", None),
+    ("제품명: A만두 제품명: B만두", None),
+    ("제품명: A만두\n표시사항 제품명: B만두", None),
+    ("제품명: A만두 품명: B만두", None),
+    ("제품명 | 분류 | 비고", None),
+    ("품명 | Category | Note", None),
+])
+def test_quick_extract_ingredient_product_candidates(client, extract_parser, heading, product):
+    extract_parser["text"] = heading + "\n원재료명: 소맥분, 돼지고기\n내용량: 500g"
+    result = client.post("/pe/quick-check/extract", json=extract_payload()).json()
+    assert result == extracted("소맥분, 돼지고기", product_name=product)
+
+
+def test_quick_extract_ingredient_product_keeps_outside_risk(client, extract_parser):
+    extract_parser["text"] = "제품명: 시험용 만두\n돼지\n원재료명: 소맥분\n내용량: 500g"
+    result = client.post("/pe/quick-check/extract", json=extract_payload()).json()
+    assert result == extracted(extract_parser["text"], mode="full_risk_outside", product_name="시험용 만두")
+
+
+@pytest.mark.parametrize("marker", ["[원재료목록]", "[원재료 확인대기]", "[전성분표]"])
+def test_document_product_uses_office_ingredient_markers_for_other_kind(monkeypatch, extract_parser, marker):
+    monkeypatch.setattr(intake, "refine_doctype_reason", lambda *args: ("other", None))
+    text = f"제품명: 시험용 만두\n{marker}\n소맥분, 돼지고기"
+    assert qc.ingredient_section(text)[1] == "full_no_label"
+    result = qc.document_fields(text)
+    assert result["kind"] == "other" and result["product_name"] == "시험용 만두"
+
+
+@pytest.mark.parametrize("label", ["제품명", "품명", "상품명", "Product name"])
+@pytest.mark.parametrize("separator", ["\n", " "])
+def test_business_document_never_fills_ingredient_product(extract_parser, label, separator):
+    text = separator.join(["사업자등록증", "등록번호: 123-45-67890", "상호: 한빛식품",
+        "대표자: 홍길동", "사업장 소재지: 서울", f"{label}: 시험용 만두", "원재료명: 소맥분"])
+    result = qc.document_fields(text)
+    assert result["kind"] == "nib_business_license" and result["product_name"] is None
+
+
+@pytest.mark.parametrize("heading,product", [
+    ("Product name: Test Dumpling Ingredients: wheat flour, pork", None),
+    ("Product name: Cream Ingredients: water", None),
+    ("품명: 시험용 만두 원재료: 소맥분, 돼지고기", None),
+    ("품명: 시험용 만두 원재료: 소맥분", None),
+    ("제품명: 시험용 만두 원재료명/함량: 소맥분, 돼지고기", None),
+    ("제품명: 시험용 만두 원재료명(함량): 소맥분", None),
+    ("제품명: 시험용 만두 판매원: 한빛식품 원재료명: 소맥분", None),
+    ("제품명: 시험용 만두 판매원: 한빛식품", None),
+    ("제품명: 시험용 만두 품목보고번호: 202012345678 원재료명: 소맥분", None),
+    ("제품명: 시험용 만두 원재료명|소맥분", None),
+    ("제품명: A만두 품명: 비고", None),
+    ("제품명: 시험용 만두 품명: ", None),
+    ("제품명: A만두 제품명: B만두 Ingredients: wheat flour, sugar, salt, palm oil, yeast, pork gelatin", None),
+    ("No | 품명 | 원산지 | 제조사", None),
+    ("No | 제품명 | 업체명 | 비고", None),
+    ("Product name | Ingredients | Net weight", None),
+    ("제품명 | 품명 | 비고", None),
+    ("제품명 | 원재료 | 함량", None),
+    ("품명 | 원료명 | 원산지", None),
+    ("제품명 | 성분 | 함량", None),
+    ("제품명 | 회사명 | 원재료명", None),
+    ("제품명 | 품명 | 원재료명", None),
+    ("Product name | Ingredients | Origin", None),
+    ("제품명 표시 안내", None),
+    ("See product name on back", None),
+    ("품명 확인 요망", None),
+    ("Product name required", None),
+    ("제품명 / 내용량: 500g", None),
+    ("표시사항 Product name (Korean): 시험용 만두", None),
+    ("표시사항 제품명 (국문): 시험용 만두", None),
+    ("품명 (Korean): 시험용 만두", "시험용 만두"),
+    ("품명(국문): 시험용 만두", "시험용 만두"),
+    ("품명: -", None),
+    ("품명: 해당없음", None),
+    ("Product name: N/A", None),
+])
+def test_document_product_review_examples(extract_parser, heading, product):
+    # All concrete product-name counterexamples from both review_qc_product files.
+    text = heading + "\n원재료명: 소맥분\n내용량: 500g"
+    assert qc.document_fields(text)["product_name"] == product
+
+
+@pytest.mark.parametrize("field", [
+    "성분", "성분명", "원료명", "Ingredients", "INGREDIENTS", "Komposisi", "Bahan",
+    "유통전문판매원", "수입원", "업소명", "제조업소", "상호", "회사명", "업체명", "식품유형",
+    "영양정보", "영양성분", "용량", "중량", "사용방법", "영업허가번호", "등록요청",
+    "검수담당(성명)", "Batch (internal)",
+])
+def test_ingredient_product_rejects_any_next_field(extract_parser, field):
+    text = f"제품명： 시험용 만두 {field}： 별도표시\n원재료명: 소맥분"
+    assert qc.document_fields(text)["product_name"] is None
+
+
+@pytest.mark.parametrize("value", [
+    "분류", "품목유형", "함량", "규격", "비고", "내용량", "Category", "TYPE", "Note",
+    "원재료", "원재료명", "원료명", "성분", "성분명", "원산지", "제조사", "제조원", "업체명",
+    "회사명", "상호", "품명", "상품명", "제품명", "판매원", "수입원", "Ingredients", "Origin",
+    "Net weight", "Manufacturer", "Company", "Product name",
+    "-", "—", "해당없음", "해당 없음", "없음", "n/a", "NA", "미정", "12345", "123 / 45 %", "※ / •",
+])
+def test_ingredient_product_rejects_headers_and_empty_values(extract_parser, value):
+    assert qc.document_fields(f"품명: {value}\n원재료명: 소맥분")["product_name"] is None
+
+
+@pytest.mark.parametrize("row,product", [
+    ("  제품명 | 시험용 만두 | 내용량 | 500g", None),
+    ("PRODUCT NAME | Cream | Origin | Korea", None),
+    ("제품명 | 시험용 만두 | 깨진칸", None),
+    ("제품명 | 시험용 만두 | 내용량 |", None),
+    ("제품명 | 시험용 만두 | 123 | 500g", None),
+    ("No | 제품명 | 시험용 만두 | 내용량 | 500g", None),
+    ("제품명 | A만두 | 품명 | B만두", None),
+    ("제품명 | A만두 제품명: B만두 | 내용량 | 500g", None),
+    ("제품명 | A만두 | 품명 | A만두", None),
+])
+def test_ingredient_product_rejects_tables_with_more_than_two_cells(extract_parser, row, product):
+    assert qc.document_fields(row + "\n원재료명: 소맥분")["product_name"] == product
+
+
+@pytest.mark.parametrize("body", [
+    "원재료명: 소맥분, 복합조미식품(제품명: 맛베이스), 소금",
+    "원재료명: 복합조미식품(품명: 만능육수), 소맥분",
+    "Ingredients: flour, mixture(Product name: Base), salt",
+    "원재료명: 소맥분, 복합조미식품(내용량: 100g, 상품명: 맛베이스), 소금",
+    "원재료명 | 함량 | 제조사\n복합조미식품(제품명: 맛베이스) | 10% | 예시",
+    "[원재료목록]\n소맥분\n복합조미식품(제품명: 맛베이스)",
+])
+@pytest.mark.parametrize("position", ["missing", "before", "after"])
+def test_ingredient_product_labels_stay_outside_material_sections(extract_parser, body, position):
+    text = body + "\n내용량: 500g"
+    if position == "before":
+        text = "제품명: 시험용 만두\n" + text
+    elif position == "after":
+        text += "\n제품명: 시험용 만두"
+    assert qc.document_fields(text)["product_name"] == (None if position == "missing" else "시험용 만두")
+
+
+@pytest.mark.parametrize("label", ["제품명", "품명", "상품명", "pRoDuCt NaMe"])
+@pytest.mark.parametrize("size", [1, 40, 41, 60, 61])
+def test_ingredient_product_length_limit_discards_without_truncation(extract_parser, label, size):
+    name = "가" * size
+    text = f"{label} (국문)： {name}\n원재료명: 소맥분"
+    assert qc.document_fields(text)["product_name"] == (name if size <= 40 else None)
+
+
+@pytest.mark.parametrize("name,product", [
+    ('"' + "가" * 60 + '"', None),
+    ('"' + "가" * 40 + '"', "가" * 40),
+    ("가" + " " * 59 + "나", None),
+    ("시험용  만두", "시험용  만두"),
+])
+def test_ingredient_product_length_uses_value_after_edge_cleanup(extract_parser, name, product):
+    assert qc.document_fields(f"품명: {name}\n원재료명: 소맥분")["product_name"] == product
+
+
+@pytest.mark.parametrize("separator", [" ", "\n", " | 품명 | "])
+@pytest.mark.parametrize("long_first", [False, True])
+def test_ingredient_product_counts_candidates_before_length_filter(extract_parser, separator, long_first):
+    names = ["A만두", "B만두" + "긴이름" * 30]
+    if long_first:
+        names.reverse()
+    heading = (f"제품명 | {names[0]}{separator}{names[1]}" if separator.startswith(" | ")
+               else f"제품명: {names[0]}{separator}품명: {names[1]}")
+    assert qc.document_fields(heading + "\n원재료명: 소맥분")["product_name"] is None
+
+
+@pytest.mark.parametrize("product_line", [
+    "제품명: 만두 영업허가번호: 123",
+    "제품명: 만두 등록요청",
+    "제품명:\n만두 요청하는 품목",
+])
+def test_manufacturing_report_product_precedes_footer_labels(extract_parser, product_line):
+    text = f"품목제조보고서\n{product_line}\n원재료명: 소맥분\n※ 작성방법: 제품명 란에 …"
+    assert qc.document_fields(text)["product_name"] == "만두"
+
+
+@pytest.mark.parametrize("kind", ["manufacturing_report", "product_specification", "material_list", "product_list"])
+def test_source_product_label_precedes_ingredient_fallback(monkeypatch, extract_parser, kind):
+    monkeypatch.setattr(intake, "refine_doctype_reason", lambda *args: (kind, None))
+    text = "Product name (English): Cream\n표시사항 품명: 참고제품\n원재료명: 정제수"
+    assert qc.document_fields(text)["product_name"] == "Cream"
+
+
+@pytest.mark.parametrize("title", ["사업자등록증 (법인사업자)", "사업자등록증 (일반과세자)"])
+def test_business_title_annotation_cannot_enable_product_fallback(extract_parser, title):
+    text = f"{title}\n등록번호: 123-45-67890\n상호: 한빛식품\n대표자: 홍길동\n사업장 소재지: 서울\n제품명: 만두\n원재료명: 소맥분"
+    result = qc.document_fields(text)
+    assert result["kind"] == "nib_business_license" and result["product_name"] is None
+
+
+@pytest.mark.parametrize("sheet_label", ["제품/시트", "시트/제품명"])
+@pytest.mark.parametrize("extra_sheet", [False, True])
+def test_ingredient_product_sheet_markers_do_not_hide_multiple_products(monkeypatch, extract_parser, extra_sheet, sheet_label):
+    monkeypatch.setattr(intake, "refine_doctype_reason", lambda *args: ("other", None))
+    text = f"[전성분표]\n[{sheet_label}: 성분표]\n제품명: 시험용 만두\n[원재료목록]\n소맥분"
+    if extra_sheet:
+        text += f"\n[{sheet_label}: 다른 제품]\n[원재료목록]\n정제수"
+    assert qc.document_fields(text)["product_name"] == (None if extra_sheet else "시험용 만두")
+    assert qc.document_fields("[전성분표]\n[제품/시트: 성분표]\n[원재료목록]\n정제수")["product_name"] is None
+
+
+@pytest.mark.parametrize("separator", ["\n", " "])
+def test_repeated_product_scan_checks_cancellation(monkeypatch, extract_parser, separator):
+    text = ("제품명: 시험용 만두" + separator) * 10000 + "원재료명: 소맥분"
+    checks = 0
+    def cancelled():
+        nonlocal checks
+        checks += 1
+        if checks == 100:
+            raise TimeoutError("product scan cancelled")
+    monkeypatch.setattr(intake, "_check_archive_work", cancelled)
+    if separator == "\n":
+        with pytest.raises(TimeoutError, match="product scan cancelled"):
+            qc.document_fields(text, ingredient_mode="section")
+    else:
+        assert qc.document_fields(text, ingredient_mode="section")["product_name"] is None
+        assert checks < 100
+
+
+@pytest.mark.parametrize("heading", [
+    "Product name: Test Dumpling Net weight: 500g",
+    "Product name: Cream Manufactured by: Hanbit",
+    "제품명: 시험용 만두 원재료 및 함량: 소맥분",
+    "제품명: 시험용 만두 업소명 및 소재지: 한빛식품",
+    "제품명: 시험용 만두 식품 유형: 만두류",
+    "제품명: 시험용 만두 영양 정보: 100kcal",
+    "제품명: 시험용 만두 유통 전문 판매원: 한빛식품",
+    "품명: 시험용 만두 원재료|소맥분",
+    "Product name: Cream Ingredients|water",
+    "제품명 | 식품유형 | 내용량 | 제조사\n시험용 만두 | 만두류 | 500g | 한빛식품",
+    "제품명 | 용량 | 유통기한 | 비고\n시험용 만두 | 500g | 2027-01 | -",
+    "제품명 | 업소명 | 내용량 | 비고",
+    "Product name | Brand | Net weight | Origin",
+    "제품명: A만두/품명: B만두",
+    "Product name: Byproduct name",
+    "Product name: Cream Net weight: 100g",
+    "Product name: Cream Expiry date: 2026-12",
+    "Product name: Cream Company name: Hanbit",
+    "제품명: 시험용 만두 유통전문 판매원: 한빛식품",
+    "제품명: 시험용 만두 Lot No.: 123",
+    "제품명: 시험용 만두 Reg. No.: 123",
+    "제품명: 시험용 만두 Mfg. Date: 2026-12",
+    "Product name: Cream Ingredients water",
+    "제품명: 시험용 만두 원재료 소맥분",
+    "제품명: 시험용 만두 (중량: 500g)",
+    "제품명 | 시험용 만두 | 원재료명 | 소맥분",
+    "제품명 | 시험용 만두 | 원재료명: 소맥분",
+    "제품명 | 식품유형 | 제조원 | 비고",
+    "제품명 | 공급사 | 함량 | 비고",
+    "제품명 | 규격(g) | 함량 | 비고",
+    "제품명 | 브랜드 | 함량 | 비고",
+    "제품명 | 함량(%) | 함량 | 비고",
+    "표시사항 Product name (Korean): 시험용 만두",
+])
+@pytest.mark.parametrize("ingredients", ["원재료명: 소맥분", "Ingredients: water"])
+def test_document_product_second_review_rejects_whole_ambiguous_line(extract_parser, heading, ingredients):
+    # Both review_qc_product2 files: no truncation at a following label or column.
+    assert qc.document_fields(heading + "\n" + ingredients)["product_name"] is None
+
+
+@pytest.mark.parametrize("heading,product", [
+    ("제품명: 시험용 만두", "시험용 만두"),
+    ("제품명: 일품명", "일품명"),
+    ("제품명: 일품명 만두", "일품명 만두"),
+    ("제품명: 표준명칭", "표준명칭"),
+    ("Product name: Byproduct", "Byproduct"),
+    ("Product name (Korean): 시험용 만두", "시험용 만두"),
+    ("제품명 | 시험용 만두", "시험용 만두"),
+    ("제품명: 시험용 만두\n품명: 시험용 만두", None),
+    ("제품명: 시험용 만두\n품명: 다른 만두", None),
+])
+def test_document_product_clean_lines_and_whole_words(extract_parser, heading, product):
+    assert qc.document_fields(heading + "\n원재료명: 소맥분")["product_name"] == product
+
+
+@pytest.mark.parametrize("label", ["제품명", "품명", "상품명", "pRoDuCt NaMe"])
+@pytest.mark.parametrize("prefix", ["", "  ", "- ", " • ", "※"])
+@pytest.mark.parametrize("delimiter", [":", "：", "|"])
+def test_ingredient_product_accepts_clean_label_at_line_start(extract_parser, label, prefix, delimiter):
+    text = f"{prefix}{label}(국문){delimiter} • 시험용 만두(국산) •\n원재료명: 소맥분"
+    assert qc.document_fields(text)["product_name"] == "시험용 만두(국산)"
+
+
+@pytest.mark.parametrize("word", [
+    "원재료", "원재료명", "원료명", "성분", "성분명", "전성분", "Ingredients", "Komposisi", "Bahan",
+    "내용량", "중량", "용량", "Net", "weight", "유통기한", "소비기한", "제조원", "제조사", "판매원",
+    "수입원", "업소명", "식품유형", "영양정보", "영양성분", "품목보고번호", "Manufactured", "Expiry",
+    "Lot", "제품명", "품명", "상품명", "product", "name", "Shelf", "life", "Best", "before", "Storage",
+])
+@pytest.mark.parametrize("delimiter", [":", "|"])
+def test_ingredient_product_rejects_label_words_anywhere(extract_parser, word, delimiter):
+    text = f"제품명 {delimiter} 시험용 {word.swapcase()} 만두\n원재료명: 소맥분"
+    assert qc.document_fields(text)["product_name"] is None
+
+
+@pytest.mark.parametrize("value", [
+    "시험용 만두:", "：시험용 만두", "시험용 만두|", "|시험용 만두", "시험용 만두｜추가",
+    "시험용 만두(", "시험용 만두)", "시험용 만두（", "시험용 만두）", "시험용 만두[",
+    "시험용 만두{", "시험용 만두([)]", "시험용 만두(국산）",
+])
+@pytest.mark.parametrize("delimiter", [":", "|"])
+def test_ingredient_product_rejects_punctuation_before_cleanup(extract_parser, value, delimiter):
+    assert qc.document_fields(f"제품명 {delimiter} {value}\n원재료명: 소맥분")["product_name"] is None
+
+
+@pytest.mark.parametrize("text", [
+    "제품명: 시험용 만두 원재료명: 소맥분 내용량: 500g",
+    "제품명:시험용만두원재료명:소맥분내용량:500g",
+    "제품명 | 시험용 만두 | 원재료명 | 소맥분",
+    "Product name: Test Dumpling Ingredients: wheat flour, pork",
+])
+def test_ingredient_product_never_fills_flattened_scans(extract_parser, text):
+    assert qc.document_fields(text)["product_name"] is None
+
+
+def test_ingredient_product_office_title_is_outside_material_body(monkeypatch, extract_parser):
+    monkeypatch.setattr(intake, "refine_doctype_reason", lambda *args: ("other", None))
+    text = "[전성분표]\n제품명: 시험용 만두\n[원재료목록]\n소맥분\n제품명: 원료의 제품명"
+    assert qc.document_fields(text)["product_name"] == "시험용 만두"
+
+
+@pytest.mark.parametrize("body", [
+    "원재료명: 소맥분\n제품명: 원료용 만두",
+    "원재료명: 복합원료(\n제품명: 맛베이스\n), 소금",
+    "[원재료목록]\n소맥분\n제품명: 원료용 만두",
+])
+def test_ingredient_product_rejects_standalone_labels_inside_materials(monkeypatch, extract_parser, body):
+    # A material_list keeps its legacy source-label behavior; exercise only the new fallback.
+    monkeypatch.setattr(intake, "refine_doctype_reason", lambda *args: ("other", None))
+    assert qc.document_fields(body + "\n내용량: 500g")["product_name"] is None
+
+
+@pytest.mark.parametrize("text", [
+    "제품명: A만두\n제품명: B만두 내용량: 500g\n원재료명: 소맥분",
+    "제품명 | A만두 | 내용량 | 500g\n제품명: B만두\n원재료명: 소맥분",
+    "제품명: A만두\n제품명: B만두 품명: C만두\n원재료명: 소맥분",
+    "제품명: A만두\n제품명: B만두 (중량: 500g)\n원재료명: 소맥분",
+    "제품명: A만두\n원재료명: 소맥분, 양배추\n제품명: B만두\n원재료명: 쌀가루, 돼지고기",
+    "제품명: A만두\n원재료명: 소맥분\n내용량: 500g 제품명: B만두\n원재료명: 쌀가루",
+], ids=["invalid-field", "invalid-table", "invalid-names", "invalid-parentheses",
+        "inside-ingredients", "on-end-boundary"])
+def test_ingredient_product_third_review_rejects_two_products(client, extract_parser, text):
+    extract_parser["text"] = text
+    assert qc.document_fields(text)["product_name"] is None
+    response = client.post("/pe/quick-check/extract", json=extract_payload())
+    assert response.status_code == 200 and response.json()["product_name"] is None
+
+
+@pytest.mark.parametrize("label", ["제품명:", "품명 (국문)：", "상품명（국문）|", "pRoDuCt NaMe (Korean):"])
+@pytest.mark.parametrize("extra", [
+    "{label} B만두",
+    "표시사항 {label} B만두",
+    "내용량: 500g {label} B만두",
+    "원재료명: 소맥분 {label} B만두",
+    "원재료명: 복합원료(품명: 맛베이스), 소금 {label} B만두",
+])
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_ingredient_product_rejects_other_top_level_labels(extract_parser, label, extra, position):
+    text = "원재료명: 소맥분\n" + extra.format(label=label) + "\n원재료명: 쌀가루\n내용량: 500g"
+    heading = "제품명: 시험용 만두"
+    text = heading + "\n" + text if position == "before" else text + "\n" + heading
+    assert qc.document_fields(text)["product_name"] is None
+
+
+@pytest.mark.parametrize("value", ["", "분류", "미정", "B만두(", "B만두 |"])
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_ingredient_product_invalid_label_cannot_be_skipped(extract_parser, value, invalid_first):
+    headings = ["제품명: 시험용 만두", f"제품명: {value}"]
+    if invalid_first:
+        headings.reverse()
+    assert qc.document_fields("\n".join(headings) + "\n원재료명: 소맥분")["product_name"] is None
+
+
+@pytest.mark.parametrize("body", [
+    "원재료명: 소맥분, 복합조미식품(제품명: 맛베이스), 소금",
+    "원재료명: 복합조미식품（상품명（원료）|맛베이스）, 소금",
+    "원재료명: 복합조미식품(양념（Product name: Base）), 소금",
+    "원재료명: 복합조미식품(\n품명: 맛베이스\n), 소금",
+])
+def test_ingredient_product_preserves_name_with_nested_material_labels(extract_parser, body):
+    text = "제품명: 시험용 만두\n" + body + "\n내용량: 500g"
+    assert qc.document_fields(text)["product_name"] == "시험용 만두"
+
+
+@pytest.mark.parametrize("marker", ["[원재료목록]", "[원재료 확인대기]"])
+@pytest.mark.parametrize("body", ["제품명: 원료용 만두", "내용량: 500g 제품명: 원료용 만두"])
+def test_ingredient_product_extra_label_scan_ignores_office_materials(monkeypatch, extract_parser, marker, body):
+    monkeypatch.setattr(intake, "refine_doctype_reason", lambda *args: ("other", None))
+    text = f"제품명: 시험용 만두\n{marker}\n소맥분\n{body}"
+    assert qc.document_fields(text)["product_name"] == "시험용 만두"
+    text += "\n[원문 시트]\n원재료명: 쌀가루 품명: B만두"
+    assert qc.document_fields(text)["product_name"] is None
+
+
+@pytest.mark.parametrize("title,kind", [("품목제조보고서", "manufacturing_report"),
+    ("제품 규격서", "product_specification")])
+@pytest.mark.parametrize("separator", ["\n", " "])
+def test_legacy_document_product_preserves_name_word(title, kind, separator):
+    result = qc.document_fields(separator.join([title, "제품명: 일품명", "원재료명: 소맥분"]))
+    assert result["kind"] == kind and result["product_name"] == "일품명"
+
+
+@pytest.mark.parametrize("title,kind", [("품목제조보고서", "manufacturing_report"),
+    ("제품 규격서", "product_specification")])
+@pytest.mark.parametrize("delimiter", [" ", " | "])
+def test_legacy_document_flattened_noncolon_product_labels(title, kind, delimiter):
+    result = qc.document_fields(title + " 제품명" + delimiter + "시험용 만두 내용량: 500g")
+    assert result["kind"] == kind and result["product_name"] == "시험용 만두"
 
 
 @pytest.mark.parametrize("row", [{"restrictions": ["pork"]},
@@ -259,9 +682,9 @@ def test_image_ocr_sink_keeps_filtered_line_boundaries(client, extract_parser, m
             ocr_sink.extend(ocr)
         return intake._ParsedText(" ".join(lines), {"_truncated": True})
     observed, original = [], qc.document_fields
-    def fields(text):
+    def fields(text, **kwargs):
         observed.append(text)
-        return original(text)
+        return original(text, **kwargs)
     monkeypatch.setattr(intake, "parse_file", parse)
     monkeypatch.setattr(qc, "document_fields", fields)
     raw = _PNG if extension == "png" else image_bytes("JPEG")
