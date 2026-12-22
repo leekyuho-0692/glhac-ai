@@ -83,7 +83,19 @@ test('real renderer uses text nodes and no HTML or inline event sinks', () => {
 async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, options = {}) {
   const vm = require('node:vm');
   class Element {
-    constructor(tag) {this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this._text = ''; this.classList = {add() {}, remove() {}, toggle() {}};}
+    constructor(tag) {
+      this.tagName = tag; this.children = []; this.listeners = {}; this.attributes = {}; this.value = ''; this._text = ''; this.disabled = false;
+      const classes = () => new Set((this.className || '').split(/\s+/).filter(Boolean));
+      this.classList = {
+        contains: name => classes().has(name),
+        add: (...names) => {this.className = [...new Set([...classes(), ...names])].join(' ');},
+        remove: (...names) => {this.className = [...classes()].filter(name => !names.includes(name)).join(' ');},
+        toggle: (name, force) => {
+          const enabled = force ?? !this.classList.contains(name);
+          this.classList[enabled ? 'add' : 'remove'](name); return enabled;
+        }
+      };
+    }
     set textContent(value) {this._text = String(value); this.children = [];}
     get textContent() {return this._text + this.children.map(c => c.textContent).join('');}
     append(...children) {for (const c of children) {c.parent = this; this.children.push(c);}}
@@ -98,11 +110,15 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
       if (['checkbox', 'radio'].includes(node.type)) node.checked = false; else node.value = '';
     }}
     focus() {this.focused = true;}
+    click() {this.clicked = true; return this.fire('click');}
     scrollIntoView() {}
     setAttribute(key, value) {this.attributes[key] = value;}
     addEventListener(key, listener) {(this.listeners[key] ||= []).push(listener);}
     async fire(key, event = {}) {
-      for (const listener of this.listeners[key] || []) await listener({preventDefault() {}, dataTransfer: {files: []}, ...event});
+      const dispatched = {preventDefault() {}, stopPropagation() {this.cancelBubble = true;},
+        dataTransfer: {files: []}, ...event};
+      for (const listener of this.listeners[key] || []) await listener(dispatched);
+      if (dispatched.bubbles && !dispatched.cancelBubble && this.parent) await this.parent.fire(key, dispatched);
     }
     remove() {this.parent.children = this.parent.children.filter(c => c !== this);}
   }
@@ -119,7 +135,7 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
       sections: Object.fromEntries(PE.sections.map(key => [key, {ok: false, verdict: 'supplement',
         grounds: [{text: '<script>alert(1)</script>'}], confirmation_needed: [{value: 'Korea'}]}]))};
   }
-  const calls = [], xhrs = [], timers = [], intervals = [], retryTimers = [];
+  const calls = [], xhrs = [], timers = [], intervals = [], retryTimers = [], readers = [], windowListeners = {};
   const responses = new Map(options.responses || []);
   let docs = [];
   const fetch = async (url, options = {}) => {
@@ -195,13 +211,17 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
     }
   }
   class Reader {
-    readAsDataURL() {this.result = 'data:application/pdf;base64,cGRm'; queueMicrotask(() => this.onload());}
+    readAsDataURL() {
+      this.result = options.fileDataURL ?? 'data:application/pdf;base64,cGRm'; readers.push(this);
+      if (!options.deferFileRead) queueMicrotask(() => this.onload());
+    }
   }
   const storage = new Map([['pe.lang', lang]]);
   const context = {PE, document: {createElement: tag => new Element(tag), getElementById: get, documentElement: {},
       body: new Element('body'), createElementNS: (ns, tag) => new Element(tag),
       createTextNode: text => {const node = new Element('#text'); node.textContent = text; return node;}},
-    window: {addEventListener() {}}, sessionStorage: {getItem: () => role ? 'token' : null, setItem() {}, removeItem() {}},
+    window: {addEventListener(key, listener) {(windowListeners[key] ||= []).push(listener);}},
+    sessionStorage: {getItem: () => role ? 'token' : null, setItem() {}, removeItem() {}},
     localStorage: {getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value),
       removeItem: key => storage.delete(key)}, matchMedia: () => ({matches: false}), fetch, AbortController, DOMException,
     FileReader: Reader, XMLHttpRequest: XHR, crypto: require('node:crypto').webcrypto,
@@ -211,11 +231,192 @@ async function appHarness(role = 'applicant', lang = 'en', uploadMaxMb = 20, opt
   const configOptions = options;
   await vm.runInNewContext(fs.readFileSync(path.join(root, 'app.js'), 'utf8'), context);
   const click = text => {const node = all().find(n => n.tagName === 'button' && n.textContent === text); assert.ok(node, text); return node.fire('click');};
-  return {all, get, click, calls, xhrs, timers, retryTimers, intervals, model, company, responses, storage,
+  return {all, get, click, calls, xhrs, timers, retryTimers, intervals, model, company, responses, storage, readers, windowListeners,
     completeAnalysis() {docs.forEach(d => {d.confidence = .99;}); model.analysis_pending = false;
       model.documents.forEach(d => {d.analysis_pending = false;});}};
 }
 const tick = () => new Promise(resolve => setImmediate(resolve));
+
+const quickFileKeys = ['button', 'reading', 'review', 'no_label', 'truncated', 'append_truncated',
+  'type', 'too_large', 'invalid', 'no_text', 'busy', 'rate_limited', 'error', 'risk_outside', 'too_many_pages', 'timeout'];
+const extractURL = '/pe/quick-check/extract';
+const extractResponse = (text = '돼지, 에탄올', changes = {}) => ({status: 200,
+  body: JSON.stringify({ok: true, text, mode: 'section', truncated: false, ...changes})});
+
+for (const lang of ['ko', 'en', 'id']) {
+  test(`quick-check file controls, translations and empty-field fill in ${lang}`, async () => {
+    const app = await appHarness(null, lang, 20, {responses: [[extractURL, extractResponse()]]}), tr = dict[lang];
+    for (const suffix of quickFileKeys) assert.ok(tr['qc_file_' + suffix]?.trim(), suffix);
+    for (const key of ['qc_intro', 'qc_product_hint', 'qc_ingredients_hint']) assert.ok(tr[key].includes('PDF'));
+    const input = app.get('qc-ingredients-file-input'), button = app.get('qc-ingredients-file');
+    assert.equal(button.textContent, tr.qc_file_button); assert.equal(button.className, 'sec');
+    assert.equal(input.type, 'file'); assert.equal(input.hidden, true); assert.equal(input.multiple, false);
+    assert.equal(input.accept, '.jpg,.jpeg,.png,.pdf,.docx,.xlsx');
+    assert.equal(app.get('qc-file-status').attributes['aria-live'], 'polite');
+    assert.equal(app.get('qc-file-status').attributes.role, 'status');
+    await button.fire('click'); assert.equal(input.clicked, true);
+    input.files = [{name: 'label.PNG', size: 100}];
+    await input.fire('change');
+    assert.equal(app.get('qc-ingredients').value, '돼지, 에탄올');
+    assert.deepEqual(app.calls.find(call => call.url === extractURL), {
+      url: extractURL, method: 'POST', body: {filename: 'label.PNG', file_b64: 'cGRm'}});
+    assert.equal(app.get('qc-file-status').textContent, tr.qc_file_review);
+    assert.equal(JSON.parse(app.storage.get('halal-pre-draft')).ingr, '돼지, 에탄올');
+    assert.equal(input.value, ''); assert.equal(button.disabled, false);
+    assert.ok(app.get('main').textContent.includes(tr.qc_chips_count.replace('{count}', '2')));
+    assert.ok(!app.calls.some(call => call.url === '/pe/quick-check'));
+    await app.click(tr.qc_reset); assert.equal(app.get('qc-file-status').textContent, '');
+  });
+
+  test(`quick-check appends after edits during extraction and waits for manual analysis in ${lang}`, async () => {
+    const app = await appHarness(null, lang, 20, {deferFileRead: true, responses: [[extractURL, extractResponse()]]});
+    const form = fillQuickCheck(app, '정제수'), input = app.get('qc-ingredients-file-input');
+    const submit = app.all().find(node => node.tagName === 'button' && node.type === 'submit');
+    input.files = [{name: 'label.pdf', size: 100}];
+    const reading = input.fire('change');
+    assert.equal(app.get('qc-ingredients-file').disabled, true); assert.equal(submit.disabled, true);
+    assert.equal(app.get('qc-file-status').textContent, dict[lang].qc_file_reading);
+    await form.fire('submit'); assert.ok(!app.calls.some(call => call.url === '/pe/quick-check'));
+    app.get('qc-ingredients').value = '소금';
+    await form.fire('input'); app.readers[0].onload(); await reading;
+    assert.equal(app.get('qc-ingredients').value, '소금\n돼지, 에탄올');
+    assert.equal(JSON.parse(app.storage.get('halal-pre-draft')).ingr, '소금\n돼지, 에탄올');
+    assert.equal(submit.disabled, false); assert.equal(app.get('qc-ingredients-file').disabled, false);
+    assert.ok(!app.calls.some(call => call.url === '/pe/quick-check'));
+    await form.fire('submit');
+    assert.equal(app.calls.find(call => call.url === '/pe/quick-check').body.ingredients, '소금\n돼지, 에탄올');
+  });
+
+  test(`quick-check explains whole-text fallback and truncation in ${lang}`, async () => {
+    const app = await appHarness(null, lang, 20, {responses: [[extractURL,
+      extractResponse('에탄올'.repeat(7000).slice(0, 20000), {mode: 'full_no_label', truncated: true})]]});
+    const input = app.get('qc-ingredients-file-input'); input.files = [{name: 'label.docx', size: 100}];
+    await input.fire('change');
+    assert.equal(app.get('qc-ingredients').value.length, 20000);
+    for (const key of ['qc_file_review', 'qc_file_no_label', 'qc_file_truncated']) {
+      assert.ok(app.get('qc-file-status').textContent.includes(dict[lang][key]));
+    }
+  });
+
+  test(`quick-check explains risk outside the ingredient section in ${lang}`, async () => {
+    const text = '돼지고기 75%\n원재료명: 소맥분';
+    const app = await appHarness(null, lang, 20, {responses: [[extractURL,
+      extractResponse(text, {mode: 'full_risk_outside'})]]});
+    const input = app.get('qc-ingredients-file-input'); input.files = [{name: 'label.png', size: 100}];
+    await input.fire('change');
+    assert.equal(app.get('qc-ingredients').value, text);
+    assert.equal(app.get('qc-file-status').textContent, dict[lang].qc_file_review + '\n' + dict[lang].qc_file_risk_outside);
+  });
+
+  test(`quick-check enforces the fixed 20MB limit before reading in ${lang}`, async () => {
+    const app = await appHarness(null, lang, 200), input = app.get('qc-ingredients-file-input');
+    app.get('qc-ingredients').value = '소금'; input.files = [{name: 'large.pdf', size: 20 * 1024 * 1024 + 1}];
+    await input.fire('change');
+    assert.equal(app.get('qc-file-status').textContent, dict[lang].qc_file_too_large);
+    assert.equal(app.readers.length, 0); assert.ok(!app.calls.some(call => call.url === extractURL));
+    assert.equal(app.get('qc-ingredients').value, '소금');
+  });
+
+  for (const [code, status, key] of [['QC_FILE_TYPE', 422, 'type'], ['QC_FILE_TOO_LARGE', 413, 'too_large'],
+    ['QC_FILE_INVALID', 422, 'invalid'], ['QC_NO_TEXT', 200, 'no_text'], ['QC_EXTRACT_BUSY', 429, 'busy'],
+    ['QC_FILE_TOO_MANY_PAGES', 422, 'too_many_pages'], ['QC_TIMEOUT', 200, 'timeout'],
+    ['RATE_LIMITED', 429, 'rate_limited'], ['REQUEST_TOO_LARGE', 413, 'too_large'], ['UNKNOWN', 500, 'error']]) {
+    test(`quick-check file ${code} preserves input and enables retry in ${lang}`, async () => {
+      const body = status === 200 ? {ok: false, code} : {detail: {code}};
+      const app = await appHarness(null, lang, 20, {responses: [[extractURL, {status, body: JSON.stringify(body)}]]});
+      const input = app.get('qc-ingredients-file-input'); app.get('qc-ingredients').value = '기존 성분';
+      input.files = [{name: 'label.pdf', size: 100}]; await input.fire('change');
+      assert.equal(app.get('qc-file-status').textContent, dict[lang]['qc_file_' + key]);
+      assert.equal(app.get('qc-ingredients').value, '기존 성분');
+      assert.equal(app.get('qc-ingredients-file').disabled, false);
+      assert.equal(app.all().find(node => node.tagName === 'button' && node.type === 'submit').disabled, false);
+      app.responses.set(extractURL, extractResponse()); await input.fire('change');
+      assert.equal(app.get('qc-ingredients').value, '기존 성분\n돼지, 에탄올');
+    });
+  }
+}
+
+for (const existing of ['가'.repeat(19998), '가'.repeat(20000)]) {
+  test(`quick-check appends only available space without removing ${existing.length} existing characters`, async () => {
+    const app = await appHarness(null, 'ko', 20, {responses: [[extractURL, extractResponse()]]});
+    const input = app.get('qc-ingredients-file-input'); input.files = [{name: 'label.pdf', size: 100}];
+    app.get('qc-ingredients').value = existing; await input.fire('change');
+    const filled = app.get('qc-ingredients').value;
+    assert.equal(filled.length, 20000); assert.ok(filled.startsWith(existing));
+    assert.ok(app.get('qc-file-status').textContent.includes(dict.ko.qc_file_append_truncated));
+    assert.equal(JSON.parse(app.storage.get('halal-pre-draft')).ingr, filled);
+  });
+}
+
+test('quick-check file selection cancellation and local read errors leave input intact', async () => {
+  const app = await appHarness(null, 'en', 20, {deferFileRead: true});
+  const input = app.get('qc-ingredients-file-input'); app.get('qc-ingredients').value = 'salt';
+  input.files = []; await input.fire('change'); assert.equal(app.get('qc-file-status').textContent, '');
+  input.files = [{name: 'label.pdf', size: 100}];
+  const reading = input.fire('change'); app.readers[0].onerror(); await reading;
+  assert.equal(app.get('qc-file-status').textContent, dict.en.qc_file_error);
+  assert.equal(app.get('qc-ingredients').value, 'salt'); assert.equal(input.disabled, false);
+  assert.ok(!app.calls.some(call => call.url === extractURL));
+});
+
+for (const files of [[], [{name: 'empty.png', size: 0}], [{name: 'large.png', size: 20 * 1024 * 1024 + 1}]]) {
+  test(`quick-check stops change propagation before inspecting ${files[0]?.name || 'cancelled selection'}`, async () => {
+    const app = await appHarness(null, 'ko'), input = app.get('qc-ingredients-file-input');
+    let stopped = false;
+    Object.defineProperty(input, 'files', {get() {assert.equal(stopped, true); return files;}});
+    await input.fire('change', {bubbles: true, stopPropagation() {stopped = true; this.cancelBubble = true;}});
+    assert.equal(stopped, true); assert.equal(app.storage.has('halal-pre-draft'), false);
+    assert.equal(app.readers.length, 0); assert.ok(!app.calls.some(call => call.url === extractURL));
+    if (files.length) assert.equal(app.get('qc-file-status').classList.contains('error'), true);
+    await app.click(dict.ko.qc_reset);
+    assert.equal(app.get('qc-file-status').classList.contains('error'), false);
+    assert.equal(app.get('qc-file-status').textContent, '');
+    assert.equal(app.storage.has('halal-pre-draft'), false);
+  });
+}
+
+for (const lang of ['ko', 'en', 'id']) {
+  for (const [size, fileDataURL] of [[0, undefined], [1, 'data:'], [1, 'data:application/pdf;base64,']]) {
+    test(`quick-check rejects empty local file or base64 in ${lang}: ${size}, ${fileDataURL}`, async () => {
+      const app = await appHarness(null, lang, 20, {fileDataURL}), input = app.get('qc-ingredients-file-input');
+      app.get('qc-ingredients').value = 'salt'; input.files = [{name: 'empty.pdf', size}];
+      await input.fire('change');
+      assert.equal(app.get('qc-file-status').textContent, dict[lang].qc_file_invalid);
+      assert.equal(app.get('qc-ingredients').value, 'salt'); assert.equal(input.disabled, false);
+      assert.equal(app.readers.length, size === 0 ? 0 : 1);
+      assert.ok(!app.calls.some(call => call.url === extractURL));
+    });
+  }
+}
+
+for (const extension of ['.JPG', '.jpeg', '.png', '.PDF', '.docx', '.XLSX']) {
+  test(`quick-check bounds Unicode filenames while preserving ${extension}`, async () => {
+    const app = await appHarness(null, 'ko', 20, {responses: [[extractURL, extractResponse()]]});
+    const input = app.get('qc-ingredients-file-input'); input.files = [{name: '📄가'.repeat(150) + extension, size: 100}];
+    await input.fire('change');
+    const filename = app.calls.find(call => call.url === extractURL).body.filename;
+    assert.equal([...filename].length, 200); assert.ok(filename.endsWith(extension));
+    assert.equal(filename, [...input.files[0].name].slice(0, 200 - extension.length).join('') + extension);
+  });
+}
+
+for (const fail of [false, true]) {
+  test(`quick-check extraction locks page departure and unlocks after ${fail ? 'failure' : 'success'}`, async () => {
+    const app = await appHarness(null, 'ko', 20, {deferFileRead: true, responses: [[extractURL, extractResponse()]]});
+    const departure = () => {
+      const event = {preventDefault() {this.prevented = true;}};
+      for (const listener of app.windowListeners.beforeunload) listener(event);
+      return event;
+    };
+    assert.equal(departure().prevented, undefined);
+    const input = app.get('qc-ingredients-file-input'); input.files = [{name: 'file.png', size: 100}];
+    const reading = input.fire('change');
+    assert.equal(departure().prevented, true); assert.equal(departure().returnValue, '');
+    app.readers[0][fail ? 'onerror' : 'onload'](); await reading;
+    assert.equal(departure().prevented, undefined);
+    assert.equal(input.disabled, false);
+  });
+}
 
 for (const lang of ['ko', 'en', 'id']) {
   test(`real ${lang} failed analysis can be retried by the applicant and reviewer`, async () => {

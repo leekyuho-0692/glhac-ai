@@ -5,7 +5,7 @@
   const state = {token: sessionStorage.getItem('pe.token'), user: null, dictionary: {}, config: {},
     lang: localStorage.getItem('pe.lang'), signup: false, auth: false, quickCheck: null, quickConsent: false,
     quickChecks: {total: 0, items: []}, cases: [], selected: null, filter: '',
-    uploads: [], uploadTask: null, submitting: false, controller: new AbortController(), editor: null,
+    uploads: [], uploadTask: null, submitting: false, extracting: false, controller: new AbortController(), editor: null,
     loading: false, documentFilter: 'all', documentGroups: {}, intakeExpanded: false, search: '', sort: 'updated'};
   const uploadMaxMb = () => {
     const mb = state.config?.upload_max_mb;
@@ -20,7 +20,7 @@
   const companyPending = c => c.company_name_pending || !String(c.company_name || '').trim();
   const companyName = c => companyPending(c) ? t('company_pending_short') : c.company_name;
   const detailPath = id => '/pe/cases/' + encodeURIComponent(id) + '?lang=' + state.lang;
-  const locked = () => !!state.uploadTask || state.submitting || state.loading;
+  const locked = () => !!state.uploadTask || state.submitting || state.extracting || state.loading;
   function el(tag, text, className) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = String(text);
@@ -422,6 +422,15 @@
     ingredients.label.append(el('small', t('qc_ingredients_separators')));
     const chips = el('div', null, 'chips'); ingredients.box.insertBefore(chips, errors.ingredients);
     ingredients.box.insertBefore(el('div', t('qc_ingredients_hint'), 'hint'), errors.ingredients);
+    const fileTools = el('div', null, 'qc-file-tools'), fileInput = el('input');
+    fileInput.type = 'file'; fileInput.id = 'qc-ingredients-file-input'; fileInput.hidden = true;
+    fileInput.accept = '.jpg,.jpeg,.png,.pdf,.docx,.xlsx'; fileInput.multiple = false;
+    const fileButton = button('qc_file_button', () => fileInput.click(), 'sec'); fileButton.id = 'qc-ingredients-file';
+    const fileStatus = el('p', null, 'hint qc-file-status'); fileStatus.id = 'qc-file-status';
+    fileStatus.setAttribute('role', 'status'); fileStatus.setAttribute('aria-live', 'polite');
+    ingredients.input.setAttribute('aria-describedby', errors.ingredients.id + ' ' + fileStatus.id);
+    fileButton.setAttribute('aria-describedby', fileStatus.id);
+    fileTools.append(fileButton, fileInput, fileStatus); ingredients.box.insertBefore(fileTools, errors.ingredients);
     const footer = el('section', null, 'foot'), agreement = el('label', null, 'agree'), consent = el('input');
     consent.type = 'checkbox'; consent.id = 'qc-consent'; consent.required = true; consent.checked = state.quickConsent;
     const agreementText = el('span', t('qc_consent')); agreementText.append(el('em', '*'));
@@ -434,7 +443,8 @@
       form.reset(); state.quickConsent = false; state.quickCheck = null;
       try {localStorage.removeItem(key);} catch (_) { /* Storage may be unavailable. */ }
       for (const name of Object.keys(boxes)) setError(name, '');
-      formStatus.textContent = ''; update(); quickResult(result);
+      formStatus.textContent = ''; fileStatus.textContent = ''; fileStatus.classList.remove('error');
+      update(); quickResult(result);
     }, 'sec');
     buttons.append(reset, submit); footer.append(agreementWrap, buttons); form.append(footer);
     const formStatus = el('p', null, 'msg qc-form-status'); formStatus.setAttribute('role', 'alert'); form.append(formStatus);
@@ -454,6 +464,50 @@
       state.quickConsent = consent.checked;
       try {localStorage.setItem(key, JSON.stringify(draft));} catch (_) { /* Storage may be unavailable. */ }
     }
+    function fileMessage(keys, failed = false) {
+      fileStatus.textContent = keys.map(key => t(key)).join('\n');
+      fileStatus.classList.toggle('error', failed);
+    }
+    fileInput.addEventListener('change', async event => {
+      event.stopPropagation();
+      const file = fileInput.files?.[0]; fileInput.value = '';
+      if (!file || state.extracting || state.submitting) return;
+      if (file.size === 0) {fileMessage(['qc_file_invalid'], true); return;}
+      if (file.size > 20 * 1024 * 1024) {fileMessage(['qc_file_too_large'], true); return;}
+      const controls = [fileButton, fileInput, submit, reset, language,
+        ...access.querySelectorAll('button'), ...result.querySelectorAll('button')];
+      state.extracting = true; controls.forEach(node => {node.disabled = true;});
+      fileMessage(['qc_file_reading']);
+      try {
+        const file_b64 = await fileBase64(file);
+        if (!file_b64) throw codeError('QC_FILE_INVALID');
+        const extension = file.name.match(/\.[^.]*$/)?.[0] || '', extensionLength = [...extension].length;
+        if (extensionLength > 200) throw codeError('QC_FILE_TYPE');
+        const filename = [...file.name].length <= 200 ? file.name
+          : [...file.name].slice(0, 200 - extensionLength).join('') + extension;
+        const response = await json('/pe/quick-check/extract', 'POST', {filename, file_b64});
+        if (!response.ok) throw codeError(response.code || 'QC_NO_TEXT');
+        // Read the current value after extraction so edits made while waiting survive.
+        const previous = ingredients.input.value, prefix = previous ? previous + '\n' : '';
+        const characters = [...response.text], room = Math.max(0, 20000 - [...prefix].length);
+        const added = characters.slice(0, room).join('');
+        ingredients.input.value = added ? prefix + added : previous;
+        update(); save();
+        const messages = ['qc_file_review'];
+        if (response.mode === 'full_no_label') messages.push('qc_file_no_label');
+        if (response.mode === 'full_risk_outside') messages.push('qc_file_risk_outside');
+        if (response.truncated) messages.push('qc_file_truncated');
+        if (characters.length > room) messages.push('qc_file_append_truncated');
+        fileMessage(messages);
+      } catch (error) {
+        const key = {QC_FILE_TYPE: 'qc_file_type', QC_FILE_TOO_LARGE: 'qc_file_too_large',
+          QC_FILE_INVALID: 'qc_file_invalid', QC_NO_TEXT: 'qc_file_no_text', QC_EXTRACT_BUSY: 'qc_file_busy',
+          QC_FILE_TOO_MANY_PAGES: 'qc_file_too_many_pages', QC_TIMEOUT: 'qc_file_timeout',
+          RATE_LIMITED: 'qc_file_rate_limited'}[error.code];
+        fileMessage([key || (error.status === 429 ? 'qc_file_rate_limited' :
+          error.status === 413 ? 'qc_file_too_large' : 'qc_file_error')], true);
+      } finally {state.extracting = false; controls.forEach(node => {node.disabled = false;});}
+    });
     function setError(name, error) {
       boxes[name].classList.toggle('bad', !!error); errors[name].textContent = error;
       if (fields[name]) fields[name].setAttribute('aria-invalid', String(!!error));
@@ -484,7 +538,7 @@
     });
     form.addEventListener('input', () => {update(); save();}); form.addEventListener('change', () => {update(); save();});
     form.addEventListener('submit', async event => {
-      event.preventDefault(); if (state.submitting || !check()) return;
+      event.preventDefault(); if (state.submitting || state.extracting || !check()) return;
       const request = {category: category(), consent: consent.checked, lang: state.lang};
       for (const name of ['company', 'email', 'phone', 'product', 'category_other', 'ingredients']) request[name] = fields[name].value.trim();
       const controls = [...form.querySelectorAll('input, textarea, button'), language, ...access.querySelectorAll('button')];

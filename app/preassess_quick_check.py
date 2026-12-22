@@ -18,6 +18,118 @@ DOCUMENT_KEYS = {"none": "material_evidence_none", "source_documents": "intake_m
                  "certificate": "intake_mail_halal_document"}
 
 
+_LABEL_SPACE = r"[^\S\r\n]*"
+
+
+def _label_spelling(label):
+    return _LABEL_SPACE.join(map(re.escape, label.replace(" ", "")))
+
+
+_INGREDIENT_START = re.compile(
+    r"(?:" + _label_spelling("원재료명") + r"(?:" + _LABEL_SPACE + r"(?:"
+    + _label_spelling("및 함량") + r"|[（(][^()（）\r\n]*[)）]|/" + _LABEL_SPACE
+    + _label_spelling("함량") + r"))?|"
+    + "|".join(_label_spelling(label) for label in ("전성분", "성분명", "성분", "원재료"))
+    + r"|(?<![A-Za-z])(?:Ingredients|Komposisi|Bahan)(?![A-Za-z]))", re.IGNORECASE)
+_INGREDIENT_END = re.compile(
+    r"(?:" + "|".join(_label_spelling(label) for label in (
+        "내용량", "영양정보", "영양성분", "보관방법", "유통기한", "소비기한",
+        "제조원", "제조사", "판매원", "수입원", "품목보고번호", "사용방법", "사용법", "용량"))
+    + r"|(?<![A-Za-z])(?:Net|Nutrition|Storage|Manufactured)(?![A-Za-z]))", re.IGNORECASE)
+# Scan full labels together so 영양성분 is not also a 성분 start label.
+_INGREDIENT_LABEL = re.compile(
+    r"(?P<end>" + _INGREDIENT_END.pattern + r")|(?P<start>" + _INGREDIENT_START.pattern + r")", re.IGNORECASE)
+_OFFICE_STRUCTURE = re.compile(
+    r"\[(?:원재료목록|원문 시트|전성분표|제품목록|원재료 확인대기|구조:제품×원재료매트릭스|"
+    r"(?:제품/시트|시트/제품명):[^\]\r\n]*)\]")
+
+
+def _splits_label_word(text, offset):
+    return 0 < offset < len(text) and text[offset - 1].isalpha() and text[offset].isalpha()
+
+
+def _ingredient_labels(pattern, text):
+    for match in pattern.finditer(text):
+        inline_colon = text[match.end():match.end() + 1] in (":", "：")
+        # Neither side of a label may split a word between the selected and
+        # discarded spans. Keep colon-delimited OCR labels glued to Korean text.
+        if _splits_label_word(text, match.end()):
+            continue
+        if _splits_label_word(text, match.start()) and not (
+                inline_colon and "가" <= text[match.start() - 1] <= "힣"):
+            continue
+        # Inline OCR labels need an adjacent colon. A line heading may also
+        # have whitespace before its delimiter, a table boundary or line end.
+        if inline_colon:
+            yield match
+            continue
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        prefix = text[line_start:match.start()]
+        if any(not char.isspace() and char not in "|-•※[" for char in prefix):
+            continue
+        tail = text[match.end():].lstrip(" \t\r")
+        if not tail or tail[0] in ":：|\n":
+            yield match
+
+
+def ingredient_section(text):
+    """Select convenient sections only when the existing analyzer clears every discarded span."""
+    full = text.strip()
+    if _OFFICE_STRUCTURE.search(text):
+        return full, "full_no_label"
+    labels = {match.start(): match for match in _ingredient_labels(_INGREDIENT_LABEL, text)}
+    stack, starts, outside_ends = [], [], []
+    for offset, char in enumerate(text):
+        if offset in labels and not stack:
+            match = labels[offset]
+            (starts if match.lastgroup == "start" else outside_ends).append(match)
+        if char in _BRACKETS:
+            stack.append(_BRACKETS[char])
+        elif stack and char == stack[-1]:
+            stack.pop()
+    if not starts:
+        return full, "full_no_label"
+    sections, spans = [], []
+    for index, start in enumerate(starts):
+        limit = starts[index + 1].start() if index + 1 < len(starts) else len(text)
+        line_start = text.rfind("\n", 0, start.start()) + 1
+        line_end = text.find("\n", start.end())
+        if line_end < 0:
+            line_end = len(text)
+        table_header = "|" in text[line_start:line_end]
+        end = next((end.start() for end in outside_ends if start.end() <= end.start() < limit
+                    and not (table_header and end.start() < line_end)), limit)
+        begin = start.end()
+        delimiter = re.match(_LABEL_SPACE + r"[:：|]", text[begin:])
+        if delimiter:
+            begin += delimiter.end()
+        section = text[begin:end].strip()
+        if section:
+            sections.append(section)
+            spans.append((begin, end))
+    if not sections:
+        return full, "full_no_label"
+
+    discarded, cursor = [], 0
+    for begin, end in spans:
+        discarded.append(text[cursor:begin])
+        cursor = end
+    discarded.append(text[cursor:])
+    outside = "\n".join(discarded).strip()
+    if outside:
+        try:
+            rows = list(analyze(outside)["rows"])
+            while rows:
+                row = rows.pop()
+                if row.get("restrictions") or any(item.get("key") == "qc_basis_risk"
+                                                  for item in row.get("basis", [])):
+                    return full, "full_risk_outside"
+                rows.extend(row.get("sub_results", []))
+        except Exception:
+            return full, "full_risk_outside"
+    return "\n".join(sections), "section"
+
+
 _BRACKETS = {"(": ")", "（": "）", "[": "]", "{": "}"}
 
 

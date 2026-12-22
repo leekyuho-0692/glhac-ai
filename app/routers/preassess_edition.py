@@ -4,13 +4,17 @@ The shared upload endpoints still own extraction. No LLM calls, schema changes,
 or certification transitions are introduced by the edition.
 """
 import base64
+import binascii
 import hashlib
 import hmac
 import json
 import os
 import re
+import struct
 import threading
 import time
+import zipfile
+import zlib
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -21,7 +25,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import literal_column
 from typing import Literal
 from types import SimpleNamespace
@@ -32,6 +36,7 @@ from starlette.routing import get_route_path
 from .. import main as _m, mail_delivery, preassess_materials, measurement_context, measurement_evidence
 from .. import preassess_mail, preassess_cases, preassess_reviewer_mail, preassess_facility
 from .. import mail_features, material_tiers, preassess_sds, preassess_quick_check as quick_check
+from .. import intake
 
 
 def enabled():
@@ -65,6 +70,7 @@ _PERSONAL = {
 # Exact method + full path, never a /cases/* prefix. These are the v4 intake APIs.
 _INTAKE = re.compile(r"/cases/([^/]+)/(documents|intake-zip-stream)")
 _FILE = re.compile(r"/documents/([^/]+)/file")
+_QC_EXTRACT_SEMAPHORE = threading.BoundedSemaphore(1)
 
 
 @lru_cache(maxsize=1)
@@ -105,6 +111,184 @@ def submit_quick_check(body: quick_check.QuickCheckInput, request: Request,
         background_tasks.add_task(quick_check.deliver, record.id, _m.SessionLocal, _dictionary())
     return {"id": record.id, "result": result, "mail_status": mail_status,
             "mail_token": quick_check.mail_token(record.id)}
+
+
+class QuickCheckExtractInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    filename: str = Field(min_length=1, max_length=200)
+    file_b64: str
+
+
+def _quick_check_office_limits(raw):
+    """Count actual ZIP output before allowing the shared Office parsers to run.
+
+    ZipExtFile stops at the declared file_size, so reading it alone cannot
+    detect a stream whose central-directory size and prefix CRC were forged.
+    OOXML uses stored or deflated entries; reject other compression methods.
+    """
+    maximum, chunk_size, total = 30 * 1024 * 1024, 64 * 1024, 0
+    cells = 0
+    cell_tag = re.compile(rb"<c(?=[\t\r\n />])")
+    header = struct.Struct("<4s5H3I2H")
+    try:
+        with BytesIO(raw) as source, zipfile.ZipFile(source) as archive:
+            infos = archive.infolist()
+            if len(infos) > 2000 or sum(info.file_size for info in infos) > maximum:
+                raise ValueError("Office archive limit")
+            for info in infos:
+                intake._check_archive_work()
+                if info.flag_bits & 1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ValueError("Unsupported Office entry")
+                source.seek(info.header_offset)
+                fields = header.unpack(source.read(header.size))
+                if fields[0] != b"PK\x03\x04" or fields[2] != info.flag_bits or fields[3] != info.compress_type:
+                    raise ValueError("Inconsistent ZIP header")
+                if not info.flag_bits & 8 and (fields[6] != info.CRC
+                        or fields[7] not in (info.compress_size, 0xffffffff)
+                        or fields[8] not in (info.file_size, 0xffffffff)):
+                    raise ValueError("Inconsistent ZIP sizes")
+                source.seek(fields[9] + fields[10], 1)
+                if source.tell() + info.compress_size > len(raw):
+                    raise ValueError("Incomplete ZIP entry")
+                inflater = zlib.decompressobj(-zlib.MAX_WBITS) if info.compress_type == zipfile.ZIP_DEFLATED else None
+                remaining, actual, crc = info.compress_size, 0, 0
+                is_sheet = info.filename.startswith("xl/worksheets/") and info.filename.endswith(".xml")
+                cell_tail = b""
+
+                def count_output(chunk):
+                    nonlocal actual, total, crc, cells, cell_tail
+                    intake._check_archive_work()
+                    actual += len(chunk)
+                    total += len(chunk)
+                    if total > maximum or actual > info.file_size:
+                        raise ValueError("Office expanded size limit")
+                    crc = zlib.crc32(chunk, crc)
+                    if is_sheet:
+                        # Retain '<c' across output chunks; do not count <cols>
+                        # or <conditionalFormatting> as cells.
+                        scan = cell_tail + chunk
+                        cells += len(cell_tag.findall(scan))
+                        cell_tail = scan[-2:]
+                        if cells > 100_000:
+                            raise ValueError("Office cell limit")
+
+                while remaining:
+                    compressed = source.read(min(chunk_size, remaining))
+                    if not compressed:
+                        raise ValueError("Incomplete ZIP stream")
+                    remaining -= len(compressed)
+                    pending = compressed
+                    while pending:
+                        chunk = inflater.decompress(pending, chunk_size) if inflater else pending
+                        pending = inflater.unconsumed_tail if inflater else b""
+                        count_output(chunk)
+                        if inflater and inflater.eof and (inflater.unused_data or pending or remaining):
+                            raise ValueError("Trailing ZIP stream")
+                if inflater:
+                    while not inflater.eof:
+                        chunk = inflater.decompress(b"", chunk_size)
+                        count_output(chunk)
+                        if not chunk and not inflater.eof:
+                            raise ValueError("Incomplete ZIP stream")
+                    if inflater.unused_data:
+                        raise ValueError("Trailing ZIP stream")
+                if actual != info.file_size or crc != info.CRC:
+                    raise ValueError("Inconsistent ZIP output")
+    except (ValueError, OSError, EOFError, struct.error, zipfile.BadZipFile, zlib.error):
+        raise HTTPException(422, {"code": "QC_FILE_INVALID"}) from None
+
+
+def _quick_check_pdf_limits(raw):
+    try:
+        # Hold the reentrant lock through close, so cleanup cannot start another
+        # uncancellable lock wait after the page-count check times out.
+        with intake.pdf_access(), intake.pdf_document(stream=raw, filetype="pdf") as document:
+            if document.needs_pass or document.is_repaired or document.page_count < 1:
+                raise HTTPException(422, {"code": "QC_FILE_INVALID"})
+            if document.page_count > 10:
+                raise HTTPException(422, {"code": "QC_FILE_TOO_MANY_PAGES"})
+    except (HTTPException, intake.IntakeFileTimeout, intake.IntakeTotalTimeout, intake.CancelledError, TimeoutError):
+        raise
+    except Exception:
+        raise HTTPException(422, {"code": "QC_FILE_INVALID"}) from None
+
+
+@router.post("/quick-check/extract")
+def extract_quick_check(body: QuickCheckExtractInput, request: Request):
+    _m._check_public_ocr_rate_limit(request)
+    ip_hash = hashlib.sha256(mail_features._client_ip(request).encode()).hexdigest()
+    try:
+        mail_features.rate_limit(("pe-quick-extract-ip", ip_hash), 30)
+    except HTTPException as exc:
+        if exc.status_code != 429:
+            raise
+        raise HTTPException(429, {"code": "RATE_LIMITED"}) from None
+    ext = Path(body.filename).suffix.lower().lstrip(".")
+    if ext not in {"jpg", "jpeg", "png", "pdf", "docx", "xlsx"}:
+        raise HTTPException(422, {"code": "QC_FILE_TYPE"})
+    if len(body.file_b64) > (_m._PUBLIC_UPLOAD_MAX_BYTES + 2) // 3 * 4:
+        raise HTTPException(413, {"code": "QC_FILE_TOO_LARGE"})
+    if not _QC_EXTRACT_SEMAPHORE.acquire(blocking=False):
+        raise HTTPException(429, {"code": "QC_EXTRACT_BUSY"})
+    try:
+        deadline = time.monotonic() + 60
+        stopped = threading.Event()
+        # OCR waits poll the existing cancellation event, not archive deadlines.
+        timer = threading.Timer(60, stopped.set)
+        timer.daemon = True
+        try:
+            timer.start()
+            with intake._intake_control(stopped, stopped, deadline, deadline):
+                try:
+                    raw = base64.b64decode(body.file_b64, validate=True)
+                except (binascii.Error, ValueError):
+                    raise HTTPException(422, {"code": "QC_FILE_INVALID"}) from None
+                intake._check_archive_work()
+                if len(raw) > _m._PUBLIC_UPLOAD_MAX_BYTES:
+                    raise HTTPException(413, {"code": "QC_FILE_TOO_LARGE"})
+                if not raw:
+                    raise HTTPException(422, {"code": "QC_FILE_INVALID"})
+                # Public limits, PDF lock waits and shared validation all use
+                # the same deadline. Never pass an untrusted filename onward.
+                filename = f"upload.{ext}"
+                if ext in {"docx", "xlsx"}:
+                    _quick_check_office_limits(raw)
+                if ext == "pdf":
+                    _quick_check_pdf_limits(raw)
+                intake._check_archive_work()
+                try:
+                    _m._validate_upload_type(raw, filename)
+                except HTTPException:
+                    intake._check_archive_work()
+                    raise HTTPException(422, {"code": "QC_FILE_INVALID"}) from None
+                intake._check_archive_work()
+                parsed = intake.parse_file(filename, raw)
+                intake._check_archive_work()
+                parse_fields = getattr(parsed, "parse_fields", {}) or {}
+                if parse_fields.get("_ocr_error"):
+                    return {"ok": False, "code": "QC_NO_TEXT", "ocr_error": True}
+                if not parsed or not parsed.strip():
+                    return {"ok": False, "code": "QC_NO_TEXT"}
+                text, mode = quick_check.ingredient_section(parsed)
+                intake._check_archive_work()
+                if not text:
+                    return {"ok": False, "code": "QC_NO_TEXT"}
+                return {"ok": True, "text": text[:20000], "mode": mode,
+                        "truncated": len(text) > 20000 or bool(parse_fields.get("_truncated"))}
+        except HTTPException:
+            if stopped.is_set() or time.monotonic() >= deadline:
+                return {"ok": False, "code": "QC_TIMEOUT"}
+            raise
+        except (intake.IntakeFileTimeout, intake.IntakeTotalTimeout, TimeoutError):
+            return {"ok": False, "code": "QC_TIMEOUT"}
+        except Exception:
+            # Parser diagnostics can contain document content; do not log or expose them.
+            timed_out = stopped.is_set() or time.monotonic() >= deadline
+            return {"ok": False, "code": "QC_TIMEOUT" if timed_out else "QC_NO_TEXT"}
+        finally:
+            timer.cancel()
+    finally:
+        _QC_EXTRACT_SEMAPHORE.release()
 
 
 @router.get("/quick-check/{request_id}/mail-status")

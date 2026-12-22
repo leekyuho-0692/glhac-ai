@@ -142,6 +142,13 @@
 .qc .bad input,.qc .bad textarea{border-color:var(--err)}
 .qc .msg{color:var(--err);font-size:13px;min-height:18px;margin-top:4px}
 .qc .hint{color:var(--mute);font-size:13px;margin-top:6px}
+.qc .qc-file-tools{display:flex;align-items:flex-start;flex-wrap:wrap;gap:8px;margin-top:12px}
+.qc .qc-file-tools .sec{max-width:100%;padding:8px 16px;white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
+.qc .qc-file-tools .sec:hover:not(:disabled),.qc .qc-file-tools .sec:active:not(:disabled){background:var(--sel);border-color:var(--mute)}
+.qc .qc-file-tools .sec:focus-visible{outline-color:var(--ink)}
+.qc .qc-file-tools .sec:disabled{cursor:wait}
+.qc .qc-file-status{flex-basis:100%;margin:0;white-space:pre-line;word-break:keep-all;overflow-wrap:anywhere}
+.qc .qc-file-status.error{color:var(--err)}
 .qc .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;overflow-wrap:anywhere}
 .qc .chips span{background:var(--sel);border-radius:999px;padding:4px 12px;font-size:14px}
 .qc .chips .ct{background:none;color:var(--mute);padding-left:2px}

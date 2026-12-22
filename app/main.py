@@ -333,14 +333,14 @@ async def _observability_mw(request: Request, call_next):
 _RL_WRITE_WINDOW = 60
 _RL_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _RL_WRITE_HITS = {}   # actor_key -> [timestamps] (인메모리·단일프로세스)
-_RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract", "/pe/quick-check"}
+_RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract", "/pe/quick-check", "/pe/quick-check/extract"}
 
 # JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 고정 20MB 원본의
 # base64 팽창과 JSON/data-URL 여유를 허용하고, 일반 공개 인증 요청은 64KiB로 제한한다.
 _PUBLIC_BODY_MAX_BYTES = 64 * 1024
 _PUBLIC_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
 _PUBLIC_UPLOAD_BODY_MAX_BYTES = (_PUBLIC_UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
-_PUBLIC_UPLOAD_PATHS = {"/auth/ocr-extract", "/auth/register"}
+_PUBLIC_UPLOAD_PATHS = {"/auth/ocr-extract", "/auth/register", "/pe/quick-check/extract"}
 
 
 class _PublicBodyLimitMiddleware:
@@ -350,7 +350,8 @@ class _PublicBodyLimitMiddleware:
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "").rstrip("/")
         if (scope["type"] != "http" or scope.get("method") not in _RL_WRITE_METHODS
-                or not (path.startswith("/auth/") or (scope.get("method") == "POST" and path == "/pe/quick-check"))):
+                or not (path.startswith("/auth/") or (scope.get("method") == "POST"
+                        and path in {"/pe/quick-check", "/pe/quick-check/extract"}))):
             return await self.app(scope, receive, send)
         limit = _PUBLIC_UPLOAD_BODY_MAX_BYTES if path in _PUBLIC_UPLOAD_PATHS else _PUBLIC_BODY_MAX_BYTES
 
