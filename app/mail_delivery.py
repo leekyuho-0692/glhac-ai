@@ -15,7 +15,7 @@ def settings():
     return host, sender
 
 
-def send(recipient, subject, text, markup=None, png=None, *, subject_prefix="[GL-HAC] "):
+def send(recipient, subject, text, markup=None, png=None, *, subject_prefix="[GL-HAC] ", attachments=()):
     host, sender = settings()
     message = EmailMessage()
     message["Subject"] = subject_prefix + subject
@@ -28,6 +28,10 @@ def send(recipient, subject, text, markup=None, png=None, *, subject_prefix="[GL
         message.get_payload()[-1].add_related(
             png, maintype="image", subtype="png", cid="<sales-qr>",
             filename="glhac-sales-qr.png", disposition="inline")
+    for attachment in attachments:
+        maintype, subtype = attachment.get("content_type", "application/octet-stream").split("/", 1)
+        message.add_attachment(attachment["data"], maintype=maintype, subtype=subtype,
+                               filename=attachment["filename"])
     try:
         port = int(os.getenv("GLHAC_SMTP_PORT", "587"))
         context = ssl.create_default_context()

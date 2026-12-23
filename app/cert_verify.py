@@ -5,6 +5,7 @@
 승격 여부는 호출자가 정한다.
 """
 
+import os
 import re
 from datetime import date, datetime
 
@@ -71,96 +72,156 @@ def evidence_verification(doc):
 
     저장된 과거 warn에도 적용한다. 다른 서류(발급 인증서·감독자 포함)는 그대로다.
     """
-    fields = doc.get("fields") or {}
-    verification = fields.get("_verify") or {}
-    if not _is_halal_cert(doc) or not verification:
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """Ignore expiry-only extraction warnings on supplier halal certificates."""
+        verification = (doc.get("fields") or {}).get("_verify") or {}
+        if not _is_halal_cert(doc):
+            return verification
+        issues = verification.get("field_issues") or []
+        remaining = [issue for issue in issues if not isinstance(issue, dict) or issue.get("field") != "expiry_date"]
+        advisory = verification.get("advisory") or []
+        retained_advisory = ([issue for issue in advisory if not isinstance(issue, dict) or issue.get("field") != "expiry_date"]
+                             if isinstance(advisory, list) else advisory)
+        if remaining == issues and retained_advisory == advisory:
+            return verification
+        verification = {**verification, "field_issues": remaining, "advisory": retained_advisory}
+        if (not remaining and not retained_advisory and not verification.get("llm_error")
+                and verification.get("source") == "llm" and verification.get("doc_type_ok") is True
+                and verification.get("verdict") in ("ok", "warn", "fail")):
+            verification.update(verdict="ok")
         return verification
-    date_fields = {"expiry_date", "expiration_date", "issue_date", "issued_date", "valid_from",
-                   "valid_until", "valid_to", "validity", "validity_period", "expiry", "expiration"}
+    else:
+        """공급사 인증서의 기간·AI 참고 의견과 실제 검산 오류를 구분한다.
 
-    def date_issue(item):
-        return (isinstance(item, dict) and item.get("field") in date_fields
-                and item.get("code") not in ("partial_analysis", "partial_verification", "document_type_mismatch"))
+        저장된 과거 warn에도 적용한다. 다른 서류(발급 인증서·감독자 포함)는 그대로다.
+        """
+        fields = doc.get("fields") or {}
+        verification = fields.get("_verify") or {}
+        if not _is_halal_cert(doc) or not verification:
+            return verification
+        date_fields = {"expiry_date", "expiration_date", "issue_date", "issued_date", "valid_from",
+                       "valid_until", "valid_to", "validity", "validity_period", "expiry", "expiration"}
 
-    def positive_advisory(item):
-        if isinstance(item, dict) and item.get("code") in (
-                "partial_analysis", "partial_verification", "document_type_mismatch"):
-            return False
-        message = str(item.get("issue") or "") if isinstance(item, dict) else str(item)
-        # 긍정 단어를 포함한 부정 문장까지 버리지 않도록, 긍정 확인 문장 전체만 허용한다.
-        ko = (r"(?:원문과\s*)?(?:(?:모든\s*)?(?:항목|값|필드|인증번호|발급기관)[이가은는]?\s*)?"
-              r"(?:원문과\s*)?(?:일치(?:합니다|한다|함)|동일(?:합니다|하다|함)|같(?:습니다|다))")
-        en = (r"(?:(?:(?:all\s+)?(?:values|fields|items)|(?:the\s+)?(?:certificate\s+number|issuer))\s+)?"
-              r"(?:match(?:es)?|(?:are|is)\s+(?:identical|consistent))\s+(?:(?:with|to)\s+)?"
-              r"(?:the\s+)?(?:original|source)(?:\s+(?:document|text))?")
-        ind = r"(?:(?:semua\s+)?(?:nilai|data)\s+)?sesuai\s+dengan\s+(?:dokumen|teks)\s+asli"
-        return bool(re.fullmatch(r"(?:" + ko + "|" + en + "|" + ind + r")[.!。]?", message.strip(), re.I))
+        def date_issue(item):
+            return (isinstance(item, dict) and item.get("field") in date_fields
+                    and item.get("code") not in ("partial_analysis", "partial_verification", "document_type_mismatch"))
 
-    issues = [item for item in verification.get("field_issues") or [] if not date_issue(item)]
-    advisory = [item for item in verification.get("advisory") or [] if not date_issue(item)]
-    # 값이 원문에 있어도 정지·위조·다른 품목 등의 부정 의견은 미검토 상태에서 차단한다.
-    advisory = [item for item in advisory if not positive_advisory(item)]
-    result = {**verification, "field_issues": issues, "advisory": advisory}
-    filtered = (issues != (verification.get("field_issues") or [])
-                or advisory != (verification.get("advisory") or []))
-    if (verification.get("verdict") in ("warn", "fail") and not issues and not advisory
-            and not verification.get("llm_error") and verification.get("doc_type_ok") is not False
-            and filtered):
-        result["verdict"] = "ok"
-    elif advisory or verification.get("doc_type_ok") is False:
-        if result.get("verdict") not in ("fail", "unknown"):
-            result["verdict"] = "warn"
-    return result
+        def positive_advisory(item):
+            if isinstance(item, dict) and item.get("code") in (
+                    "partial_analysis", "partial_verification", "document_type_mismatch"):
+                return False
+            message = str(item.get("issue") or "") if isinstance(item, dict) else str(item)
+            # 긍정 단어를 포함한 부정 문장까지 버리지 않도록, 긍정 확인 문장 전체만 허용한다.
+            ko = (r"(?:원문과\s*)?(?:(?:모든\s*)?(?:항목|값|필드|인증번호|발급기관)[이가은는]?\s*)?"
+                  r"(?:원문과\s*)?(?:일치(?:합니다|한다|함)|동일(?:합니다|하다|함)|같(?:습니다|다))")
+            en = (r"(?:(?:(?:all\s+)?(?:values|fields|items)|(?:the\s+)?(?:certificate\s+number|issuer))\s+)?"
+                  r"(?:match(?:es)?|(?:are|is)\s+(?:identical|consistent))\s+(?:(?:with|to)\s+)?"
+                  r"(?:the\s+)?(?:original|source)(?:\s+(?:document|text))?")
+            ind = r"(?:(?:semua\s+)?(?:nilai|data)\s+)?sesuai\s+dengan\s+(?:dokumen|teks)\s+asli"
+            return bool(re.fullmatch(r"(?:" + ko + "|" + en + "|" + ind + r")[.!。]?", message.strip(), re.I))
+
+        issues = [item for item in verification.get("field_issues") or [] if not date_issue(item)]
+        advisory = [item for item in verification.get("advisory") or [] if not date_issue(item)]
+        # 값이 원문에 있어도 정지·위조·다른 품목 등의 부정 의견은 미검토 상태에서 차단한다.
+        advisory = [item for item in advisory if not positive_advisory(item)]
+        result = {**verification, "field_issues": issues, "advisory": advisory}
+        filtered = (issues != (verification.get("field_issues") or [])
+                    or advisory != (verification.get("advisory") or []))
+        if (verification.get("verdict") in ("warn", "fail") and not issues and not advisory
+                and not verification.get("llm_error") and verification.get("doc_type_ok") is not False
+                and filtered):
+            result["verdict"] = "ok"
+        elif advisory or verification.get("doc_type_ok") is False:
+            if result.get("verdict") not in ("fail", "unknown"):
+                result["verdict"] = "warn"
+        return result
 
 
 def certificate_evidence_issues(doc, today=None, *, check_expiry=True, honor_review=True):
     """추출 필드의 존재와 증빙 적격성을 구분하는 공통 판정(승격·문서 안내)."""
-    from .intake import certificate_invalid_marker, _deterministic_fields
-    fields = doc.get("fields") or {}
-    text = doc.get("text_full") or doc.get("text") or doc.get("text_excerpt") or ""
-    # 번호는 전문의 명시 라벨로 확인하되 무효 표시는 모든 제공 문맥에서 찾는다.
-    context = "\n".join(str(doc.get(k) or "") for k in ("text", "text_full", "text_excerpt"))
-    issues = []
-    if fields.get("_cert_not_valid") or certificate_invalid_marker(doc.get("filename"), context):
-        issues.append("invalid_status")
-    if fields.get("_counts_as_evidence") is False:
-        issues.append("excluded")
-    if fields.get("_ocr_error") or fields.get("_empty"):
-        issues.append("unreadable")
-    if doc.get("review_status") not in (None, "pending", "approved"):
-        issues.append("unapproved")
-    verification = evidence_verification(doc)
-    if (fields.get("_llm_error") or verification.get("llm_error")
-            or verification.get("verdict") in ("warn", "fail", "unknown")
-            or verification.get("doc_type_ok") is False or verification.get("field_issues")):
-        issues.append("verification")
-    if _is_halal_cert(doc):
-        deterministic = _deterministic_fields("halal_certificate", text, explicit_only=True)
-        labelled = deterministic.get("cert_no")
-        candidate = fields.get("cert_no") or labelled
-        if (not isinstance(candidate, str) or not labelled
-                or normalize(candidate) != normalize(labelled)):
-            issues.append("identifier")
-        # AI 의견의 유무와 무관하게 원문의 발급기관 대조는 유지한다.
-        issuer = fields.get("issuer")
-        source_issuer = deterministic.get("issuer")
-        if issuer:
-            from .intake import _field_value_grounded
-            if not _field_value_grounded("issuer", issuer, source_issuer or text):
-                issues.append("issuer")
-    if check_expiry and not _is_halal_cert(doc) and fields.get("expiry_date"):
-        expiry = _expiry_of(doc)
-        if expiry is None:
-            issues.append("expiry_unknown")
-        elif expiry < (today or date.today()):
-            issues.append("expired")
-    if honor_review and _auditor_approved(doc):
-        # 오디터의 공급사 인증서 승인은 경고보다 우선한다. 원본 경고는 수정하지 않는다.
-        overridden = {"verification", "invalid_status", "identifier", "issuer"}
-        if "invalid_status" in issues:
-            overridden.add("excluded")  # 무효 표시로 자동 제외된 인증서도 승인 판단을 따른다.
-        issues = [issue for issue in issues if issue not in overridden]
-    return issues
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """추출 필드의 존재와 증빙 적격성을 구분하는 공통 판정(승격·문서 안내)."""
+        from .intake import certificate_invalid_marker, _deterministic_fields
+        fields = doc.get("fields") or {}
+        text = doc.get("text_full") or doc.get("text") or doc.get("text_excerpt") or ""
+        # 번호는 전문의 명시 라벨로 확인하되 무효 표시는 모든 제공 문맥에서 찾는다.
+        context = "\n".join(str(doc.get(k) or "") for k in ("text", "text_full", "text_excerpt"))
+        issues = []
+        if fields.get("_cert_not_valid") or certificate_invalid_marker(doc.get("filename"), context):
+            issues.append("invalid_status")
+        if fields.get("_counts_as_evidence") is False:
+            issues.append("excluded")
+        if fields.get("_ocr_error") or fields.get("_empty") or fields.get("_llm_error") or fields.get("_parse_error"):
+            issues.append("unreadable")
+        if doc.get("review_status") not in (None, "approved"):
+            issues.append("unapproved")
+        verification = evidence_verification(doc)
+        if (verification.get("llm_error") or verification.get("verdict") in ("warn", "fail", "unknown")
+                or verification.get("doc_type_ok") is False or verification.get("field_issues")):
+            issues.append("verification")
+        if _is_halal_cert(doc):
+            labelled = _deterministic_fields("halal_certificate", text, explicit_only=True).get("cert_no")
+            candidate = fields.get("cert_no") or labelled
+            if (not isinstance(candidate, str) or not labelled
+                    or normalize(candidate) != normalize(labelled)):
+                issues.append("identifier")
+        # Uploaded halal certificates are supplier evidence. Issued HalalCertificate
+        # records and supervisor qualifications have separate expiry policies.
+        if check_expiry and not _is_halal_cert(doc) and fields.get("expiry_date"):
+            expiry = _expiry_of(doc)
+            if expiry is None:
+                issues.append("expiry_unknown")
+            elif expiry < (today or date.today()):
+                issues.append("expired")
+        return issues
+    else:
+        """추출 필드의 존재와 증빙 적격성을 구분하는 공통 판정(승격·문서 안내)."""
+        from .intake import certificate_invalid_marker, _deterministic_fields
+        fields = doc.get("fields") or {}
+        text = doc.get("text_full") or doc.get("text") or doc.get("text_excerpt") or ""
+        # 번호는 전문의 명시 라벨로 확인하되 무효 표시는 모든 제공 문맥에서 찾는다.
+        context = "\n".join(str(doc.get(k) or "") for k in ("text", "text_full", "text_excerpt"))
+        issues = []
+        if fields.get("_cert_not_valid") or certificate_invalid_marker(doc.get("filename"), context):
+            issues.append("invalid_status")
+        if fields.get("_counts_as_evidence") is False:
+            issues.append("excluded")
+        if fields.get("_ocr_error") or fields.get("_empty"):
+            issues.append("unreadable")
+        if doc.get("review_status") not in (None, "pending", "approved"):
+            issues.append("unapproved")
+        verification = evidence_verification(doc)
+        if (fields.get("_llm_error") or verification.get("llm_error")
+                or verification.get("verdict") in ("warn", "fail", "unknown")
+                or verification.get("doc_type_ok") is False or verification.get("field_issues")):
+            issues.append("verification")
+        if _is_halal_cert(doc):
+            deterministic = _deterministic_fields("halal_certificate", text, explicit_only=True)
+            labelled = deterministic.get("cert_no")
+            candidate = fields.get("cert_no") or labelled
+            if (not isinstance(candidate, str) or not labelled
+                    or normalize(candidate) != normalize(labelled)):
+                issues.append("identifier")
+            # AI 의견의 유무와 무관하게 원문의 발급기관 대조는 유지한다.
+            issuer = fields.get("issuer")
+            source_issuer = deterministic.get("issuer")
+            if issuer:
+                from .intake import _field_value_grounded
+                if not _field_value_grounded("issuer", issuer, source_issuer or text):
+                    issues.append("issuer")
+        if check_expiry and not _is_halal_cert(doc) and fields.get("expiry_date"):
+            expiry = _expiry_of(doc)
+            if expiry is None:
+                issues.append("expiry_unknown")
+            elif expiry < (today or date.today()):
+                issues.append("expired")
+        if honor_review and _auditor_approved(doc):
+            # 오디터의 공급사 인증서 승인은 경고보다 우선한다. 원본 경고는 수정하지 않는다.
+            overridden = {"verification", "invalid_status", "identifier", "issuer"}
+            if "invalid_status" in issues:
+                overridden.add("excluded")  # 무효 표시로 자동 제외된 인증서도 승인 판단을 따른다.
+            issues = [issue for issue in issues if issue not in overridden]
+        return issues
 
 
 def document_context_valid(doc):
@@ -176,53 +237,107 @@ def document_context_valid(doc):
 
 def _doc_numbers(docs):
     """할랄 인증서 문서에서 후보 번호를 모아 (정규화 번호, 문서) 쌍으로 돌려준다."""
-    from .intake import _deterministic_fields
-    pairs = []
-    for doc in docs or []:
-        if not document_context_valid(doc):
-            continue
-        candidates = []
-        fields = doc.get("fields") or {}
-        if not isinstance(fields, dict):
-            continue
-        text = doc.get("text_full") or doc.get("text") or doc.get("text_excerpt") or ""
-        labelled = _deterministic_fields("halal_certificate", str(text), explicit_only=True).get("cert_no")
-        approved = _auditor_approved(doc)
-        if not labelled and not approved:
-            continue
-        if isinstance(fields, dict):
-            value = fields.get("cert_no")
-            if value is not None and str(value).strip():
-                if isinstance(value, str) and (approved or normalize(value) == normalize(labelled)):
-                    candidates.append(value)
-            elif labelled:
-                candidates.append(labelled)
-        for candidate in candidates:
-            n = normalize(candidate)
-            if n:
-                pairs.append((n, doc))
-    return pairs
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """할랄 인증서 문서에서 후보 번호를 모아 (정규화 번호, 문서) 쌍으로 돌려준다."""
+        from .intake import _deterministic_fields
+        pairs = []
+        for doc in docs or []:
+            if not document_context_valid(doc):
+                continue
+            candidates = []
+            fields = doc.get("fields") or {}
+            if not isinstance(fields, dict):
+                continue
+            text = doc.get("text_full") or doc.get("text") or doc.get("text_excerpt") or ""
+            labelled = _deterministic_fields("halal_certificate", str(text), explicit_only=True).get("cert_no")
+            if not labelled:
+                continue
+            if isinstance(fields, dict):
+                value = fields.get("cert_no")
+                if value is not None and str(value).strip():
+                    if isinstance(value, str) and normalize(value) == normalize(labelled):
+                        candidates.append(value)
+                elif labelled:
+                    candidates.append(labelled)
+            for candidate in candidates:
+                n = normalize(candidate)
+                if n:
+                    pairs.append((n, doc))
+        return pairs
+    else:
+        """할랄 인증서 문서에서 후보 번호를 모아 (정규화 번호, 문서) 쌍으로 돌려준다."""
+        from .intake import _deterministic_fields
+        pairs = []
+        for doc in docs or []:
+            if not document_context_valid(doc):
+                continue
+            candidates = []
+            fields = doc.get("fields") or {}
+            if not isinstance(fields, dict):
+                continue
+            text = doc.get("text_full") or doc.get("text") or doc.get("text_excerpt") or ""
+            labelled = _deterministic_fields("halal_certificate", str(text), explicit_only=True).get("cert_no")
+            approved = _auditor_approved(doc)
+            if not labelled and not approved:
+                continue
+            if isinstance(fields, dict):
+                value = fields.get("cert_no")
+                if value is not None and str(value).strip():
+                    if isinstance(value, str) and (approved or normalize(value) == normalize(labelled)):
+                        candidates.append(value)
+                elif labelled:
+                    candidates.append(labelled)
+            for candidate in candidates:
+                n = normalize(candidate)
+                if n:
+                    pairs.append((n, doc))
+        return pairs
 
 
 def _expiry_of(doc):
     """문서의 유효기간을 date 로 읽는다. 실패하면 None."""
-    if not isinstance(doc, dict):
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """문서의 유효기간을 date 로 읽는다. 실패하면 None."""
+        if not isinstance(doc, dict):
+            return None
+        fields = doc.get("fields") or {}
+        if not isinstance(fields, dict):
+            return None
+        raw = fields.get("expiry_date")
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(text, fmt).date()
+            except ValueError:
+                continue
+        if os.environ.get("GLHAC_EDITION") == "preassess" and _is_halal_cert(doc):
+            from .intake import _certificate_date
+            if normalized := _certificate_date(text):
+                return date.fromisoformat(normalized)
         return None
-    fields = doc.get("fields") or {}
-    if not isinstance(fields, dict):
+    else:
+        """문서의 유효기간을 date 로 읽는다. 실패하면 None."""
+        if not isinstance(doc, dict):
+            return None
+        fields = doc.get("fields") or {}
+        if not isinstance(fields, dict):
+            return None
+        raw = fields.get("expiry_date")
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if not text:
+            return None
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y"):
+            try:
+                return datetime.strptime(text, fmt).date()
+            except ValueError:
+                continue
         return None
-    raw = fields.get("expiry_date")
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y"):
-        try:
-            return datetime.strptime(text, fmt).date()
-        except ValueError:
-            continue
-    return None
 
 
 def verify(cert_no, docs=None, today=None):

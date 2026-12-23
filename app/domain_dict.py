@@ -21,6 +21,11 @@ import threading
 _PATH = os.path.join(os.path.dirname(__file__), "domain_dict.json")
 _LOCK = threading.Lock()
 _STATE = {"terms": {}, "surface": {}, "axis": {}, "loaded": False}
+_MAIN_STATE = {}
+_EDITION_TERMS = {"DOC_APPLICATION_FORM", "DOC_PRODUCT_PHOTO"}
+
+def _state():
+    return _STATE if os.environ.get("GLHAC_EDITION") == "preassess" else _MAIN_STATE
 
 # 표기 흔들림 흡수 — 곱슬따옴표·비분리공백은 같은 말을 갈라놓는다(실제 파일명에서 발생).
 _NORM_MAP = {"“": '"', "”": '"', "‘": "'", "’": "'",
@@ -114,12 +119,19 @@ def load(path=None):
     with _LOCK:
         _STATE.update({"terms": terms, "surface": surface, "axis": axis, "loaded": True,
                        "label_ko": label_ko, "duplicates": dup})
+    _MAIN_STATE.update({**_STATE,
+        "terms": {k: v for k, v in terms.items() if k not in _EDITION_TERMS},
+        "surface": {k: v for k, v in surface.items() if v not in _EDITION_TERMS},
+        "axis": {k: [v for v in values if v not in _EDITION_TERMS] for k, values in axis.items()},
+        "label_ko": {k: v for k, v in label_ko.items() if v not in _EDITION_TERMS}})
+    visible = _state()
+    terms, surface, axis, label_ko = (visible[k] for k in ("terms", "surface", "axis", "label_ko"))
     return {"terms": len(terms), "surface": len(surface), "axes": len(axis),
             "label_ko": len(label_ko), "duplicates": dup}
 
 
 def _ensure():
-    if not _STATE["loaded"]:
+    if not _STATE["loaded"] or not _MAIN_STATE.get("loaded"):
         load()
 
 
@@ -130,14 +142,14 @@ def lookup(text, axis=None):
     n = normalize(text)
     if not n:
         return None
-    key = _STATE["surface"].get(n)
-    if key and (axis is None or _STATE["terms"][key].get("axis") == axis):
+    key = _state()["surface"].get(n)
+    if key and (axis is None or _state()["terms"][key].get("axis") == axis):
         return key
     best, best_len = None, 0
-    for s, k in _STATE["surface"].items():
+    for s, k in _state()["surface"].items():
         if len(s) < 3 or len(s) <= best_len:
             continue
-        if axis is not None and _STATE["terms"][k].get("axis") != axis:
+        if axis is not None and _state()["terms"][k].get("axis") != axis:
             continue
         if re.search(r"(^| )%s( |$)" % re.escape(s), n):   # 단어 경계 — 부분 오탐 차단
             best, best_len = k, len(s)
@@ -146,7 +158,7 @@ def lookup(text, axis=None):
 
 def term(key):
     _ensure()
-    return _STATE["terms"].get(key)
+    return _state()["terms"].get(key)
 
 
 def label(key, lang="ko"):
@@ -175,7 +187,7 @@ def axis_of(key):
 
 def by_axis(axis):
     _ensure()
-    return list(_STATE["axis"].get(axis) or [])
+    return list(_state()["axis"].get(axis) or [])
 
 
 def material_type(raw):
@@ -203,7 +215,7 @@ def doc_labels(lang="ko"):
     _ensure()
     out = {}
     for k in by_axis("DOC"):
-        t = _STATE["terms"][k]
+        t = _state()["terms"][k]
         dt = (t.get("actions") or {}).get("doc_type")
         if not dt:
             continue
@@ -238,7 +250,7 @@ def text(ko, lang="ko"):
     if lang == "ko" or not ko:
         return ko
     _ensure()
-    key = _STATE.get("label_ko", {}).get(ko)
+    key = _state().get("label_ko", {}).get(ko)
     if not key:
         return ko
     return (term(key).get("labels") or {}).get(lang) or ko
@@ -263,7 +275,7 @@ def forbidden_translations(lang):
     """번역 결과에 나오면 안 되는 말 — 단위 오역 차단('개'가 anjing(犬)이 되던 사고)."""
     _ensure()
     out = {}
-    for k, t in _STATE["terms"].items():
+    for k, t in _state()["terms"].items():
         fb = (t.get("actions") or {}).get("forbid") or {}
         for w in fb.get((lang or "").lower(), []):
             out.setdefault(w.lower(), []).append(k)
@@ -289,7 +301,7 @@ def protected_terms(lang="id"):
     _ensure()
     lg = (lang or "id").lower()
     out = set(_PROTECTED_EXTRA)
-    for t in _STATE["terms"].values():
+    for t in _state()["terms"].values():
         if t.get("axis") in _PROTECTED_AXES:
             v = (t.get("labels") or {}).get(lg)
             if v and len(v) >= 3:
@@ -345,9 +357,9 @@ def axis_text_map(axis, lang):
 
 def stats():
     _ensure()
-    return {"terms": len(_STATE["terms"]), "surface_forms": len(_STATE["surface"]),
-            "axes": {a: len(v) for a, v in sorted(_STATE["axis"].items())},
-            "duplicates": _STATE.get("duplicates") or []}
+    return {"terms": len(_state()["terms"]), "surface_forms": len(_state()["surface"]),
+            "axes": {a: len(v) for a, v in sorted(_state()["axis"].items())},
+            "duplicates": _state().get("duplicates") or []}
 
 # ── 원재료 코드 정본 ────────────────────────────────────────────────────────
 # 코드 목록이 main(_ENUMS)·intake·schemas 세 곳에 흩어지면 한쪽만 늘어난다.

@@ -60,6 +60,13 @@ def app_db_file():
 
 
 @pytest.fixture
+def rule_only_intake(monkeypatch):
+    """Deterministic parser tests must not inherit another module's AI provider."""
+    from app import intake
+    monkeypatch.setattr(intake.ai_local, "provider", lambda: "none")
+
+
+@pytest.fixture
 def without_kma_catalogue(monkeypatch):
     """기존 미등재 성분 회귀는 공식 목록 부재 조건에서 assert를 그대로 보존한다.
 

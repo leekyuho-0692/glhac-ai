@@ -119,9 +119,10 @@ def test_whitelist_blocks_unrelated_paths(client, actors, path):
 def test_config_static_auth_personal_and_redirects(client, actors, monkeypatch):
     cfg = client.get("/pe/config").json()
     assert cfg.pop("timezone") == "Asia/Seoul"
-    assert cfg.pop("doc_types") == {lang: m._intake_doc_names(lang) for lang in ("ko", "en", "id")}
+    assert cfg.pop("doc_types") == {lang: {**m._intake_doc_names(lang),
+        "factory_registration": pe._dictionary()[lang]["production_facility_evidence"]} for lang in ("ko", "en", "id")}
     assert cfg == {"edition": "preassess", "org_name": "Halal Pre-Assessment", "logo_url": None,
-                   "default_lang": "ko", "reviewer_configured": True}
+                   "default_lang": "ko", "reviewer_configured": True, "upload_max_mb": 20}
     monkeypatch.setenv("GLHAC_PE_ORG_NAME", "Agency")
     monkeypatch.setenv("GLHAC_PE_DEFAULT_LANG", "id")
     assert client.get("/pe/config").json()["default_lang"] == "id"
@@ -129,6 +130,164 @@ def test_config_static_auth_personal_and_redirects(client, actors, monkeypatch):
         assert client.get(path, follow_redirects=False).headers["location"] == "/pre/"
     for path in ("/pre/", "/pre/app.js", "/pre/i18n.json", "/health", "/auth/me", "/notifications", "/me/profile"):
         assert client.get(path, headers=actors["applicant"]["headers"]).status_code == 200, path
+
+
+@pytest.mark.parametrize("value, expected", [(None, 20), ("1", 1), ("200", 200), ("201", 20), ("1024", 20),
+    ("", 20), (" ", 20), ("abc", 20), ("20.5", 20), ("1e2", 20), ("0", 20), ("-1", 20), ("1025", 20)])
+def test_upload_limit_setting_validation(monkeypatch, caplog, value, expected):
+    if value is None:
+        monkeypatch.delenv("GLHAC_UPLOAD_MAX_MB", raising=False)
+    else:
+        monkeypatch.setenv("GLHAC_UPLOAD_MAX_MB", value)
+    assert m.intake._upload_max_bytes() == expected * 1024 * 1024
+    invalid = value not in (None, "1", "200")
+    assert ("Invalid GLHAC_UPLOAD_MAX_MB" in caplog.text) is invalid
+    if invalid:
+        assert any(record.levelname == "WARNING" and "using 20MB" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize("value, expected", [(None, 20), ("200", 200)])
+def test_upload_limit_bootstrap_and_original_roundtrip(tmp_path, value, expected):
+    """A fresh process uses runtime edition limits throughout original storage."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+    env = {**os.environ, "GLHAC_DB_URL": "sqlite:///" + str(tmp_path / "upload.db"),
+           "GLHAC_EDITION": "preassess", "GLHAC_PE_REVIEWER": "admin", "GLHAC_RATE_LIMIT_PER_MIN": "0",
+           "GLHAC_AUTOPARSE": "0", "GLHAC_DOC_VERIFY": "0", "GLHAC_ENCRYPTION": "1"}
+    if value is None:
+        env.pop("GLHAC_UPLOAD_MAX_MB", None)
+    else:
+        env["GLHAC_UPLOAD_MAX_MB"] = value
+    result = subprocess.run([sys.executable, "-c", textwrap.dedent('''
+        import base64
+        import io
+        import sys
+        import zipfile
+        import fitz
+        import pytest
+        from fastapi.testclient import TestClient
+        from app import main as m, intake, models, schemas
+        from app.db import SessionLocal
+
+        mb = 1024 * 1024
+        expected = int(sys.argv[1])
+        assert intake.upload_max_bytes() == m._upload_limit() == expected * mb
+        assert m._PUBLIC_UPLOAD_MAX_BYTES == 20 * mb
+        assert m._PUBLIC_UPLOAD_BODY_MAX_BYTES == (20 * mb + 2) // 3 * 4 + 64 * 1024
+        # Only the AI result is stubbed; PDF/ZIP validation, storage and download are real.
+        intake.classify = lambda *a, **kw: {"doc_type": "other", "confidence": .9, "fields": {}}
+        with TestClient(m.app) as client:
+            assert client.get("/pe/config").json()["upload_max_mb"] == expected
+            with SessionLocal() as db:
+                db.add(models.Org(org_id="upload-limit-org", name="Upload limit"))
+                applicant = models.User(username="upload-limit-user", role="applicant", org_id="upload-limit-org",
+                                        password_hash=m.auth.hash_pw("test-pass-123"))
+                db.add(applicant); db.commit()
+                headers = {"Authorization": "Bearer " + m.auth.make_token(applicant)}
+                user = {"uid": applicant.user_id, "role": "applicant", "org_id": applicant.org_id}
+            response = client.post("/pe/cases", headers=headers, json={"company_name": "Upload limit"})
+            assert response.status_code == 200, response.text
+            cid = response.json()["case_id"]
+            with fitz.open() as pdf:
+                pdf.new_page().insert_text((50, 50), "Original evidence retained in full")
+                raw = pdf.tobytes()
+            raw = raw.ljust(expected * mb, b" ")
+            b64 = base64.b64encode(raw).decode()
+            response = client.post(f"/cases/{cid}/documents", headers=headers,
+                                   json={"filename": "large.pdf", "file_b64": b64})
+            assert response.status_code == 200, response.text
+            did = response.json()["document_id"]
+            with SessionLocal() as db:
+                assert db.get(models.DocumentAsset, did).content_b64 == b64
+            assert client.get(f"/documents/{did}/file", headers=headers).content == raw
+            parsed = intake._intake_document_result("large.pdf", raw, "", [],
+                     {"doc_type": "other", "fields": {"_ocr_error": "TIMEOUT"}})
+            assert parsed["content_b64"] == b64
+            del parsed
+            if expected == 200:
+                # A distinct original avoids the existing content-hash deduplication.
+                raw = raw[:25 * mb - 1] + bytes([10])
+                b64 = base64.b64encode(raw).decode()
+                archive = io.BytesIO()
+                with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as z:
+                    z.writestr("archived.pdf", raw)
+                response = client.post(f"/cases/{cid}/intake-zip-stream", headers=headers,
+                                       json={"zip_b64": base64.b64encode(archive.getvalue()).decode()})
+                assert response.status_code == 200 and '"type": "result"' in response.text, response.text
+                with SessionLocal() as db:
+                    stored = db.query(models.DocumentAsset).filter_by(case_id=cid, filename="archived.pdf").one()
+                    assert stored.content_b64 == b64
+                    archived_id = stored.document_id
+                assert client.get(f"/documents/{archived_id}/file", headers=headers).content == raw
+                archive.close()
+            del raw, b64, response
+            # Invoke the actual upload handlers to avoid extra HTTP copies of a 201MB payload.
+            oversized = base64.b64encode(b"x" * ((25 if expected == 20 else 201) * mb)).decode()
+            with SessionLocal() as db:
+                before = db.query(models.DocumentAsset).filter_by(case_id=cid).count()
+                with pytest.raises(m.HTTPException) as error:
+                    m.upload_case_document(cid, {"filename": "too-large.pdf", "file_b64": oversized}, user=user, db=db)
+                assert error.value.status_code == 413
+                assert error.value.detail == {"code": "UPLOAD_TOO_LARGE", "max_bytes": expected * mb}
+                for endpoint in (m.intake_zip_ep, m.intake_zip_stream_ep):
+                    with pytest.raises(m.HTTPException) as error:
+                        endpoint(cid, schemas.ZipIntakeReq(zip_b64=oversized), user=user, db=db)
+                    assert error.value.status_code == 413
+                    assert error.value.detail == {"code": "ZIP_TOO_LARGE", "max_bytes": expected * mb,
+                                                 "message": f"파일이 너무 큽니다 (최대 {expected}MB)"}
+                assert db.query(models.DocumentAsset).filter_by(case_id=cid).count() == before
+            del oversized
+            # The real max+1-byte boundary crosses JSON/ASGI and reaches decoded-size validation.
+            import os
+            # Exercise both shared ZIP handlers under the feature's size policy.
+            # The edition URL allowlist is tested separately; retain all other middleware.
+            from app.routers.preassess_edition import EditionMiddleware
+            original_call = EditionMiddleware.__call__
+            async def shared_upload_handlers(self, scope, receive, send):
+                return await self.app(scope, receive, send)
+            EditionMiddleware.__call__ = shared_upload_handlers
+            boundary = base64.b64encode(b"x" * (expected * mb + 1)).decode()
+            for endpoint, payload in (("documents", {"filename": "too-large.pdf", "file_b64": boundary}),
+                                      ("intake-zip", {"zip_b64": boundary}),
+                                      ("intake-zip-stream", {"zip_b64": boundary})):
+                response = client.post(f"/cases/{cid}/{endpoint}", headers=headers, json=payload)
+                assert response.status_code == 413, response.text
+                assert response.json()["detail"]["max_bytes"] == expected * mb
+            del boundary, payload, response
+            EditionMiddleware.__call__ = original_call
+            os.environ["GLHAC_EDITION"] = ""
+            response = client.post("/auth/ocr-extract", content=b"{}",
+                                   headers={"Content-Length": str(m._PUBLIC_UPLOAD_BODY_MAX_BYTES + 1)})
+            assert response.status_code == 413
+            assert response.json()["detail"]["max_bytes"] == m._PUBLIC_UPLOAD_BODY_MAX_BYTES
+            if expected == 200:
+                for endpoint, field in (("ocr-extract", "image_b64"), ("register", "biz_doc_b64")):
+                    for size in (20 * mb + 1, 21 * mb):
+                        body = {field: base64.b64encode(b"x" * size).decode(),
+                                "username": "public-limit-user", "password": "test-pass-123",
+                                "company_email": "limit@example.invalid", "email_consent": True}
+                        response = client.post("/auth/" + endpoint, json=body)
+                        assert response.status_code == 413, response.text
+                        if size == 20 * mb + 1:
+                            assert response.json()["detail"] == {"code": "UPLOAD_TOO_LARGE", "max_bytes": 20 * mb}
+                        else:
+                            import json
+                            payload = json.dumps(body).encode()
+                            response = client.post("/auth/" + endpoint,
+                                content=iter([payload[:1024], payload[1024:]]),
+                                headers={"Content-Type": "application/json", "Content-Length": "1"})
+                            assert response.status_code == 413, response.text
+                            os.environ["GLHAC_EDITION"] = "preassess"
+                            response = client.post("/auth/" + endpoint, json=body)
+                            assert response.status_code == 413, response.text
+                            os.environ["GLHAC_EDITION"] = ""
+                with SessionLocal() as db:
+                    assert not db.query(models.User).filter_by(username="public-limit-user").first()
+    '''), str(expected)], env=env, cwd=Path(__file__).resolve().parents[1],
+        capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.parametrize("invalid", ["", "missing-account", "consultant", "applicant"])
@@ -221,11 +380,11 @@ def test_submit_guards_then_idempotent_assignment_and_new_drafts(client, actors,
     assert submit(client, actors, cid).json()["detail"]["code"] == "NO_DOCUMENTS"
     did = documents(cid, pending=True)
     r = submit(client, actors, cid)
-    assert r.status_code == 409 and r.json()["detail"]["code"] == "ANALYSIS_IN_PROGRESS"
+    assert r.status_code == 200 and r.json()["submit_requested"]
     with SessionLocal() as db:
         db.get(models.DocumentAsset, did).confidence = .99; db.commit()
     monkeypatch.setattr(m, "_verify_inflight", {did})
-    assert submit(client, actors, cid).status_code == 409
+    assert submit(client, actors, cid).json()["submit_requested"]
     monkeypatch.setattr(m, "_verify_inflight", set())
     assert submit(client, actors, cid).json() == {"ok": True, "case_id": cid,
         "reviewer": actors["reviewer"]["username"], "draft_status": "draft"}
@@ -237,8 +396,8 @@ def test_submit_guards_then_idempotent_assignment_and_new_drafts(client, actors,
     assert [draft.pop("draft_sequence") for draft in drafts] == [1, 2]
     assert drafts[0] == drafts[1]
     assert set(drafts[0]["sections"]) == set(m.PREASSESS_SECTIONS)
-    assert drafts[0]["recommendation"] == "supplement"
-    assert drafts[0]["sections"]["documents"]["ok"] is False  # No business registration yet.
+    assert drafts[0]["recommendation"] == "ready"
+    assert drafts[0]["sections"]["documents"]["review_required"] is True  # Main-assessment guidance.
     with SessionLocal() as db:
         assert db.query(models.CaseAuditor).filter_by(case_id=cid).count() == 0
         notices = db.query(models.Notification).filter_by(case_id=cid, event_type="pe.draft").all()
@@ -263,11 +422,12 @@ def test_concurrent_submit_assigns_once(client, actors, monkeypatch, reviewer_ke
     monkeypatch.setenv("GLHAC_PE_REVIEWER", reviewer["username"])
     cid = create(client, actors); documents(cid)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda _: submit(client, actors, cid), range(2)))
+        responses = list(pool.map(lambda _: client.post(f"/pe/cases/{cid}/submit",
+            headers=actors['applicant']['headers'], json={'request_id': 'same-click'}), range(2)))
     assert all(r.status_code == 200 for r in responses), [r.text for r in responses]
     assert events(cid, "ops.auditor_assigned") == [{"auditor_id": reviewer["uid"],
                                                   "auditor_name": reviewer["username"]}]
-    assert len(events(cid, "pe.draft")) == 2
+    assert len(events(cid, "pe.draft")) == 1
 
 
 def test_private_drafts_lists_current_assignment_and_file_abac(client, actors):
@@ -279,15 +439,20 @@ def test_private_drafts_lists_current_assignment_and_file_abac(client, actors):
     assert d["status"] == "in_review" and d["result"] is None
     assert client.get(f"/pe/cases/{cid}", headers=actors["reviewer"]["headers"]).json()["draft"]
     assert cid in [c["case_id"] for c in client.get("/pe/cases", headers=actors["reviewer"]["headers"]).json()["items"]]
-    for who in ("other", "auditor", "consultant"):
+    for who in ("other", "consultant"):
         for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents", f"/documents/{did}/file", f"/pe/cases/{cid}/report.pdf"):
             assert client.get(path, headers=actors[who]["headers"]).status_code == 403, path
         assert client.post(f"/pe/cases/{cid}/finalize", headers=actors[who]["headers"], json=finalize_body()).status_code == 403
+    # 12-21 사용자 지시: 배정되지 않은 오디터도 사전심사를 보고 확정할 수 있다.
+    for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents"):
+        assert client.get(path, headers=actors["auditor"]["headers"]).status_code == 200, path
+    assert client.get(f"/pe/cases/{cid}", headers=actors["auditor"]["headers"]).json()["can_finalize"]
+    assert cid in [c["case_id"] for c in client.get("/pe/cases", headers=actors["auditor"]["headers"]).json()["items"]]
     with SessionLocal() as db:
         c = db.get(models.CaseApplication, cid)
         m.sm.record_event(db, c, c.status, c.status, "ops.auditor_assigned", "admin", actors["admin"]["uid"],
                           {"auditor_id": actors["auditor"]["uid"], "auditor_name": actors["auditor"]["username"]}); db.commit()
-    assert client.get(f"/cases/{cid}/documents", headers=actors["reviewer"]["headers"]).status_code == 403
+    assert client.get(f"/cases/{cid}/documents", headers=actors["reviewer"]["headers"]).status_code == 200
 
 
 def test_finalize_validation_and_supplement_resubmit(client, actors):
@@ -399,19 +564,28 @@ def test_suspect_candidates_are_retained_without_mutating_sources(client, actors
     draft = events(cid, "pe.draft")[0]
     candidates = draft["sections"]["materials"]["suspect_candidates"]
     assert any(c["value"] == "Korea" and c["label"] == "확인 필요" and c["suspect"] == "country" for c in candidates)
-    assert draft["recommendation"] == "supplement"
+    assert draft["recommendation"] == "ready"
     with SessionLocal() as db:
         assert before == {d.document_id: d.fields for d in db.query(models.DocumentAsset).filter_by(case_id=cid)}
 
 
-def test_co_assignment_does_not_grant_edition_access(client, actors):
+def test_every_auditor_has_edition_access(client, actors):
+    """12-21 사용자 지시: 배정·공동배정과 상관없이 오디터 모두가 사전심사를 보고 확인한다."""
     cid = create(client, actors); did = documents(cid); submit(client, actors, cid)
     with SessionLocal() as db:
         db.add(models.CaseAuditor(case_id=cid, user_id=actors["co"]["uid"], role="co")); db.commit()
-    assert client.get("/pe/cases", headers=actors["co"]["headers"]).json()["items"] == []
-    for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents", f"/documents/{did}/file", f"/pe/cases/{cid}/report.pdf"):
-        assert client.get(path, headers=actors["co"]["headers"]).status_code == 403
-    assert client.post(f"/pe/cases/{cid}/finalize", headers=actors["co"]["headers"], json=finalize_body()).status_code == 403
+    assert cid in [c["case_id"] for c in client.get("/pe/cases", headers=actors["co"]["headers"]).json()["items"]]
+    for path in (f"/pe/cases/{cid}", f"/cases/{cid}/documents"):
+        assert client.get(path, headers=actors["co"]["headers"]).status_code == 200, path
+    assert client.get(f"/pe/cases/{cid}", headers=actors["co"]["headers"]).json()["can_finalize"]
+    assert did
+
+
+def test_main_app_keeps_assignment_rule_for_auditors(client, actors, monkeypatch):
+    """사전심사판이 꺼진 본 앱에서는 배정되지 않은 오디터가 여전히 막힌다."""
+    cid = create(client, actors); documents(cid); submit(client, actors, cid)
+    monkeypatch.delenv("GLHAC_EDITION")
+    assert client.get(f"/cases/{cid}/documents", headers=actors["auditor"]["headers"]).status_code == 403
 
 
 def test_upload_endpoint_is_reused_and_finalize_rejects_stale_document(client, actors):
@@ -591,8 +765,10 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
         assert {row["name"] for row in registered if not row["certificate_linked"]} == {"Gelatin"}
         assert check["materials"]["needs_confirmation"] == []
         assert check["materials"]["reviewer_confirmation_count"] > 0
-        assert len(check["missing"]) == 4 and len(check["actions"]) == 5
-        assert [row["code"] for row in check["actions"]] == ["missing_document"] * 4 + ["material_evidence"]
+        assert check["facility_evidence"]["status"] == "alternative"
+        assert "factory_registration" not in {row["doc_type"] for row in check["missing"]}
+        assert len(check["missing"]) == 2 and len(check["actions"]) == 3
+        assert [row["code"] for row in check["actions"]] == ["missing_document"] * 2 + ["material_evidence"]
         assert check["actions"][-1]["text"] == pe._dictionary()[lang]["intake_action_certificates"].format(names="Gelatin")
         assert all("document_id" not in row for row in registered)
         assert_receipt_only(check)
@@ -600,12 +776,14 @@ def test_intake_demo_samples_fallback_receipt_and_ko_mail(
     assert {row["name"]: row.get("certificate_numbers", []) for row in section["materials"]} == expected
     suspects = section["suspect_candidates"]
     assert {"Germany", "ID00110012345", "PT Sugar Labs"} <= {row["value"] for row in suspects}
-    assert len({row["document_id"] for row in suspects if row["value"] == "Germany"}) >= 2
+    assert len({row["document_id"] for row in suspects if row["value"] == "Germany"}) == 1
+    assert any(row["status"] == "duplicate" for row in check["documents"])
     assert len(intake_mail) == 1
     mail = intake_mail[0]
-    assert "5. 다음 원재료의 공급사 할랄인증서를 올려 주세요: Gelatin" in mail["text"]
-    assert "6. " not in mail["text"]
-    actions_text = mail["text"].split("\n\n", 2)[1]
+    assert "3. 다음 원재료의 공급사 할랄인증서를 올려 주세요" in mail["text"]
+    assert "   - Gelatin |" in mail["text"] and "Gelatin" in mail["markup"]
+    assert "4. " not in mail["text"]
+    actions_text = mail["text"].split("[해야 할 일]", 1)[1].split("[제출 서류 현황]", 1)[0]
     assert all(value not in actions_text for value in ("Germany", "ID00110012345", "Gula Pasir", "원산지로 보임"))
     (tmp_path / "intake_mail_ko.txt").write_text(mail["subject"] + "\n\n" + mail["text"] + "\n", encoding="utf-8")
     with SessionLocal() as db:
@@ -842,6 +1020,105 @@ def test_company_autofill_keeps_legacy_rules_when_disabled(client, actors, regis
         assert db.get(models.Org, case.org_id).name == existing_name
 
 
+# Synthetic excerpts: the NTS notice precedes the title in PDF extraction order.
+KOREAN_REGISTRATION = """국세청 증명 원본 확인 안내
+발급번호 또는 바코드로 확인할 수 있습니다.
+Forgery detection is available through Hometax.
+민원사무처리규정 서식
+사업자등록증명
+Certificate of Business Registration
+상 호 (법 인 명): 주식회사질경이
+사업자 등록 번호: 264-81-15047
+대표자: 최원석
+개업연월일: 2010년 1월 1일
+사업장 소재지: 서울시 서초구 테스트로 10
+법인등록번호: 110111-1234567
+"""
+KOREAN_REGISTRATION_FIELDS = {"company_name": "주식회사질경이", "nib": "264-81-15047"}
+
+
+@pytest.mark.parametrize("title", ["사업자등록증명", "사업자등록증", "사 업 자 등 록 증"])
+def test_korean_registration_after_notice_is_confirmed_from_body(title, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    text = KOREAN_REGISTRATION.replace("사업자등록증명", title)
+    assert m.intake.refine_doctype_reason("", None, text)[0] == "nib_business_license"
+    assert m.intake.autofill_value_in_text("company_name", "주식회사질경이", text)
+    assert m.intake.autofill_value_in_text("nib", "264-81-15047", text)
+
+
+@pytest.fixture
+def late_registration(client, actors):
+    response = client.post("/auth/register", json={"username": "late-" + uuid.uuid4().hex[:12],
+        "password": "Late-test-123!", "company_email": "late@example.com", "email_consent": True})
+    assert response.status_code == 200, response.text
+    headers = {"Authorization": "Bearer " + response.json()["token"]}
+    response = client.post("/pe/cases", headers=headers, json={})
+    assert response.status_code == 200, response.text
+    cid = response.json()["case_id"]
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        assert case.company_name == db.get(models.Org, case.org_id).name == "My Company"
+        doc = models.DocumentAsset(case_id=cid, filename="사업자등록증.pdf", doc_type="nib_business_license",
+            text_full=KOREAN_REGISTRATION, confidence=.9, fields={})
+        db.add(doc); db.flush()
+        assert m._apply_owned_autofill(db, case, doc) == {"skipped": "no_nib"}
+        # Extraction completes after that first attempt; verification does not extract fields.
+        doc.fields = copy.deepcopy(KOREAN_REGISTRATION_FIELDS)
+        db.commit()
+        did = doc.document_id
+    yield cid, did, headers
+    with SessionLocal() as db:
+        db.get(models.CaseApplication, cid).nib = None
+        db.commit()
+
+
+@pytest.mark.parametrize("edition", [True, False])
+@pytest.mark.parametrize("verdict", ["ok", "warn", "fail"])
+def test_late_registration_is_applied_after_verification_only_in_edition(late_registration, monkeypatch, edition, verdict):
+    cid, did, _ = late_registration
+    if not edition:
+        monkeypatch.delenv("GLHAC_EDITION")
+    monkeypatch.setattr(m.intake, "verify_extraction", lambda *a: {
+        "verdict": verdict, "doc_type_ok": True, "field_issues": [], "summary": "Checked"})
+    with SessionLocal() as db:
+        case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+        m._verify_doc(db, doc, case)
+        expected = edition and verdict != "fail"
+        assert case.company_name == ("주식회사질경이" if expected else "My Company")
+        assert case.nib == ("264-81-15047" if expected else None)
+        assert db.get(models.Org, case.org_id).name == case.company_name
+        if expected:
+            before = copy.deepcopy(doc.fields["_autofill"])
+            m._verify_doc(db, doc, case)
+            assert doc.fields["_autofill"] == before
+
+
+@pytest.mark.parametrize("guard", [None, "real_name", "verify_fail", "verify_missing", "verify_unknown", "number_conflict"])
+def test_submit_recovers_registration_only_for_pending_company(client, late_registration, guard):
+    cid, did, headers = late_registration
+    with SessionLocal() as db:
+        case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+        if guard != "verify_missing":
+            doc.fields = {**doc.fields, "_verify": {"verdict": "unknown" if guard == "verify_unknown" else "ok"}}
+        if guard == "real_name":
+            case.company_name = "Existing Company"
+        elif guard == "verify_fail":
+            doc.fields = {**doc.fields, "_verify": {"verdict": "fail"}}
+        elif guard == "number_conflict":
+            case.nib = "123-45-67890"
+        db.commit()
+    for _ in range(2):
+        response = client.post(f"/pe/cases/{cid}/submit", headers=headers, json={})
+        assert response.status_code == 200, response.text
+        with SessionLocal() as db:
+            case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+            assert case.company_name == ("Existing Company" if guard == "real_name" else
+                                         "My Company" if guard else "주식회사질경이")
+            assert case.nib == ("123-45-67890" if guard == "number_conflict" else None if guard else "264-81-15047")
+            if guard == "number_conflict":
+                assert any(row["reason"] == "nib_conflict" for row in doc.fields["_autofill"]["conflicts"])
+
+
 def test_registration_fills_pending_case_but_preserves_real_org_name(client, actors, registration_extract):
     state, raw = registration_extract
     cid = create(client, actors)
@@ -932,6 +1209,11 @@ def test_first_real_name_connects_factory_rejects_other_company_and_allows_next_
         assert c.facility_ids == facility_ids and c.factory_address == "Jl. Pabrik Kami 1, Bogor"
         assert any(row["reason"] == "company_conflict" for row in
                    db.get(models.DocumentAsset, foreign).fields["_autofill"]["conflicts"])
+    # The accepted identity is inherited by a reassessment after staff finalizes
+    # this application; a second active application is no longer permitted.
+    assert client.post("/pe/cases", headers=actors["applicant"]["headers"], json={}).status_code == 409
+    assert submit(client, actors, cid).status_code == 200
+    assert client.post(f"/pe/cases/{cid}/finalize", headers=actors["reviewer"]["headers"], json=finalize_body()).status_code == 200
     response = client.post("/pe/cases", headers=actors["applicant"]["headers"], json={"company_name": ""})
     assert response.status_code == 200, response.text
     second_id = response.json()["case_id"]
@@ -951,7 +1233,8 @@ def test_submit_without_registration_is_allowed_and_marks_document_draft(client,
                 confidence=.99, text_full="Business registration", fields={})); db.commit()
     assert submit(client, actors, cid).status_code == 200
     draft = events(cid, "pe.draft")[-1]
-    assert draft["sections"]["documents"]["ok"] is with_registration
+    assert draft["sections"]["documents"]["ok"] is True
+    assert draft["sections"]["documents"]["review_required"] is not with_registration
     missing = [r for r in draft["sections"]["documents"]["grounds"] if r["code"] == "BUSINESS_REGISTRATION_MISSING"]
     assert bool(missing) is not with_registration
     if missing:
@@ -1135,7 +1418,8 @@ def test_empty_organization_cannot_list_or_access_cases(client, actors, empty_or
 def test_changed_documents_expose_resubmission_and_clear_after_submit(client, actors):
     cid = create(client, actors); did = documents(cid); submit(client, actors, cid)
     with SessionLocal() as db:
-        doc = db.get(models.DocumentAsset, did); doc.fields = {**doc.fields, "process_steps": ["Changed"]}; db.commit()
+        # Only an actual source upload/change triggers the applicant warning.
+        doc = db.get(models.DocumentAsset, did); doc.file_hash = "changed-source-bytes"; db.commit()
     for who in ("applicant", "reviewer"):
         detail = client.get(f"/pe/cases/{cid}", headers=actors[who]["headers"]).json()
         assert detail["status"] == "in_review" and detail["draft_outdated"] is True
@@ -1220,7 +1504,7 @@ def test_signup_ignores_large_attachment_only_in_edition(client, monkeypatch, ed
             assert len(docs) == 1 and len(base64.b64decode(docs[0].content_b64)) == 2 * 1024 * 1024
 
 
-def test_draft_groups_suspects_retains_blank_and_cleans_process_delimiters(client, actors):
+def test_draft_groups_suspects_excludes_blank_and_cleans_process_delimiters(client, actors):
     cid = create(client, actors); did = documents(cid)
     values = ["Germany", "Indonesia", "PT Bogasari", "Gelita AG", "ID00112345", "LPPOM-0012", "-", ""]
     with SessionLocal() as db:
@@ -1236,7 +1520,7 @@ def test_draft_groups_suspects_retains_blank_and_cleans_process_delimiters(clien
     assert submit(client, actors, cid).status_code == 200
     draft = events(cid, "pe.draft")[0]; section = draft["sections"]["materials"]
     suspects = {p["value"]: p["suspect"] for p in section["suspect_candidates"]}
-    assert suspects == dict(zip(values, ["country", "country", "company", "company", "certificate", "certificate", "empty", "empty"]))
+    assert suspects == dict(zip(values[:6], ["country", "country", "company", "company", "certificate", "certificate"]))
     assert not any(p["value"] in suspects for p in section["confirmation_needed"])
     assert ({p["value"] for p in section["confirmation_needed"]} |
             {p["name"] for p in section["materials"]}) >= {"Gelatin", "Gula Pasir"}
@@ -1417,7 +1701,7 @@ def test_invalid_timezone_falls_back_in_config_and_pdf(client, actors, monkeypat
 
 
 @pytest.mark.parametrize("lang", ["ko", "en", "id"])
-def test_draft_pdf_uses_empty_value_for_null_and_blank_suspects(client, actors, lang):
+def test_draft_pdf_excludes_null_and_blank_suspects(client, actors, lang):
     cid = create(client, actors); documents(cid)
     with SessionLocal() as db:
         db.add(models.DocumentAsset(case_id=cid, filename="blank.pdf", doc_type="material_list", confidence=.99,
@@ -1429,8 +1713,8 @@ def test_draft_pdf_uses_empty_value_for_null_and_blank_suspects(client, actors, 
     assert response.status_code == 200, response.text[:100]
     with fitz.open(stream=response.content, filetype="pdf") as pdf:
         text = "".join(page.get_text() for page in pdf)
-        assert text.count(pe._dictionary()[lang]["empty_value"]) == 2
-        assert "None" not in text and "- · " in text and "12345" in text
+        assert pe._dictionary()[lang]["empty_value"] not in text
+        assert "None" not in text and "- · " not in text and "12345" in text
 
 
 @pytest.mark.parametrize("scheme, scope", [("product", []), ("logistics", []), ("logistics", ["pendistribusian"])])
@@ -1450,14 +1734,225 @@ def test_request_document_choices_follow_case_scheme(client, actors, scheme, sco
         assert labels.count(pe._dictionary()[lang]["other"]) == 1
         assert all(key in pe._doc_labels(lang) for key in types)
     if scheme == "product":
-        assert required == m.intake.REQUIRED_DOCS
+        assert required == [key for key in m.intake.REQUIRED_DOCS if key != "sjph_manual"]
         assert not set(types) & {"logistics_scope", "warehouse_layout", "vehicle_list", "cleaning_sop"}
         assert {"material_list", "product_list", "halal_certificate"} <= set(types)
     else:
-        assert required == m.intake.logistics_required_docs(scope)
-        assert set(m.intake.logistics_required_docs(scope)) <= set(types)
+        assert required == [key for key in m.intake.logistics_required_docs(scope) if key != "sjph_manual"]
+        assert set(required) <= set(types)
         assert not set(types) & {"material_list", "product_list", "factory_registration"}
         if scope: assert "warehouse_layout" not in types
+
+
+@pytest.mark.parametrize("lang", ["ko", "en", "id"])
+def test_preassess_requires_factory_but_never_requests_sjph(client, actors, lang):
+    cid = create(client, actors); documents(cid)
+    detail = client.get(f"/pe/cases/{cid}?lang={lang}", headers=actors["applicant"]["headers"]).json()
+    assert "sjph_manual" not in detail["required_doc_types"]
+    assert "sjph_manual" not in detail["request_doc_types"]
+    assert "factory_registration" in detail["required_doc_types"]
+    with SessionLocal() as db:
+        check = pe._intake_check(db, db.get(models.CaseApplication, cid), lang)
+    assert "sjph_manual" not in {row["doc_type"] for row in check["missing"]}
+    assert "factory_registration" in {row["doc_type"] for row in check["missing"]}
+    assert "sjph_manual" not in {row.get("doc_type") for row in check["actions"]}
+    _, body, markup = pe._intake_mail(cid, check)
+    for content in (body, markup):
+        assert pe._doc_label("sjph_manual", lang) not in content
+        assert pe._doc_label("factory_registration", lang) in content
+
+
+def test_main_required_documents_and_empty_intake_keep_origin_contract(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+    # origin/main 1c99df6, product/reguler/Korea requirements and empty intake result.
+    expected = ["nib_business_license", "factory_registration", "product_list", "process_flow",
+                "material_list", "halal_certificate", "sjph_manual"]
+    assert m.intake.doc_requirements("reguler", "KR", False)["required"] == expected
+    result = m.intake.intake_zip(b"", files=[])
+    assert [row["doc_type"] for row in result["checklist"]] == expected
+    assert result["missing"] == [m.intake.DOC_KO[key] for key in expected]
+    assert result["complete"] is False
+    for lang, label in (("ko", "공장등록증"), ("en", "Factory registration"), ("id", "Registrasi pabrik")):
+        assert pe._doc_label("factory_registration", lang) == pe._dictionary()[lang]["production_facility_evidence"]
+        assert m._intake_doc_names(lang)["factory_registration"] == label
+
+
+@pytest.mark.parametrize("owner", ["matched", "alias", "other", "pending"])
+def test_form12_autofill_keeps_ownership_and_existing_values(client, actors, owner):
+    cid = create(client, actors)
+    text = ("(Form.1) Client Intake Form 고객 접수 양식\n"
+            "Client Organization / Company Name 고객 기관/회사 이름\nJILGYUNGYI CO., LTD.\n"
+            "Client Name 고객 이름\nCHOI WON SEOG\nEmail Address 메일 주소\nform@example.test\n"
+            "Office Phone 사무실 전화번호\n+82-2-1234-5678\nCell Phone 핸드폰 전화번호\n+82-10-1234-5678\n"
+            "Address 회사 주소\n10 Test Road, Seoul\nPerson In Charge (PIC) Name 담당자 이름\nPARK TEST\n"
+            "Contact Person (CP) Name 업무담당자 이름\nLEE TEST\nRegistration Type 등록유형\nCosmetic\n"
+            "Product Type 제품유형\nCosmetic\nTotal Employee 총 직원 수\n39\n"
+            "(Form.2) Facility Data Form 시설 데이터 양식\nManufacturer Name 제조업체 이름\n"
+            "JILGYUNGYI CO., LTD.\nManufacturer Address 제조업체 주소\n20 Factory Road\n")
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        case.company_name = {"matched": "JILGYUNGYI CO., LTD.", "alias": "주식회사질경이",
+                             "other": "Another Company", "pending": "My Company"}[owner]
+        if owner == "alias":
+            case.profile_ext = {"company_name_en": "JILGYUNGYI CO., LTD."}
+        db.get(models.Org, case.org_id).name = case.company_name
+        case.email = "manual@example.test"
+        # Mimic deterministic extraction; the integration must enforce ownership independently.
+        fields = {"company_name": "JILGYUNGYI CO., LTD.", "responsible_person": "CHOI WON SEOG",
+            "office_phone": "+82-2-1234-5678", "phone": "+82-10-1234-5678",
+            "email": "form@example.test", "address": "10 Test Road, Seoul", "pic_name": "PARK TEST",
+            "cp_name": "LEE TEST", "registration_type": "Cosmetic", "product_type": "Cosmetic",
+            "employee_count": "39", "factory_company_name": "JILGYUNGYI CO., LTD.", "factory_address": "20 Factory Road"}
+        doc = models.DocumentAsset(case_id=cid, filename="fORM 1 -2.docx", doc_type="application_form",
+            text_full=text, confidence=.99, fields=fields)
+        db.add(doc); db.commit()
+        m._apply_owned_autofill(db, case, doc); db.commit()
+        m._verify_doc(db, doc, case)
+        assert case.email == "manual@example.test"
+        if owner in ("matched", "alias"):
+            assert case.address == "10 Test Road, Seoul" and case.factory_address == "20 Factory Road"
+            assert case.responsible_person == "CHOI WON SEOG"
+            assert case.profile_ext["office_phone"] == "+82-2-1234-5678" and case.phone == "+82-10-1234-5678"
+            assert case.profile_ext["pic_name"] == "PARK TEST" and case.profile_ext["cp_name"] == "LEE TEST"
+            assert case.profile_ext["registration_type"] == case.profile_ext["product_type"] == "Cosmetic"
+            assert case.profile_ext["total_employee"] == "39"
+            assert any(row["field"] == "email" and row["reason"] == "value_conflict"
+                       for row in doc.fields["_autofill"]["conflicts"])
+        else:
+            assert case.address is None and case.factory_address is None
+            assert not (case.profile_ext or {}).get("pic_name")
+            assert doc.fields["_autofill"]["conflicts"]
+
+
+def test_form12_foreign_factory_stays_pending(client, actors):
+    cid = create(client, actors)
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        case.company_name = "Applicant Co"
+        text = ("(Form.1) Client Intake Form\nClient Organization / Company Name\nApplicant Co\n"
+                "Address\nApplicant Road\n(Form.2) Facility Data Form\nManufacturer Name\nForeign Co\n"
+                "Manufacturer Address\nForeign Road\n")
+        fields = m.intake.classify("form.docx", text)["fields"]
+        doc = models.DocumentAsset(case_id=cid, filename="form.docx", doc_type="application_form",
+                                   text_full=text, fields=fields, confidence=.99)
+        db.add(doc); db.commit()
+        m._apply_owned_autofill(db, case, doc); db.commit()
+        assert case.address == "Applicant Road" and case.factory_address is None
+        assert any(row["field"] == "factory_address" and row["reason"] == "company_conflict"
+                   for row in doc.fields["_autofill"]["conflicts"])
+
+
+@pytest.mark.parametrize("lang", ["ko", "en", "id"])
+def test_unknown_files_and_photos_need_staff_review_not_reupload(client, actors, lang):
+    cid = create(client, actors)
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        docs = [models.DocumentAsset(case_id=cid, filename=name, doc_type=kind, text_full=text,
+            confidence=confidence, fields={}) for name, kind, text, confidence in [
+                ("unclassified.pdf", "other", "Readable unknown", .2),
+                ("JilGyungYi Pro.jpg", "product_photo", "Product", .3),
+                ("empty.pdf", "other", "", 0)]]
+        db.add_all(docs); db.commit()
+        check = pe._intake_check(db, case, lang)
+        actions = {row.get("document_id") for row in check["actions"]}
+        assert docs[0].document_id not in actions and docs[1].document_id not in actions
+        assert docs[2].document_id in actions
+        assert {row["filename"]: row["status"] for row in check["documents"]} == {
+            "unclassified.pdf": "unrecognized", "JilGyungYi Pro.jpg": "attached", "empty.pdf": "unreadable"}
+        assert check["documents"][1]["status_label"] == pe._dictionary()[lang]["intake_doc_photo_review"]
+        draft = pe._build_draft(db, case, docs)
+        assert any(row.get("document_id") == docs[0].document_id and row["code"] == "UNRECOGNIZED_DOCUMENT"
+                   for row in draft["sections"]["documents"]["grounds"])
+        _, body, markup = pe._intake_mail(cid, check)
+        request_lines = "\n".join(line for line in body.splitlines() if line[:1].isdigit())
+        assert "unclassified.pdf" not in request_lines and "JilGyungYi Pro.jpg" not in request_lines
+        assert "empty.pdf" in request_lines
+        assert pe._dictionary()[lang]["intake_mail_staff"] in markup
+
+
+@pytest.mark.parametrize("photo_first", [False, True])
+def test_product_photo_links_by_filename_in_either_upload_order(client, actors, photo_first):
+    cid = create(client, actors)
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        photo = models.DocumentAsset(case_id=cid, filename="JilGyungYi Pro.jpg", doc_type="product_photo",
+            text_full="역X3", fields={}, confidence=.3)
+        db.add(photo); db.commit()
+        if photo_first:
+            m._apply_agg_to_case(db, case, {"products": [], "materials": [], "pending": []}, documents=[photo])
+            assert photo.product_id is None
+        catalog = models.DocumentAsset(case_id=cid, filename="products.txt", doc_type="product_list", confidence=.99,
+            text_full="Product list\nJilGyungYi Pro", fields={"product_names": ["JilGyungYi Pro"],
+                                                             "_sources": {"product_names": "structural"}})
+        db.add(catalog); db.commit()
+        m._apply_agg_to_case(db, case, {"products": ["JilGyungYi Pro"], "materials": [], "pending": []}, documents=[catalog])
+        if not photo_first:
+            m._apply_agg_to_case(db, case, {"products": [], "materials": [], "pending": []}, documents=[photo])
+        db.commit()
+        product = db.query(models.Product).filter_by(case_id=cid).one()
+        assert photo.product_id == product.product_id
+
+
+@pytest.mark.parametrize("text", ["", "역X3 70091X 2262"])
+def test_sparse_photo_upload_and_reprocess_uses_photo_status(client, actors, monkeypatch, text):
+    from PIL import Image
+    buf = BytesIO(); Image.new("RGB", (16, 16), "white").save(buf, format="JPEG")
+    cid = create(client, actors)
+    monkeypatch.setattr(m.intake, "parse_file", lambda *a, **k: m.intake._ParsedText(text, {}))
+    def no_llm(*a, **k):
+        raise AssertionError("A sparse photograph must not call the text LLM")
+    monkeypatch.setattr(m.intake.ai_local, "llm_json", no_llm)
+    response = client.post(f"/cases/{cid}/documents", headers=actors["applicant"]["headers"],
+        json={"filename": "JilGyungYi Pro.jpg", "file_b64": base64.b64encode(buf.getvalue()).decode()})
+    assert response.status_code == 200, response.text
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        doc = db.query(models.DocumentAsset).filter_by(case_id=cid).one()
+        result = m._reprocess_doc(db, doc, case)
+        if text:
+            assert result["doc_type"] == "product_photo" and result["confidence"] == .3
+            assert not result["fields"].get("_empty")
+            assert pe._document_data(doc, "ko")["status"] == "attached"
+            before = copy.deepcopy(doc.fields)
+            m._verify_doc(db, doc, case)
+            assert doc.fields == before
+        else:
+            assert result["confidence"] == 0 and result["fields"]["_empty"]
+            assert pe._document_data(doc, "ko")["status"] == "unreadable"
+
+
+def test_photo_linking_preserves_manual_links_and_leaves_ambiguous_names(client, actors):
+    cid = create(client, actors)
+    other_cid = create(client, actors, "other")
+    with SessionLocal() as db:
+        case = db.get(models.CaseApplication, cid)
+        products = [models.Product(case_id=cid, name=name) for name in ("Product A", "Product B")]
+        foreign = models.Product(case_id=other_cid, name="Foreign Product")
+        db.add_all([*products, foreign]); db.flush()
+        case.profile_ext = {"product_aliases": {p.product_id: ["Shared Alias"] for p in products}}
+        photos = [models.DocumentAsset(case_id=cid, filename=name, doc_type="product_photo", confidence=.3)
+                  for name in ("Shared Alias.jpg", "Foreign Product.jpg", "Product A.jpg")]
+        photos[-1].product_id = products[-1].product_id
+        db.add_all(photos); db.commit()
+        m._apply_agg_to_case(db, case, {"products": [], "materials": [], "pending": []}, documents=photos)
+        db.commit()
+        assert [p.product_id for p in photos] == [None, None, products[-1].product_id]
+
+
+def test_late_registration_does_not_apply_a_stale_verification(late_registration, monkeypatch):
+    cid, did, _ = late_registration
+    def changed_while_verifying(*args):
+        with SessionLocal() as other:
+            doc = other.get(models.DocumentAsset, did)
+            doc.fields = {"company_name": "Changed by reviewer"}
+            other.commit()
+        return {"verdict": "ok", "doc_type_ok": True, "field_issues": [], "summary": "Old input"}
+    monkeypatch.setattr(m.intake, "verify_extraction", changed_while_verifying)
+    with SessionLocal() as db:
+        case, doc = db.get(models.CaseApplication, cid), db.get(models.DocumentAsset, did)
+        m._verify_doc(db, doc, case)
+        assert case.company_name == "My Company" and case.nib is None
+        assert doc.fields == {"company_name": "Changed by reviewer"}
 
 
 @pytest.mark.parametrize("header, delimiter", [
@@ -1556,7 +2051,7 @@ def test_xlsx_same_row_certificate_survives_upload_parse_and_draft(client, actor
         m._reprocess_doc(db, doc, db.get(models.CaseApplication, cid), keep_doc_type=True)
         db.refresh(doc)
         assert doc.fields["_material_cert_mentions"] == [{"name": "Perisa Vanila", "value": "LPPOM-0012"}]
-        assert m.intake._material_certificate_mentions(doc.text_full) == []
+        assert m.intake._material_certificate_mentions(doc.text_full) == doc.fields["_material_cert_mentions"]
         before = copy.deepcopy(doc.fields)
         material = db.query(models.Material).filter_by(case_id=cid, name="Perisa Vanila").one()
         material_before = (material.cert, material.screen_result, material.screen_status, material.evidence_provided)
@@ -1674,7 +2169,7 @@ def test_intake_ok_notice_is_receipt_only_and_uses_signup_email(client, actors, 
     def no_llm(*args, **kwargs):
         raise AssertionError("Receipt checks must not call an LLM")
     monkeypatch.setattr(m.intake.ai_local, "llm_json", no_llm)
-    # An adverse PRIVATE recommendation must not influence the receipt result or email.
+    # A stored main-assessment BLOCK neither restricts Water nor leaks into the receipt.
     with SessionLocal() as db:
         material = db.query(models.Material).filter_by(case_id=cid).one()
         material.screen_result = "BLOCK"; material.screen_status = "PRIVATE_HALAL_CONCLUSION"
@@ -1694,12 +2189,14 @@ def test_intake_ok_notice_is_receipt_only_and_uses_signup_email(client, actors, 
     assert "factory_reg_no" in {row["field"] for row in check["company"]["empty"]}
     assert len(intake_mail) == 1
     mail = intake_mail[0]; tr = pe._dictionary()[lang]
-    assert mail["to"] == "joined@example.test" and mail["markup"] is None and mail["subject_prefix"] == ""
+    assert mail["to"] == "joined@example.test" and mail["markup"].startswith("<!doctype html>") and mail["subject_prefix"] == ""
     assert mail["subject"] == tr["intake_mail_subject"].format(agency="접수기관", case_id=cid)
     assert tr["intake_received"] in mail["text"] and "Water" in mail["text"] and "ID00123456" in mail["text"]
     assert "http" not in mail["text"]
-    for internal in ("PRIVATE_HALAL_CONCLUSION", "BLOCK", "reject", "recommendation", "할랄 판정", "AI 초안"):
-        assert internal not in mail["text"]
+    for body in (mail["text"], mail["markup"]):
+        assert tr["intake_mail_disclaimer"] in body
+        for internal in ("PRIVATE_HALAL_CONCLUSION", "BLOCK", "reject", "recommendation", "할랄 판정", "AI 초안"):
+            assert internal not in body.replace(tr["intake_mail_disclaimer"], "")
     data = public_intake(client, actors, cid, lang)
     assert "draft" not in data and data["result"] is None
     assert_receipt_only(data["intake_check"])
@@ -1708,7 +2205,7 @@ def test_intake_ok_notice_is_receipt_only_and_uses_signup_email(client, actors, 
     record = events(cid, "pe.intake_notice")[-1]
     assert record["to"] == "joined@example.test" and record["lang"] == lang
     assert len(record["content_hash"]) == 64 and record["ok"] is True
-    assert events(cid, "pe.draft")[0]["recommendation"] == "reject"
+    assert events(cid, "pe.draft")[0]["recommendation"] == "ready"
     with SessionLocal() as db:
         assert before == {d.document_id: d.fields for d in pe._documents(db, cid)}
 
@@ -1746,14 +2243,19 @@ def test_intake_supplement_notice_lists_missing_unreadable_and_suspect_items(cli
     assert any(row["value"] == "Korea" for row in events(cid, "pe.draft")[-1]["sections"]["materials"]["suspect_candidates"])
     mail = intake_mail[0]["text"]
     assert "Korea" not in mail and tr["intake_reason_country"] not in mail
-    assert tr["intake_reason_certificate_missing"] in mail
+    # Low-risk Water has no evidence request; do not imply a missing certificate.
+    assert tr["intake_mail_staff"] in mail and tr["material_evidence_none"] not in mail
+    assert tr["intake_reason_certificate_missing"] not in mail
+    assert not any(a["code"] == "material_evidence" for a in check["actions"])
     assert tr["intake_resubmit"] in mail and "https://example.test/pre/" in mail
     assert pe._doc_labels(lang)["nib_business_license"] in mail
     assert "<script>alert(1)</script>.pdf" in mail  # Literal plain text, never markup.
     for i, action in enumerate(check["actions"], 1):
         assert f"{i}. {action['text']}" in mail
-    for internal in ("PRIVATE_ERROR_DETAIL", "screen_result", "recommendation", "할랄 판정", "AI 초안"):
-        assert internal not in mail
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;.pdf" in intake_mail[0]["markup"]
+    for body in (mail, intake_mail[0]["markup"]):
+        for internal in ("PRIVATE_ERROR_DETAIL", "screen_result", "recommendation", "할랄 판정", "AI 초안"):
+            assert internal not in body.replace(tr["intake_mail_disclaimer"], "")
     assert data["intake_notice"]["action_count"] == len(check["actions"])
     assert_receipt_only(check)
     with SessionLocal() as db:
@@ -1780,6 +2282,48 @@ def test_intake_notice_deduplicates_sent_content_and_resends_changed_content(cli
     assert len(intake_mail) == 2 and changed["content_hash"] != initial["content_hash"]
     assert changed["action_count"] == initial["action_count"] - 1
     assert "nib_business_license" not in {row["doc_type"] for row in public_intake(client, actors, cid)["intake_check"]["missing"]}
+
+
+def test_intake_html_only_change_is_hashed_and_identical_next_day_is_deduplicated(client, actors, intake_mail, monkeypatch):
+    cid = create(client, actors); documents(cid)
+    clock = fixed_notice_clock(monkeypatch, cid)
+    assert submit(client, actors, cid).status_code == 200
+    first = events(cid, "pe.intake_notice")[-1]
+    render = pe.preassess_mail.render_html
+    monkeypatch.setattr(pe.preassess_mail, "render_html", lambda view: render(view).replace("border-radius:4px", "border-radius:5px"))
+    assert submit(client, actors, cid).status_code == 200
+    second = events(cid, "pe.intake_notice")[-1]
+    assert len(intake_mail) == 2
+    assert intake_mail[0]["text"] == intake_mail[1]["text"]
+    assert intake_mail[0]["markup"] != intake_mail[1]["markup"]
+    assert first["content_hash"] != second["content_hash"]
+    mail = intake_mail[1]
+    assert second["content_hash"] == pe._intake_mail_hash(mail["to"], "ko", mail["subject"], mail["text"], mail["markup"])
+    clock.advance(86400)
+    assert submit(client, actors, cid).status_code == 200
+    latest = events(cid, "pe.intake_notice")[-1]
+    assert len(intake_mail) == 2 and latest["deduplicated"] is True
+    assert latest["content_hash"] == second["content_hash"] and latest["checked_at"] == second["checked_at"]
+
+
+def test_intake_retry_preserves_timestamp_and_both_bodies(client, actors, intake_mail, monkeypatch):
+    cid = create(client, actors); documents(cid)
+    clock = fixed_notice_clock(monkeypatch, cid)
+    attempts = []
+    def send(recipient, subject, text, markup, **kwargs):
+        attempts.append((recipient, subject, text, markup))
+        if len(attempts) == 1:
+            raise OSError("synthetic failure")
+    monkeypatch.setattr(pe.mail_delivery, "send", send)
+    assert submit(client, actors, cid).status_code == 200
+    failed = events(cid, "pe.intake_notice")[-1]
+    assert failed["status"] == "failed"
+    clock.advance(86400)
+    assert client.post(f"/pe/cases/{cid}/intake-notice/resend", headers=actors["reviewer"]["headers"]).status_code == 200
+    sent = events(cid, "pe.intake_notice")[-1]
+    assert sent["status"] == "sent" and sent["attempts"] == 1  # Manual resend starts a new attempt budget.
+    assert len(attempts) == 2 and attempts[0] == attempts[1] and "<table" in attempts[1][3]
+    assert sent["content_hash"] == failed["content_hash"] and sent["checked_at"] == failed["checked_at"]
 
 
 @pytest.mark.parametrize("failure", ["no_smtp", "no_email", "exception"])
@@ -1817,15 +2361,15 @@ def test_intake_notice_pending_concurrent_submits_deliver_latest_once(client, ac
     tasks = []
     monkeypatch.setattr(pe.BackgroundTasks, "add_task", lambda self, fn, *a, **kw: tasks.append((fn, a, kw)))
     with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda _: submit(client, actors, cid), range(2)))
+        responses = list(pool.map(lambda _: client.post(f"/pe/cases/{cid}/submit",
+            headers=actors["applicant"]["headers"], json={"request_id": "same-browser-click"}), range(2)))
     assert all(r.status_code == 200 for r in responses)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(lambda task: task[0](*task[1], **task[2]), tasks))
     assert len(intake_mail) == 1
     with SessionLocal() as db:
         drafts = pe._drafts(db, cid)
-        assert len(drafts) == 2
-        assert pe._intake_notice_data(db, cid, drafts[0]) is None
+        assert len(drafts) == 1
         assert pe._intake_notice_data(db, cid, drafts[-1])["status"] == "sent"
 
 
@@ -1967,7 +2511,12 @@ def test_reading_status_matches_detail_intake_and_mail_for_all_formats(client, a
         assert row["status"] == checked[filename]["status"] == status
         assert row["status_label"] == checked[filename]["status_label"] == pe._dictionary()[lang]["intake_doc_" + status]
         assert row["recognized"] is (status == "recognized") and not row["analysis_pending"]
-        assert f"{filename} · {row['label']} · {row['status_label']}" in intake_mail[0]["text"]
+        mail_status = pe._dictionary()[lang]["intake_mail_" + (status if status in ("recognized", "unreadable") else "staff")]
+        if filename in [d["filename"] for d in check["documents"][:pe.preassess_mail.ROW_LIMIT]]:
+            assert f"{filename} | {row['label']} | {mail_status}" in intake_mail[0]["text"]
+        else:
+            assert pe._dictionary()[lang]["intake_mail_more"].format(
+                count=len(check["documents"]) - pe.preassess_mail.ROW_LIMIT) in intake_mail[0]["text"]
         actions = [a for a in check["actions"] if a.get("document_id") == row["document_id"]]
         if status in ("recognized", "attached"):
             assert actions == []
@@ -2014,7 +2563,9 @@ def test_legacy_notification_worker_and_problem_queue_are_disabled_only_in_editi
                                               param_key="ethanol_pct", value=1.0, verdict="fail"))
         db.commit()
         measurements = db.query(models.MaterialMeasurement).filter_by(case_id=cid).all()
-        assert reason in {r["code"] for r in m._problem_document_reasons(doc, measurements)}
+        expected_reason = "QUANT_REVIEW" if reason == "QUANT_FAIL" else "VERIFY_WARN" if reason == "CERT_EXPIRED" else reason
+        assert expected_reason in {r["code"] for r in m._problem_document_reasons(doc, measurements)}
+        assert "CERT_EXPIRED" not in {r["code"] for r in m._problem_document_reasons(doc, measurements)}
     starts = []
     class Thread:
         def __init__(self, *, target, daemon): self.target = target
@@ -2032,6 +2583,8 @@ def test_legacy_notification_worker_and_problem_queue_are_disabled_only_in_editi
         notices = db.query(models.Notification).filter_by(case_id=cid, event_type="problem.documents", role="applicant").all()
         if edition_on:
             assert queued == 0 and notices == []
+        elif reason == "CERT_EXPIRED":
+            assert notices == []  # A missing identifier remains a staff warning; expiry is not an applicant action.
         else:
             assert queued >= 1 and len(notices) == 1 and "email" in notices[0].channels
 
@@ -2066,9 +2619,10 @@ def test_intake_notice_language_fallback_without_body(client, actors, intake_mai
 
 def test_intake_notice_other_company_cannot_read_or_submit(client, actors, intake_mail):
     cid = create(client, actors); documents(cid); submit(client, actors, cid)
-    for who in ("other", "auditor", "consultant"):
+    for who in ("other", "consultant"):
         assert client.get(f"/pe/cases/{cid}?lang=ko", headers=actors[who]["headers"]).status_code == 403
         assert client.post(f"/pe/cases/{cid}/submit", headers=actors[who]["headers"], json={}).status_code == 403
+    assert client.post(f"/pe/cases/{cid}/submit", headers=actors["auditor"]["headers"], json={}).status_code == 403
     assert public_intake(client, actors, cid, who="reviewer")["intake_notice"]["status"] == "sent"
     assert len(intake_mail) == 1
 
@@ -2086,7 +2640,7 @@ def test_intake_upload_does_not_send_and_disabled_mode_preserves_legacy(client, 
     assert not intake_mail and not events(cid, "pe.intake_notice")
 
 
-def test_intake_mail_wire_is_plain_text_and_existing_mail_defaults_are_unchanged(monkeypatch):
+def test_optional_plain_text_delivery_and_existing_mail_defaults_are_unchanged(monkeypatch):
     from app import mail_delivery
     captured = []
     class SMTP:
@@ -2130,10 +2684,10 @@ def test_intake_check_retains_all_suspect_candidates_and_uses_existing_certifica
         row = check["materials"]["registered"][0]
         assert row["certificate_linked"] and row["certificate_numbers"] == ["ID0012345"]
         assert check["materials"]["needs_confirmation"] == []
-        assert check["materials"]["reviewer_confirmation_count"] == 7
+        assert check["materials"]["reviewer_confirmation_count"] == 6
         assert all(action["code"] == "missing_document" for action in check["actions"])
         draft = pe._build_draft(db, c, pe._documents(db, cid))
-        assert set(values + ["Column value"]) <= {row["value"] for row in draft["sections"]["materials"]["suspect_candidates"]}
+        assert set(values[:5] + ["Column value"]) == {row["value"] for row in draft["sections"]["materials"]["suspect_candidates"]}
         assert candidates.fields["_material_pending"][-2]["value"] is None
         assert_receipt_only(check)
 
@@ -2202,7 +2756,7 @@ def test_manual_resend_checks_assignment_active_lease_and_dedup(client, actors, 
     cid = create(client, actors); complete_intake(cid)
     claim = abandon_intake_notice(client, actors, cid, monkeypatch)
     url = f"/pe/cases/{cid}/intake-notice/resend"
-    allowed = who in ("reviewer", "admin")
+    allowed = who in ("reviewer", "admin", "auditor", "co")  # 12-21: 오디터 모두
     assert client.post(url, headers=actors[who]["headers"]).status_code == (409 if allowed else 403)
     assert not intake_mail  # Even an authorized resend cannot steal an active lease.
     expire_notice_clock(monkeypatch, claim)
@@ -2221,6 +2775,9 @@ def test_manual_resend_checks_assignment_active_lease_and_dedup(client, actors, 
 def test_notice_result_commit_retries_without_resending_mail(client, actors, intake_mail, monkeypatch, failures):
     from types import SimpleNamespace
     from sqlalchemy.exc import OperationalError
+    # This fault injection targets the intake completion commit only. Reviewer
+    # journal commits are covered independently in test_preassess_workspace.
+    monkeypatch.setattr(pe.preassess_reviewer_mail, "deliver_pending", lambda cid: None)
     cid = create(client, actors); documents(cid)
     sleeps, commits = [], []
     monkeypatch.setattr(pe, "time", SimpleNamespace(sleep=sleeps.append))
@@ -2382,7 +2939,8 @@ def test_real_attachment_upload_is_stable_before_submit_only_in_edition(client, 
     issues = [r for r in draft["grounds"] if r.get("document_id") == did]
     assert [r["code"] for r in issues] == (["UNSUPPORTED_FORMAT"] if status == "unsupported" else [])
     for section in ("documents", "process"):
-        assert draft["sections"][section]["verdict"] == ("supplement" if status == "unsupported" else "ready")
+        assert draft["sections"][section]["verdict"] == "ready"
+        assert draft["sections"][section]["review_required"] is (status == "unsupported")
     with SessionLocal() as db:
         m._verify_doc(db, db.get(models.DocumentAsset, did), db.get(models.CaseApplication, cid))
         db.commit()
@@ -2433,7 +2991,8 @@ def test_zip_attachments_do_not_change_submitted_revision_in_verify_worker(clien
     data = public_intake(client, actors, cid, who="reviewer")
     assert not data["draft_outdated"]
     for section in ("documents", "process"):
-        assert data["draft"]["sections"][section]["verdict"] == ("ready" if ext == "mp4" else "supplement")
+        assert data["draft"]["sections"][section]["verdict"] == "ready"
+        assert data["draft"]["sections"][section]["review_required"] is (ext != "mp4")
 
 
 @pytest.mark.parametrize("agency", ["", "   \n\t", "  기관  "])
@@ -2641,7 +3200,11 @@ def test_reaper_limits_batch_to_twenty_and_excludes_old_drafts_without_json_sql(
     clock.advance(8 * 86400)
     recent = []
     for _ in range(21):
-        current = create(client, actors); documents(current)
+        # Legacy history can contain several active cases in the same org.
+        # Seed those rows through the shared factory, outside the edition guard.
+        with SessionLocal() as db:
+            current = m.create_case(m.schemas.CaseCreate(company_name="PE Co <script>"), actors["applicant"], db)["case_id"]
+        documents(current)
         assert submit(client, actors, current).status_code == 200
         recent.append(current)
     clock.advance(30)

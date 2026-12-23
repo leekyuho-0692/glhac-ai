@@ -193,7 +193,10 @@ def test_d02_bilingual_subcolumns_upload_keeps_one_name_per_material(http, case_
     assert not any(pending.get(name, {}).get("suspect") == "non_name_column"
                    for name in ("Lard", "Gelatin"))
     if kind == "xlsx":
-        assert not {"Lard", "Gelatin"} & pending.keys()
+        # Raw bilingual cells remain screening input, without becoming extra composition rows.
+        assert pending["Lard"]["reason"] == "source_risk"
+        assert all(pending[name]["reason"] == "source_risk"
+                   for name in ("Lard", "Gelatin") if name in pending)
     if sequence != "1":
         assert not expected & materials
         assert all(pending[name]["reason"] == "incomplete_table" for name in expected)
@@ -217,6 +220,7 @@ def test_d02_numbered_name_cells_demote_suspects_even_when_screened_safe(http, c
 
 
 def test_d02_origin_main_candidate_set_and_confirmation_are_preserved(http, case_id, monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
     names = ["Water", "소금", "Korea", "PT. Catalyst", "식물성", "원재료명", "임의 후보",
              "혼합간장((주)샘표식품)"]
     rows = [["원재료명", "공급사", "원산지"], ["Water", "Acme Foods", "Korea"],
@@ -228,6 +232,13 @@ def test_d02_origin_main_candidate_set_and_confirmation_are_preserved(http, case
     original = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == "aggregate_fields")
     namespace = dict(vars(intake))  # Unchanged dependencies; execute the actual origin/main aggregator.
+    # The merged module exposes this vocabulary dynamically; use the original
+    # assignment together with the original function in this isolated namespace.
+    applicant_docs = next(node for node in ast.parse(source).body
+                          if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == "_APPLICANT_DOCS"
+                                  for target in node.targets))
+    exec(compile(ast.Module(body=[applicant_docs], type_ignores=[]), "origin/main:app/intake.py", "exec"), namespace)
     exec(compile(ast.Module(body=[original], type_ignores=[]), "origin/main:app/intake.py", "exec"), namespace)
     with SessionLocal() as db:
         doc = db.query(models.DocumentAsset).filter_by(case_id=case_id).one()

@@ -222,144 +222,279 @@ def _subject_mentioned(doc, subject):
 
 
 def check_document(evidence_code, doc, content_check="strict", subject=None):
-    doc = doc or {}
-    code = resolve_code(evidence_code)
-    evidence = (_load().get("evidence") or {})
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        doc = doc or {}
+        code = resolve_code(evidence_code)
+        evidence = (_load().get("evidence") or {})
 
-    if not code or code not in evidence:
-        return {
-            "verdict": "NOT_SATISFIED",
-            "grade": None,
-            "reason": "매핑표에 없는 증빙코드",
-            "matched_keywords": [],
-            "missing_fields": [],
-            "tier": None,
-        }
-
-    entry = evidence[code] or {}
-
-    if entry.get("is_action_not_evidence"):
-        return {
-            "verdict": "NOT_APPLICABLE",
-            "grade": None,
-            "reason": "증빙이 아니라 조치 항목 — 충족 판정 대상이 아니다",
-            "matched_keywords": [],
-            "missing_fields": [],
-            "tier": None,
-        }
-
-    cdt = canonical_doc_type(doc.get("doc_type"))
-    tier = None
-    for t in _TIERS:
-        tiers = {canonical_doc_type(x) for x in (entry.get(t) or [])}
-        if cdt and cdt in tiers:
-            tier = t
-            break
-
-    if tier is None:
-        return {
-            "verdict": "NOT_SATISFIED",
-            "grade": None,
-            "reason": "문서유형 %r 이(가) 증빙코드 %s 의 어느 tier에도 해당하지 않음" % (doc.get("doc_type"), code),
-            "matched_keywords": [],
-            "missing_fields": [],
-            "tier": None,
-        }
-
-    if entry.get("subject_scope") == "material" and subject is not None:
-        mentioned, mention_reason = _subject_mentioned(doc, subject)
-        if not mentioned:
+        if not code or code not in evidence:
             return {
-                "verdict": "NOT_SCOPED",
+                "verdict": "NOT_SATISFIED",
                 "grade": None,
-                "reason": "문서유형 %s (tier=%s) — %s" % (cdt, tier, mention_reason),
+                "reason": "매핑표에 없는 증빙코드",
                 "matched_keywords": [],
                 "missing_fields": [],
+                "tier": None,
+            }
+
+        entry = evidence[code] or {}
+
+        if entry.get("is_action_not_evidence"):
+            return {
+                "verdict": "NOT_APPLICABLE",
+                "grade": None,
+                "reason": "증빙이 아니라 조치 항목 — 충족 판정 대상이 아니다",
+                "matched_keywords": [],
+                "missing_fields": [],
+                "tier": None,
+            }
+
+        cdt = canonical_doc_type(doc.get("doc_type"))
+        tier = None
+        for t in _TIERS:
+            tiers = {canonical_doc_type(x) for x in (entry.get(t) or [])}
+            if cdt and cdt in tiers:
+                tier = t
+                break
+
+        if tier is None:
+            return {
+                "verdict": "NOT_SATISFIED",
+                "grade": None,
+                "reason": "문서유형 %r 이(가) 증빙코드 %s 의 어느 tier에도 해당하지 않음" % (doc.get("doc_type"), code),
+                "matched_keywords": [],
+                "missing_fields": [],
+                "tier": None,
+            }
+
+        if entry.get("subject_scope") == "material" and subject is not None:
+            mentioned, mention_reason = _subject_mentioned(doc, subject)
+            if not mentioned:
+                return {
+                    "verdict": "NOT_SCOPED",
+                    "grade": None,
+                    "reason": "문서유형 %s (tier=%s) — %s" % (cdt, tier, mention_reason),
+                    "matched_keywords": [],
+                    "missing_fields": [],
+                    "tier": tier,
+                }
+
+        reqs = entry.get("content_requirements") or {}
+        keywords = reqs.get("keywords") or []
+        fields_all = reqs.get("fields_all") or []
+        fields_any = reqs.get("fields_any") or []
+
+        fields = doc.get("fields") or {}
+        flat = []
+        _flatten_values(doc.get("text") or "", flat)
+        for v in fields.values():
+            _flatten_values(v, flat)
+        haystack = " ".join(flat).lower()
+
+        matched_keywords = []
+        for kw in keywords:
+            if kw and kw.lower() in haystack:
+                matched_keywords.append(kw)
+
+        missing_fields = []
+        for key in fields_all:
+            val = fields.get(key)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                missing_fields.append(key)
+
+        fields_any_present = False
+        for key in fields_any:
+            val = fields.get(key)
+            if val is not None and not (isinstance(val, str) and not val.strip()):
+                fields_any_present = True
+                break
+
+        reason = "문서유형 %s (tier=%s)" % (cdt, tier)
+
+        if content_check == "doctype_only":
+            content_ok = True
+            reason = reason + " (내용조건 미검사)"
+        elif content_check == "strict" and reqs:
+            kw_ok = (not keywords) or bool(matched_keywords)
+            all_ok = (not fields_all) or (not missing_fields)
+            any_ok = (not fields_any) or fields_any_present
+            content_ok = kw_ok and all_ok and any_ok
+            if not content_ok:
+                failed = []
+                if not kw_ok:
+                    failed.append("키워드 미충족")
+                if not all_ok:
+                    failed.append("필수필드 누락: %s" % ", ".join(missing_fields))
+                if not any_ok:
+                    failed.append("선택필드 미충족")
+                reason = reason + " — " + "; ".join(failed)
+        else:
+            content_ok = True
+
+        if not content_ok:
+            return {
+                "verdict": "NOT_SATISFIED",
+                "grade": None,
+                "reason": reason,
+                "matched_keywords": matched_keywords,
+                "missing_fields": missing_fields,
                 "tier": tier,
             }
 
-    reqs = entry.get("content_requirements") or {}
-    # A supplier halal certificate replaces origin documents without needing
-    # the declaration's origin/manufacturer wording as well.
-    if code == "source_declaration" and cdt == "halal_certificate":
-        reqs = evidence["halal_cert"].get("content_requirements") or {}
-    keywords = reqs.get("keywords") or []
-    fields_all = reqs.get("fields_all") or []
-    fields_any = reqs.get("fields_any") or []
+        if tier == "primary":
+            verdict, grade = "SATISFIED", "B"
+        elif tier == "acceptable":
+            verdict, grade = "SATISFIED_WEAK", "C"
+        else:
+            verdict, grade = "SUPPORTING_ONLY", "D"
 
-    fields = doc.get("fields") or {}
-    flat = []
-    _flatten_values(doc.get("text") or "", flat)
-    _flatten_values(doc.get("text_full") or "", flat)
-    for v in fields.values():
-        _flatten_values(v, flat)
-    haystack = " ".join(flat).lower()
-
-    matched_keywords = []
-    for kw in keywords:
-        if kw and kw.lower() in haystack:
-            matched_keywords.append(kw)
-
-    missing_fields = []
-    for key in fields_all:
-        val = fields.get(key)
-        if val is None or (isinstance(val, str) and not val.strip()):
-            missing_fields.append(key)
-
-    fields_any_present = False
-    for key in fields_any:
-        val = fields.get(key)
-        if val is not None and not (isinstance(val, str) and not val.strip()):
-            fields_any_present = True
-            break
-
-    reason = "문서유형 %s (tier=%s)" % (cdt, tier)
-
-    if content_check == "doctype_only":
-        content_ok = True
-        reason = reason + " (내용조건 미검사)"
-    elif content_check == "strict" and reqs:
-        kw_ok = (not keywords) or bool(matched_keywords)
-        all_ok = (not fields_all) or (not missing_fields)
-        any_ok = (not fields_any) or fields_any_present
-        content_ok = kw_ok and all_ok and any_ok
-        if not content_ok:
-            failed = []
-            if not kw_ok:
-                failed.append("키워드 미충족")
-            if not all_ok:
-                failed.append("필수필드 누락: %s" % ", ".join(missing_fields))
-            if not any_ok:
-                failed.append("선택필드 미충족")
-            reason = reason + " — " + "; ".join(failed)
-    else:
-        content_ok = True
-
-    if not content_ok:
         return {
-            "verdict": "NOT_SATISFIED",
-            "grade": None,
+            "verdict": verdict,
+            "grade": grade,
             "reason": reason,
             "matched_keywords": matched_keywords,
             "missing_fields": missing_fields,
             "tier": tier,
         }
-
-    if tier == "primary":
-        verdict, grade = "SATISFIED", "B"
-    elif tier == "acceptable":
-        verdict, grade = "SATISFIED_WEAK", "C"
     else:
-        verdict, grade = "SUPPORTING_ONLY", "D"
+        doc = doc or {}
+        code = resolve_code(evidence_code)
+        evidence = (_load().get("evidence") or {})
 
-    return {
-        "verdict": verdict,
-        "grade": grade,
-        "reason": reason,
-        "matched_keywords": matched_keywords,
-        "missing_fields": missing_fields,
-        "tier": tier,
-    }
+        if not code or code not in evidence:
+            return {
+                "verdict": "NOT_SATISFIED",
+                "grade": None,
+                "reason": "매핑표에 없는 증빙코드",
+                "matched_keywords": [],
+                "missing_fields": [],
+                "tier": None,
+            }
+
+        entry = evidence[code] or {}
+
+        if entry.get("is_action_not_evidence"):
+            return {
+                "verdict": "NOT_APPLICABLE",
+                "grade": None,
+                "reason": "증빙이 아니라 조치 항목 — 충족 판정 대상이 아니다",
+                "matched_keywords": [],
+                "missing_fields": [],
+                "tier": None,
+            }
+
+        cdt = canonical_doc_type(doc.get("doc_type"))
+        tier = None
+        for t in _TIERS:
+            tiers = {canonical_doc_type(x) for x in (entry.get(t) or [])}
+            if cdt and cdt in tiers:
+                tier = t
+                break
+
+        if tier is None:
+            return {
+                "verdict": "NOT_SATISFIED",
+                "grade": None,
+                "reason": "문서유형 %r 이(가) 증빙코드 %s 의 어느 tier에도 해당하지 않음" % (doc.get("doc_type"), code),
+                "matched_keywords": [],
+                "missing_fields": [],
+                "tier": None,
+            }
+
+        if entry.get("subject_scope") == "material" and subject is not None:
+            mentioned, mention_reason = _subject_mentioned(doc, subject)
+            if not mentioned:
+                return {
+                    "verdict": "NOT_SCOPED",
+                    "grade": None,
+                    "reason": "문서유형 %s (tier=%s) — %s" % (cdt, tier, mention_reason),
+                    "matched_keywords": [],
+                    "missing_fields": [],
+                    "tier": tier,
+                }
+
+        reqs = entry.get("content_requirements") or {}
+        # A supplier halal certificate replaces origin documents without needing
+        # the declaration's origin/manufacturer wording as well.
+        if code == "source_declaration" and cdt == "halal_certificate":
+            reqs = evidence["halal_cert"].get("content_requirements") or {}
+        keywords = reqs.get("keywords") or []
+        fields_all = reqs.get("fields_all") or []
+        fields_any = reqs.get("fields_any") or []
+
+        fields = doc.get("fields") or {}
+        flat = []
+        _flatten_values(doc.get("text") or "", flat)
+        _flatten_values(doc.get("text_full") or "", flat)
+        for v in fields.values():
+            _flatten_values(v, flat)
+        haystack = " ".join(flat).lower()
+
+        matched_keywords = []
+        for kw in keywords:
+            if kw and kw.lower() in haystack:
+                matched_keywords.append(kw)
+
+        missing_fields = []
+        for key in fields_all:
+            val = fields.get(key)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                missing_fields.append(key)
+
+        fields_any_present = False
+        for key in fields_any:
+            val = fields.get(key)
+            if val is not None and not (isinstance(val, str) and not val.strip()):
+                fields_any_present = True
+                break
+
+        reason = "문서유형 %s (tier=%s)" % (cdt, tier)
+
+        if content_check == "doctype_only":
+            content_ok = True
+            reason = reason + " (내용조건 미검사)"
+        elif content_check == "strict" and reqs:
+            kw_ok = (not keywords) or bool(matched_keywords)
+            all_ok = (not fields_all) or (not missing_fields)
+            any_ok = (not fields_any) or fields_any_present
+            content_ok = kw_ok and all_ok and any_ok
+            if not content_ok:
+                failed = []
+                if not kw_ok:
+                    failed.append("키워드 미충족")
+                if not all_ok:
+                    failed.append("필수필드 누락: %s" % ", ".join(missing_fields))
+                if not any_ok:
+                    failed.append("선택필드 미충족")
+                reason = reason + " — " + "; ".join(failed)
+        else:
+            content_ok = True
+
+        if not content_ok:
+            return {
+                "verdict": "NOT_SATISFIED",
+                "grade": None,
+                "reason": reason,
+                "matched_keywords": matched_keywords,
+                "missing_fields": missing_fields,
+                "tier": tier,
+            }
+
+        if tier == "primary":
+            verdict, grade = "SATISFIED", "B"
+        elif tier == "acceptable":
+            verdict, grade = "SATISFIED_WEAK", "C"
+        else:
+            verdict, grade = "SUPPORTING_ONLY", "D"
+
+        return {
+            "verdict": verdict,
+            "grade": grade,
+            "reason": reason,
+            "matched_keywords": matched_keywords,
+            "missing_fields": missing_fields,
+            "tier": tier,
+        }
 
 
 _MET = ("SATISFIED", "SATISFIED_WEAK", "SUPPORTING_ONLY")

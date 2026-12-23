@@ -4,6 +4,13 @@ Reuses final2-sec/test_final2_security.py attack bytes and TestClient scenarios.
 Fixtures are local; authentication, guards, parsers and transactions are real.
 The report directories are read-only inputs, never runtime dependencies.
 """
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import base64
 import copy
 import io

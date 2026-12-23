@@ -343,6 +343,7 @@ def test_동일_문서_동시_자동반영도_중복_행을_만들지_않는다(
     _, cid = case
     with m.SessionLocal() as db:
         doc = models.DocumentAsset(case_id=cid, filename="CoA_concurrent.pdf", doc_type="coa_msds",
+                                   text_full="Porcine DNA: Detected",
                                    fields={"measurements": {"pork_dna": 1.0}})
         db.add(doc)
         db.commit()

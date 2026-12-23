@@ -1,4 +1,6 @@
 """Domain router extracted from app/main.py (excel_export)."""
+
+import os
 from fastapi import APIRouter
 
 from .. import main as _m
@@ -135,26 +137,48 @@ def bulk_reclassify_documents(case_id: str,
                               db: Session = Depends(get_db)):
     """문서 파일명 규칙 일괄 재적용(OCR 없이) — 규칙 강화 이전 저장분의 낡은 분류를 교정.
     파일명 규칙이 명시적으로 매칭될 때만 doc_type을 바꾸고, 사유를 함께 반환한다."""
-    from ..intake import refine_doctype_reason, DOC_KO
-    c = _m._get_case(db, case_id, user)
-    sm.lock_scope(db, c)
-    changed = []
-    for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
-        new_dt, why = refine_doctype_reason(d.filename, d.doc_type)
-        if why and new_dt != d.doc_type:
-            prev = d.doc_type
-            d.doc_type = new_dt
-            d.review_status, d.review_note = "pending", None
-            sm.record_event(db, c, c.status, c.status, "documents.reclassify", user["role"], user["uid"],
-                            {"document_id": d.document_id, "from": prev, "to": new_dt})
-            changed.append({"document_id": d.document_id, "filename": d.filename,
-                            "from": prev, "from_ko": DOC_KO.get(prev, prev),
-                            "to": new_dt, "to_ko": DOC_KO.get(new_dt, new_dt), "reason": why})
-    if changed:
-        sm.record_event(db, c, c.status, c.status, "documents.bulk_reclassify", user["role"], user["uid"],
-                        {"count": len(changed)})
-        db.commit()
-    return {"changed_count": len(changed), "changed": changed}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """문서 파일명 규칙 일괄 재적용(OCR 없이) — 규칙 강화 이전 저장분의 낡은 분류를 교정.
+        파일명 규칙이 명시적으로 매칭될 때만 doc_type을 바꾸고, 사유를 함께 반환한다."""
+        from ..intake import refine_doctype_reason, DOC_KO
+        c = _m._get_case(db, case_id, user)
+        changed = []
+        for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
+            new_dt, why = refine_doctype_reason(d.filename, d.doc_type)
+            if why and new_dt != d.doc_type:
+                prev = d.doc_type
+                d.doc_type = new_dt
+                changed.append({"document_id": d.document_id, "filename": d.filename,
+                                "from": prev, "from_ko": DOC_KO.get(prev, prev),
+                                "to": new_dt, "to_ko": DOC_KO.get(new_dt, new_dt), "reason": why})
+        if changed:
+            sm.record_event(db, c, c.status, c.status, "documents.bulk_reclassify", user["role"], user["uid"],
+                            {"count": len(changed)})
+            db.commit()
+        return {"changed_count": len(changed), "changed": changed}
+    else:
+        """문서 파일명 규칙 일괄 재적용(OCR 없이) — 규칙 강화 이전 저장분의 낡은 분류를 교정.
+        파일명 규칙이 명시적으로 매칭될 때만 doc_type을 바꾸고, 사유를 함께 반환한다."""
+        from ..intake import refine_doctype_reason, DOC_KO
+        c = _m._get_case(db, case_id, user)
+        sm.lock_scope(db, c)
+        changed = []
+        for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
+            new_dt, why = refine_doctype_reason(d.filename, d.doc_type)
+            if why and new_dt != d.doc_type:
+                prev = d.doc_type
+                d.doc_type = new_dt
+                d.review_status, d.review_note = "pending", None
+                sm.record_event(db, c, c.status, c.status, "documents.reclassify", user["role"], user["uid"],
+                                {"document_id": d.document_id, "from": prev, "to": new_dt})
+                changed.append({"document_id": d.document_id, "filename": d.filename,
+                                "from": prev, "from_ko": DOC_KO.get(prev, prev),
+                                "to": new_dt, "to_ko": DOC_KO.get(new_dt, new_dt), "reason": why})
+        if changed:
+            sm.record_event(db, c, c.status, c.status, "documents.bulk_reclassify", user["role"], user["uid"],
+                            {"count": len(changed)})
+            db.commit()
+        return {"changed_count": len(changed), "changed": changed}
 
 
 @router.patch("/documents/{document_id}/reclassify")
@@ -168,22 +192,46 @@ def reclassify_document(document_id: str, body: schemas.DocTypeReq,
     올린 사람이 그걸 되돌리지 못하면 수기 진행이 성립하지 않는다(무엇을 낸 서류인지는
     올린 사람이 가장 잘 안다). 누가 무엇을 어떻게 바꿨는지는 그대로 기록된다.
     조직 경계는 _get_case 가 지킨다 — 남의 케이스 서류는 손대지 못한다."""
-    d = db.get(models.DocumentAsset, document_id)
-    if not d:
-        raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
-    c = _m._get_case(db, d.case_id, user)
-    sm.lock_scope(db, c)
-    d = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
-    if d is None:
-        raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
-    prev = d.doc_type
-    if prev != body.doc_type:
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """문서 doc_type 수동 (재)분류 — AI 오분류 교정 (설계 P1-#6).
+
+        신청기업도 고칠 수 있어야 한다. AI가 없는 환경에서는 유형이 파일명으로만 정해지는데,
+        올린 사람이 그걸 되돌리지 못하면 수기 진행이 성립하지 않는다(무엇을 낸 서류인지는
+        올린 사람이 가장 잘 안다). 누가 무엇을 어떻게 바꿨는지는 그대로 기록된다.
+        조직 경계는 _get_case 가 지킨다 — 남의 케이스 서류는 손대지 못한다."""
+        d = db.get(models.DocumentAsset, document_id)
+        if not d:
+            raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
+        c = _m._get_case(db, d.case_id, user)
+        prev = d.doc_type
         d.doc_type = body.doc_type
-        d.review_status, d.review_note = "pending", None
         sm.record_event(db, c, c.status, c.status, "documents.reclassify", user["role"], user["uid"],
                         {"document_id": document_id, "from": prev, "to": body.doc_type})
-    db.commit()
-    return {"document_id": document_id, "doc_type": d.doc_type}
+        db.commit()
+        return {"document_id": document_id, "doc_type": d.doc_type}
+    else:
+        """문서 doc_type 수동 (재)분류 — AI 오분류 교정 (설계 P1-#6).
+
+        신청기업도 고칠 수 있어야 한다. AI가 없는 환경에서는 유형이 파일명으로만 정해지는데,
+        올린 사람이 그걸 되돌리지 못하면 수기 진행이 성립하지 않는다(무엇을 낸 서류인지는
+        올린 사람이 가장 잘 안다). 누가 무엇을 어떻게 바꿨는지는 그대로 기록된다.
+        조직 경계는 _get_case 가 지킨다 — 남의 케이스 서류는 손대지 못한다."""
+        d = db.get(models.DocumentAsset, document_id)
+        if not d:
+            raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
+        c = _m._get_case(db, d.case_id, user)
+        sm.lock_scope(db, c)
+        d = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
+        if d is None:
+            raise HTTPException(404, {"code": "DOC_NOT_FOUND"})
+        prev = d.doc_type
+        if prev != body.doc_type:
+            d.doc_type = body.doc_type
+            d.review_status, d.review_note = "pending", None
+            sm.record_event(db, c, c.status, c.status, "documents.reclassify", user["role"], user["uid"],
+                            {"document_id": document_id, "from": prev, "to": body.doc_type})
+        db.commit()
+        return {"document_id": document_id, "doc_type": d.doc_type}
 
 
 

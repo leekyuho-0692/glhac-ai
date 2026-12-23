@@ -12,6 +12,24 @@ def uid() -> str:
     return uuid.uuid4().hex
 
 
+class PreassessQuickCheck(Base):
+    """Anonymous pre-assessment requests, separate from certification cases."""
+    __tablename__ = "preassess_quick_check"
+    id = Column(String, primary_key=True, default=uid)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    company = Column(String(200), nullable=False)
+    email = Column(EncryptedType, nullable=False)
+    phone = Column(EncryptedType, nullable=False)
+    product = Column(String(200), nullable=False)
+    category = Column(String(30), nullable=False)
+    category_other = Column(String(200), nullable=False, default="")
+    ingredients_raw = Column(Text, nullable=False)
+    result = Column(JSON, nullable=False)
+    lang = Column(String(2), nullable=False)
+    client_ip_hash = Column(String(64), nullable=False)
+    mail_status = Column(String(30), nullable=False, default="queued")
+
+
 class CaseApplication(Base):
     __tablename__ = "case_application"
     case_id = Column(String, primary_key=True, default=uid)

@@ -24,9 +24,22 @@ FIELD_POLICIES = {
     "_rule_omissions": "replace",
     "_material_pending": "replace",
     "_material_cert_mentions": "replace",
+    "_sheet_forms": "replace",
     "_measurement_excluded": "replace",
     "_rejected_identifiers": "replace",
     "_missing_fields": "replace",
+    "_certificate_validity": "replace",
+    "_certificate_expiry_candidates": "replace",
+    "_duplicate_document_ids": "replace",  # 전용판 중복 파일 읽기 전용 보기(저장 안 함)
+    "_source_groups": "replace",
+    "_measurement_context_exclusions": "replace",
+    "_preassess_pdf_context": "replace",  # PDF 문맥 근거는 재추출 결과로 교체
+    "_sds_sections": "replace",  # SDS 구획별 용도·성분은 재추출 결과로 교체
+    "_ocr_rotations": "replace",  # 페이지별 OCR 회전 기록은 재추출 결과로 교체
+    "_tables": "replace",
+    "_tables_truncated": "replace",
+    "_tables_error": "replace",
+    "_manufacturing_report": "replace",
     "_empty": "replace",
     "_cert_not_valid": "replace",
     "_analysis": "replace",
@@ -38,6 +51,7 @@ FIELD_POLICIES = {
     "_original_not_stored": "replace",
     "_llm_error": "error",
     "_ocr_error": "error",
+    "_parse_error": "error",
     "_verify": "verification",
     "_autofill": "decision",
     "_autofill.applied": "decision",
@@ -202,7 +216,9 @@ def normalize_document_fields(new_fields, *, base_fields=None, current_fields=No
     incoming = deepcopy(dict(new_fields or {}))
     inputs_changed = inputs_changed or (base_fields is not None and
                                        _extracted_values(base) != _extracted_values(incoming))
-    error_keys = [key for key, policy in FIELD_POLICIES.items() if policy == "error"]
+    import os
+    policies = FIELD_POLICIES if os.environ.get("GLHAC_EDITION") == "preassess" else {k: v for k, v in FIELD_POLICIES.items() if k != "_parse_error"}
+    error_keys = [key for key, policy in policies.items() if policy == "error"]
     errors = {key: incoming[key] for key in error_keys if key in incoming}
     if analysis is not None:
         for source in (analysis.get("fields") or {}, getattr(text, "parse_fields", {})):
@@ -232,7 +248,7 @@ def normalize_document_fields(new_fields, *, base_fields=None, current_fields=No
         return incoming
     fields = {}
     for key in base.keys() | current.keys() | incoming.keys() | errors.keys():
-        policy = FIELD_POLICIES.get(key, FIELD_POLICIES["*"])
+        policy = policies.get(key, policies["*"])
         values = tuple(source.get(key, _MISSING) for source in (base, current, incoming))
         if policy == "error":
             value = errors.get(key, _MISSING if succeeded else current.get(key, _MISSING))

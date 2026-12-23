@@ -2,6 +2,13 @@
 
 감사 폴더는 읽기 전용이며 테스트 실행에는 필요하지 않다. 기존 기대값은 수정하지 않는다.
 """
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import base64
 import io
 import json

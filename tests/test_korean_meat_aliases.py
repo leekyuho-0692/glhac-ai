@@ -1,4 +1,11 @@
 """Korean meat stems favor recall; only explicit homonyms are masked."""
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import copy
 import json
 

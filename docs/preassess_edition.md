@@ -6,6 +6,7 @@
 
 ```sh
 GLHAC_EDITION=preassess
+GLHAC_UPLOAD_MAX_MB=200  # 정수 MB(1~200), 미설정은 20MB, 잘못된 값/범위 밖은 경고 후 20MB; 변경 후 재시작
 GLHAC_PE_REVIEWER=admin
 # 기존 admin 또는 auditor 계정의 username을 지정한다.
 GLHAC_PE_ORG_NAME="Halal Pre-Assessment"
@@ -15,9 +16,44 @@ GLHAC_PE_TZ=Asia/Seoul
 # 선택: GLHAC_PE_LOGO_URL=https://기관주소/logo.png
 ```
 
+업로드 MB는 기존처럼 `1024 * 1024`바이트 기준이다. `GLHAC_UPLOAD_MAX_MB`는 인증 업로드·원본 보관에 적용하며, 공개 `/auth/ocr-extract`·`/auth/register`의 원본 한도는 설정과 무관하게 **20MB**다. 공개 본문은 20MB의 base64 길이 + 64KiB만 허용한다. 범위 밖 값(예: 201, 1024)은 200으로 클램프하지 않고 경고 후 20MB로 복귀한다.
+
+설정이 20MB를 초과할 때 인증 파일 업로드(`documents`, `intake-zip`, `intake-zip-stream`, `parse-file`, 원재료 증빙·라벨)의 수신부터 응답 종료까지 **프로세스당 동시 2건**으로 제한한다. 초과 요청은 본문을 읽기 전에 `429 BUSY`, `Retry-After: 5`로 응답하므로 잠시 후 재시도한다. 실제 수신 본문도 원본 한도의 base64 길이 + 64KiB로 제한한다(Content-Length 누락/축소에도 적용). 기본 20MB 이하에서는 이 추가 미들웨어가 그대로 통과한다. 멀티워커는 워커마다 2건이며, 이 제한이 JSON/base64·DB 인라인 저장의 단일 요청 메모리 사용까지 없애지는 않는다.
+
+nginx `client_max_body_size`는 **원본 한도 × 4/3 + JSON 여유**로 설정해야 한다. 원본 200MB 설정의 예시는 다음과 같다. 원본 한도와 같은 `200m`으로 두면 base64 요청 본문이 프록시에서 413으로 차단된다.
+
+```nginx
+client_max_body_size 280m;  # 원본 200MB → base64 약 267MB + 여유
+```
+
+압축 해제 방어는 업로드 상한과 독립적으로 유지한다. 기본 총/단일 해제 상한은 `GLHAC_ZIP_MAX_UNCOMPRESSED=200000000`바이트(약 190.7MiB), `GLHAC_ZIP_MAX_SINGLE_FILE`은 같은 값이며, 엔트리 200개·압축비 100·중첩 깊이 2 제한도 유지한다. 해제 기한은 `GLHAC_ARCHIVE_DEADLINE=300`초, 전체 처리 기한은 `GLHAC_INTAKE_TOTAL_DEADLINE=1800`초다. 업로드 한도를 200MB로 올려도 이러한 방어를 자동으로 늘리지 않으므로 압축 해제 결과가 상한을 넘는 묶음은 별도로 나누어야 한다.
+
+기동 시 검증 큐를 준비한 뒤 자동 파싱 큐를 시작하고, 미종결 케이스의 `confidence IS NULL` 및 원본이 있는 문서를 오래된 순(`created_at`, `document_id`)으로 최대 500건 복구한다. 조회는 ID·유형만 가져오고 기존 `_autoparse_inflight`로 프로세스 내 중복 투입을 막는다. 미분류 문서는 다시 분류하고, 지정된 유형은 보존한다. 분석 완료 문서는 재기동 때 제외되며 완료 전 다시 중단된 문서는 다음 기동에서 재시도한다. `GLHAC_AUTOPARSE=0`이면 복구하지 않는다. 500건 초과 잔여분은 다음 기동 또는 기존 `reprocess-pending`으로 투입한다. 같은 메모리 큐를 쓰는 일반판에도 동일한 유실 버그가 있어 공통 기동 경로에 적용한다.
+
 담당자는 기존 계정의 역할이 `auditor` 또는 `admin`이면 유효하다. 미설정·미존재 또는 그 외 역할(`applicant`, `consultant` 등)이면 시작 시 `PE_REVIEWER_NOT_CONFIGURED` 경고(`existing auditor or admin`)를 남기고, 서류 분석 후 신청 요청은 `503 {"code":"PE_REVIEWER_NOT_CONFIGURED"}`를 반환한다. 자동 파싱·검증은 기존 `GLHAC_AUTOPARSE`, `GLHAC_DOC_VERIFY` 설정과 워커를 사용한다.
 
 ## 기존 업로드·분석 API 확인
+
+전용판 필수 서류와 담당자 보완요청 선택지에서 `sjph_manual`을 제외한다. SJPH 매뉴얼은 사전심사 결과를 바탕으로 GLHAC가 본심사/컨설팅 단계에서 작성하는 산출물이므로 업체 체크리스트나 접수점검 메일에서 제출을 요구하지 않는다. 저장 호환을 위해 `factory_registration` 키는 유지하되, 전용판에서는 **생산 시설 증빙 / Production facility evidence / Bukti fasilitas produksi**으로 표시한다. 공장등록증, 식품 영업등록·신고·허가증, 화장품제조업 등록필증, 생산 시설 주소가 적힌 사업자등록증 중 하나를 안내한다.
+
+근거: [PP 42/2024 제67~73조(BPJPH 원문)](https://jdih.halal.go.id/api/jdih/pdf?path=jdih%2Fdokumen%2F1770797380336_2024PP042.pdf#page=26)는 사업자 정보(NIB 또는 다른 사업 허가 서류), 제품명·종류, 제품·원재료 목록, 제품 가공 정보를 규정하고, 제73조는 시설 공동 사용 시 추가 자료를 다룬다. 이 조항들은 한국의 특정 서류인 공장등록증을 별도 필수 서류로 지정하지 않는다. 아래 대체 처리는 생산 시설 주소 확인을 위한 **전용판 접수 규칙**이며 인증 적합성 확정이 아니다.
+
+- 인식된 `factory_registration` 서류가 있으면 충족한다. 일반 사업자등록증은 `nib_business_license`로 유지한다.
+- 시설 증빙이 없어도 인식된 `nib_business_license`와 저장된 `c.address` 또는 `c.factory_address`가 있으면 **대체 충족(담당자 확인)**으로 표시한다. 업체 누락 액션과 관리자 미제출 필수서류 수에서 제외하며, 이 대체 상태 때문에 권고를 낮추지 않는다. 담당자 우선 확인에는 “생산 시설 증빙 없음 — 사업자등록증 주소가 실제 생산 시설인지 확인”을 한 줄 남긴다. 주소를 자동 확정하지 않는다.
+- 둘 다 없으면 누락으로 처리하고 “생산 시설 주소를 확인할 수 있는 서류 하나를 올려 주세요(공장등록증, 영업등록·신고·허가증, 화장품제조업 등록필증 중 하나)”를 요청한다. 설명·상태·확인 및 요청 문구는 ko/en/id로 제공한다.
+
+기존 `pe.draft`와 누락 수 스냅샷은 다시 쓰지 않는다. 새 분석/재제출 결과부터 적용하며 화면 서류명은 즉시 새 이름을 쓴다. 공용 `intake.doc_requirements`, 일반 제품 체크리스트·인테이크 결과와 분류 결과는 유지한다.
+생산 시설 증빙의 서류 분류는 기존 경로(공용 규칙+AI)에 맡긴다.
+
+국세청 안내문 뒤에 나타나는 한국 사업자등록증/등록증명 제목과 양식 항목도 공통 분류 규칙으로 인식한다. 전용판에서는 검증 완료(`ok`/`warn`) 후 동일한 잠금·소유권·원문 대조 규칙으로 자동 반영을 재시도한다. 제출 시에는 회사명이 미확정(`My Company`/빈 값)인 경우에만 저장된 등록증을 재시도하며, 검증 실패·유형 불일치 문서는 제외한다. 기존 실제 회사명과 번호 충돌은 자동 덮어쓰기하지 않는다. 메인 제품의 검증 후 반영 동작은 그대로다.
+
+GLHAC `(Form.1) Client Intake Form` / `(Form.2) Facility Data Form`은 공통 `application_form` 유형으로 분류하고 명시 라벨을 결정론적으로 추출·검산한다. 병합 셀 반복은 제거하며 회사·연락처·PIC/CP·등록/제품유형·직원수·시설 주소는 기존 소유권 게이트를 통과한 빈 값만 채운다. 공급사/다른 제조업체 주소와 이미 입력한 값은 충돌 후보로 남긴다. Form 양식만으로 가입 직후의 미확정 소유권을 확정하지 않는다.
+
+이미지 비전 분류 경로는 현재 없다. OCR 오류가 없는 이미지의 공백 제외 문자 수가 40 미만이면 기존 `product_photo` 유형을 사용하고 신뢰도 0.3/담당자 확인으로 표시한다. 등록증·공정도·운영기록 등으로 이미 식별된 문서와 사용자가 지정한 문서 유형은 유지한다. 사진만으로 제품을 새로 만들지 않으며, 파일명이 같은 케이스의 제품명/확인된 별칭과 정규화 후 하나로 일치할 때 연결한다(사진과 목록의 업로드 순서 무관). 빈 텍스트 PDF와 OCR 오류는 사진으로 전환하지 않는다. 이 분류·연결 개선은 공통 경로에 적용된다.
+
+전용판 접수점검은 사진을 첨부물로 받고 미인식 파일은 “담당자가 확인합니다”로 표시한다. 미인식 파일의 재업로드 요청은 업체 메일에서 제외하고 담당자 초안에 남긴다. 빈 PDF/손상 파일 등 판독 불가 자료의 재제출 요청은 유지한다.
+
+실제 `Form 3-10.xlsx`에는 Form.3(제품), Form.4(제품별 재료), Form.5(사용재료), Form.6~10(운영기록) 8개 시트가 있다. 원재료 정확도 보완에서 각 시트의 제목·헤더 첫 줄·번호열을 따로 읽도록 변경했다. Form.3의 제품과 명시된 국·영문 별칭을 추가하고 기존 Form.5 원재료 결과는 유지한다. Form.4의 추가 재료는 확인 후보로 보존하며 Form.6~10은 운영기록으로 구분한다. 실제 파일 재실행 및 한계는 [원재료 정확도 검증 보고](preassess_material_accuracy.md)에 기록했다. 제품 사진 연결은 여전히 제품/별칭과 파일명 일치 여부에 따른다.
 
 정본 화면은 `app/static/v4/js/ent-apply-more.js`의 `App.entaUpload`, `ENTA_runBulk`, `ENTA_pollBulk`, `App.entaZip`이다.
 
@@ -269,7 +305,7 @@ $ git diff --check
 
 `_intake_sources`가 기존 초안과 `_intake_check(db, c, lang)`의 문서·원재료·확인 대기 후보 경로를 공유한다. 점검 결과에는 파일명·서류 종류·인식/미인식/판독 실패, 실제 저장된 업체정보의 입력/빈칸, 등록 원재료와 인증서 번호 연결 여부, 확인 필요 후보의 사람말 사유, 필수 서류 누락, 업체 할 일만 들어간다. 필수 서류는 가입 간소화 작업의 체크리스트를 그대로 사용하며 사업자등록증을 포함한다. 업체 전화번호는 자동 입력의 실제 저장 위치인 `CaseApplication.profile_ext.office_phone`도 표시한다.
 
-원재료의 `cert_no`, 인증서 문서의 `material_id`, `MaterialEvidenceLink` 연결을 읽는다. 번호 연결은 접수 사실이며 인증 유효성 판정이 아니다. 연결이 없으면 `할랄인증서 확인 필요`로 안내한다. 원재료가 아닌 것으로 의심되는 후보도 삭제하지 않고 원문과 확인 사유를 보존한다. `screen_result`, `screen_status`, 정량 판정, 초안 권고·결론·근거는 업체용 점검 결과와 메일에 넣지 않는다. 업체 할 일이 없을 때만 `ok=true`다.
+원재료의 `cert_no`, 인증서 문서의 `material_id`, `MaterialEvidenceLink`와 인증서 본문 제품명의 정확한 일치를 읽는다. 번호·발급기관 연결은 접수 사실이며 인증 유효성 판정이 아니다. 동의어를 한 행으로 묶고 제품 원재료·포장재·제조보조 그룹 및 원래 표기를 보존한다. 저위험 후보에는 일괄 인증서 제출을 요구하지 않고, 동물유래 가능·알코올·미확인 성분은 확인 대상으로 유지한다. 원재료가 아닌 것으로 의심되는 후보도 삭제하지 않고 담당자 화면에 원문과 확인 사유를 보존한다. `screen_result`, `screen_status`, 정량 판정, 초안 권고·결론·근거는 업체용 점검 결과와 메일에 넣지 않는다. 업체 할 일이 없을 때만 `ok=true`다.
 
 점검 결과는 제출 시 3개 언어 스냅샷으로 `pe.draft.intake_checks`에 저장한다. `GET /pe/cases/{case_id}?lang=ko|en|id`는 해당 언어의 `intake_check`와 최신 `intake_notice`를 반환한다. 제출 전에는 점검 결과가 없다. 재업로드 후 재제출하면 스냅샷을 갱신한다. 기존 업체/담당자 권한 검사를 그대로 적용하며 업체에는 초안을 노출하지 않는다. 통보 요약은 상태·언어·보완 개수·시간·이벤트 ID만 공개하고 수신 주소·SMTP 정보는 공개하지 않는다.
 
@@ -325,3 +361,64 @@ PASS 133 / FAIL 0
 ```
 
 최종 원문 로그는 `data/preassess-intake-notice/{pytest,node,field-policy,ci-local}.log`, 첫 실행 로그는 `ci-local-initial.log`에 보존했다. 실제 `_intake_mail` 함수로 생성한 한국어 정상·보완 샘플은 같은 폴더의 `mail-normal-ko.txt`, `mail-supplement-ko.txt`다. 경고 8건은 기존 PyMuPDF/Starlette/FastAPI deprecation 경고이며, 검증용 8871/8870 서버는 종료했다. 화면 검증은 실제 SPA 코드를 실행하는 DOM/전송 하네스 테스트다.
+
+## 2026-12-10 묶음 A 수정
+
+기준 HEAD는 `0a1249d`이며 작업 시작 당시 워크트리는 깨끗했다. `GLHAC_UPLOAD_MAX_MB` 변경은 이 HEAD에 이미 포함되어 있고 보존했다. `app.js`와 `style.css`는 변경하지 않았다. cli-v2는 Port 1에서 API 키 누락 HTTP 401/REJECT(trace `95d46a12`)로 실패하여 지침에 허용된 fallback으로 구현했다. 커밋하지 않았다.
+
+확정 원인은 `intake._title_lines`의 첫 3줄 제한과 `_apply_owned_autofill`의 본문 유형 재확인 게이트다. 실제 한국 등록증 PDF는 국세청 안내문이 먼저 추출되어 제목이 후보에서 빠졌다. 그 결과 AI 추출 필드는 정상이어도 `unconfirmed_document_type` 충돌로 보류되었다. `_verify_doc`은 추출값을 채우는 함수가 아니라 `_verify` 판정을 저장하는 함수였고, 성공 후 자동 반영 재시도도 없었다. 늦은 추출값이 저장된 뒤 검증하는 흐름과 기존 운영 케이스의 제출 복구 흐름을 각각 재현했다.
+
+수정 전 재현 결과는 결함 1에서 7 failed / 6 passed, 결함 2에서 6 failed / 1 passed, 결함 3에서 16 failed / 1 passed였다. 원문은 `data/preassess-validation/batch-a/preassess-batch-a-defect{1,2,3}-red.log`에 있다. 수정 후 관련 검사, 프런트 77개, 공용 파서·소유권·저장 서비스 618개가 통과했다. 실파일은 검사에만 사용했고 테스트에는 합성 본문·메모리 생성 DOCX/JPEG만 사용했다.
+
+메인 영향 범위: 국세청 본문 분류, 신규 `application_form`의 분류·추출·검산·소유권 기반 빈 값 채우기, 낮은 문자 수 이미지의 `product_photo` 분류와 제품명 연결은 공통이다. 기존 등록증 소유권 규칙, 전용판 OFF의 검증 후 반영, 공용 필수 서류는 유지한다. `origin/main 1c99df6`의 `doc_requirements`와 972개 조건을 대조했고, 빈 인테이크 및 기존 필수 서류가 모두 있는 인테이크의 전체 결과·체크리스트가 일치했다(`preassess-batch-a-origin.log`).
+
+최종 CI는 `PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871`로 한 번 실행했다. 원문 결과는 파일 215 / 통과 211 / 실패 4, 격리 실행 rc=1, 정식 흐름 SRS 133 PASS / 0 FAIL(rc=0), 전체 종료 코드 1이다. 전체 원문과 종료 코드는 `data/preassess-validation/batch-a/ci-8871.log`, `ci-8871.exit`에 보관했다. 테스트 임시 디렉터리도 같은 작업 폴더로 분리했다.
+
+CI에서 `test_intake_cost.py`, `test_no_ai_mode.py`, `test_parse_failures_screening.py`는 사진 추정이 파일명으로 식별한 문서를 덮는 회귀를 잡았다. `test_package_autofill.py`는 Form 제목 정규식이 20만 자 공백에서 지연되는 회귀를 잡았다. 기존 문서 분류와 명시 유형을 유지하고, 제목 비교 구간을 200자로 제한해 수정했다. 명시 유형 보존과 긴 공백의 추가 재현 4건도 수정 전 실패를 확인했다(`ci-followup-red.log`).
+
+수정 후 실패 4개 파일 전체 1,583개, 새 파서 17개, 전용판 전체 354개로 총 1,954개 테스트가 통과했다. 프런트는 77개 통과했다. 요청대로 전체 CI는 다시 실행하지 않았으며, 후속 개별 실행은 `recheck-summary.log`, `recheck-*.log`, `recheck.exit`(0)에 남겼다. 8871/8870 테스트 서버는 종료했다.
+
+## 2026-12-10 업로드 한도 재검수와 재시작 분석 복구
+
+이번 변경의 작업 기준 HEAD는 `a83356b`다. 업로드 한도 도입 커밋 `0a1249d`의 Gemini 검수 원문을 읽고 아래 범위를 수정했다. 작업 시작 시 미커밋 변경은 없었으며 커밋하지 않았다. 지정 cli-v2 `--dry`는 Port 1 API 키 누락 HTTP 401/REJECT(trace `81571765`)로 실패하여 제공된 AGENTS의 fallback 규칙으로 수정했다.
+
+공개 업로드 20MB 고정, 인증 업로드 1~200MB와 잘못된 값의 경고/20MB 복귀, 확장 한도에서만 동시 2건/수신 본문 제한, ZIP 두 경로의 디코드 후 재검사, 프런트 설정 fallback 및 413/429 안내를 반영했다. 기동 복구는 미분석 원본을 최대 500건 조회해 기존 큐로 넣는다. 일반판과 전용판에서 복구·완료·중복 방지·처리 중단 후 재기동을 검사했다. `origin/main 1c99df6`도 빈 메모리 큐만 시작하고 복구 조회가 없어 같은 버그이며, 공통 기동 경로 수정이 적절하다. 메인 소스 확인 원문은 `data/preassess-validation/upload-limit-review/main-recovery-source.txt`에 보존했다.
+
+| 변경 파일:줄 | 내용 |
+|---|---|
+| `app/intake.py:34` | 환경변수 1~200MB 검증과 경고 후 20MB 복귀 |
+| `app/main.py:208`, `:324`, `:841`, `:3214`, `:3303`, `:3398` | 확장 업로드 동시 2건/본문 보호, 공개 한도 분리, 디코드 전 길이 검사, 공개 OCR/가입 검증 |
+| `app/main.py:1130`, `:8363`, `:9388`, `:9509` | 후속 검증 큐 준비, 기동 시 대기 문서 복구, ZIP 디코드 후 바이트 검사 |
+| `app/static/preassess/app.js:9`, `:43`, `:55`, `:359`, `:541` | 설정 방어, 필요한 번역만 MB 치환, 응답 한도 우선, JSON/HTML 413 및 BUSY 처리 |
+| `app/static/preassess/i18n.json:79`, `:274`, `:469` | 한국어·영어·인도네시아어 재시도 안내 |
+| `tests/test_preassess_edition.py:134`, `:149` | 환경 범위, 실제 20/200MB 암호화 저장·다운로드, HTTP max+1바이트, 공개 21MB 및 축소 헤더 검사 |
+| `tests/test_upload_limit_safety.py:21`, `:56`, `:83`, `:101`, `:144` | 신규 프로세스 invalid env, ZIP 경계/다중 엔트리, 수신 상한, 동시 2건 및 기본값 불변, 실패·취소 슬롯 반환 |
+| `tests/test_autoparse_recovery.py:56`, `:87`, `:114`, `:126` | 양 에디션 기동 훅·실제 워커 저장, 중단 후 재시도, 오래된 순/500건/비활성, 지정 유형 보존 |
+| `tests/test_perfection_hardening.py:64` | 공개 OCR 레이트리밋 검사 mock에 명시적인 `max_bytes` 인자 반영 |
+| `tests/preassess_edition.test.cjs:80`, `:217`, `:240`, `:255` | 누락/null/문자열/0/201/1025/설정 실패, XHR·fetch 413, BUSY 재시도 |
+| `docs/preassess_edition.md:9`, `:19`, `:23`, `:31` | 운영 범위, nginx 280m, 독립된 압축 해제 방어, 복구 상한과 공통 적용 |
+
+### 검수 원문에서 반영하지 않은 제안과 조회 위험
+
+- **목록·상세의 원본 로딩:** `app/main.py:10222`의 `list_documents`는 모든 `DocumentAsset` 컬럼을 조회하며 `:10204`의 크기 계산과 `has_file`에 원본을 사용한다. `app/routers/preassess_edition.py:299`의 `_documents`도 원본 전체를 조회하고 상세 응답 `:850`에서 존재 여부만 사용한다. 큰 원본을 여러 개 올리면 조회/폴링 중 메모리가 커질 수 있다. 요청대로 보고만 하며 수정하지 않았다. 현재 접근 코드를 둔 채 `defer`만 추가하면 해당 필드 접근 때 다시 원본을 읽게 된다.
+- **multipart·외부 저장소 전환:** JSON/base64·DB 인라인 구조를 유지하라는 범위를 넘으므로 미반영했다. 동시 2건 제한은 수신/파싱/저장 경합을 줄이는 조치이며 단일 요청의 메모리 상한 측정이나 여러 워커 전체의 부하 보증은 아니다.
+- **압축 해제 상한·엔트리·데드라인 자동 확대:** 압축폭탄/장시간 처리 방어를 약화시키므로 미반영했다. 현재 별도 환경변수와 기본 상한을 운영 메모에 명시했다. 200MB 단일 파일의 저장과 200MB 압축 해제 허용은 같은 계약이 아니다. ZIP은 두 엔트리 경계 및 25MB 원본 저장을 실제 HTTP로 확인한다.
+- **일반판 화면의 동적 한도 연동:** 이번 요청이 지정한 프런트는 `/pre/`이므로 v4 화면은 수정하지 않았다. `app/static/v4/js/ent-apply-more.js:35`, `:311`, `:467`의 안내·선검사는 여전히 20MB다. 일반판 화면에서 20MB를 초과하는 업로드 안내/허용은 별도 작업이다.
+- **줄바꿈 MIME base64 지원 확대:** 현재 프런트의 FileReader 전송 형식은 줄바꿈 없는 base64다. 입력 형식 변경은 이번 범위에서 제외하고, 기존 길이 검사와 디코드 뒤 실제 바이트 검사를 함께 유지했다.
+
+검증 원문은 `data/preassess-validation/upload-limit-review/`에 보존한다. `focused.log`는 관련 Python 392개 통과, `node.log`는 실제 SPA DOM/전송 하네스 134개 통과 결과다. 실제 브라우저나 nginx를 구동한 검사는 아니다. 최종 HTTP 경계 및 전체 CI 결과는 아래에 기록한다.
+
+추가한 실제 HTTP max+1바이트 검사까지 포함한 경계 테스트는 `2 passed, 353 deselected, 8 warnings in 47.16s`였다(`http-boundaries.log`). 첫 전체 CI는 파일 217 / 통과 216 / 실패 1, 정식 흐름 SRS 133 PASS / 0 FAIL이었다(`ci-8871-initial.log`, 종료 코드 `ci-8871-initial.exit`의 1). 실패 원인은 공개 OCR 레이트리밋 테스트의 mock이 새로 명시한 `max_bytes` 인자를 받지 못한 `TypeError`였다. 테스트 mock 한 줄을 호출 규약에 맞추고 해당 파일 4개 검사 통과를 확인했다(`hardening.log`). 실제 레이트리밋 동작이나 관련 제품 코드는 추가로 변경하지 않았다.
+
+최종 전체 CI를 같은 명령으로 처음부터 다시 실행했다. 아래는 최종 출력의 마지막 결과 부분이며, 전체 원문은 `data/preassess-validation/upload-limit-review/ci-8871.log`에 있다.
+
+```text
+$ PYTHON=/Users/dany/glhac-wt-residual/.venv/bin/python bash tests/run_ci_local.sh 8871
+──────── 파일 217 · 통과 217 · 실패 0 ────────
+전 파일 통과 ✅
+▶ 정식 흐름 서버(:8870) — e2e_srs_cycle
+PASS 133 / FAIL 0
+──────── 격리 실행 rc=0 · 정식 흐름 SRS rc=0 ────────
+```
+
+최종 종료 코드는 `ci-8871.exit`의 **0**이다. 업로드 경계·설정 fallback·기동 복구·수정된 레이트리밋 mock이 모두 이 최종 실행에 포함됐다. `git diff --check`도 통과했다. 변경 파일은 위 표에 있는 제품 코드·문서·테스트뿐이며 커밋하지 않았다.

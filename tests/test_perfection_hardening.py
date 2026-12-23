@@ -61,7 +61,7 @@ def test_public_ocr_extract_dedicated_rate_limit(monkeypatch):
     monkeypatch.setenv("GLHAC_PUBLIC_OCR_RPM", "2")
     monkeypatch.setattr(m, "_PUBLIC_OCR_HITS", {})
     monkeypatch.setattr(m, "_RL_WRITE_HITS", {})
-    monkeypatch.setattr(m, "_validate_upload", lambda b64, fn: _SAMPLE_TEXT_B64)
+    monkeypatch.setattr(m, "_validate_upload", lambda b64, fn, max_bytes, *, public: _SAMPLE_TEXT_B64)
     monkeypatch.setattr(
         m,
         "_cached_auth_ocr_extract",

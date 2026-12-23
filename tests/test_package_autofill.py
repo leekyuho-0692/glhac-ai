@@ -1,4 +1,11 @@
 """운영 패키지 회귀: 실제 추출→집계→재처리/업로드 저장 경로, 외부 AI는 고정 응답."""
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import base64
 import copy
 import io

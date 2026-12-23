@@ -216,6 +216,20 @@ def _double_negation(key, match):
                     r"(?:것이라고|것이\s*아니라고)\s*할\s*수\s*없)", key[match.end():])))
 
 
+def negated_declarations(text):
+    """Keep negative assertions as evidence, without treating them as certification."""
+    pattern = _CACHE["negated"] or _negation_pattern()
+    out = []
+    for sentence in re.split(r"(?<=[.!?])\s+|\n\s*\n", text or ""):
+        key = _norm_key(sentence)
+        for match in pattern.finditer(key):
+            if not _double_negation(key, match):
+                item = {"declaration": match[0], "evidence": sentence.strip(), "reason": "negative_declaration"}
+                if item not in out:
+                    out.append(item)
+    return out
+
+
 def _mask_with_boundary(match):
     """Keep offsets/newlines and stop negation crossing an excluded span."""
     masked = re.sub(r"[^\r\n]", " ", match[0])
@@ -334,6 +348,12 @@ def _generic_alcohol_alias(alias, item):
 
 def _without_non_ethanol_alcohols(key):
     """Mask only explicitly named non-ethanol chemicals; unknown modifiers remain."""
+    # Every allowed chemical contains one of these labels. Skip the full
+    # expression for long numeric metadata without changing any matches.
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        folded = key.casefold()
+        if not any(label in folded for label in ("alcohol", "alkohol", "ethanol", "알코올", "알콜", "에탄올")):
+            return key
     # Keep an item boundary so removing a chemical cannot extend a preceding
     # negation to a separate risk ("no Benzyl Alcohol ethanol").
     return _NON_ETHANOL_ALCOHOLS.sub(";", key)
@@ -618,7 +638,7 @@ _RE_HIGH2 = re.compile("|".join(re.escape(t) for t in _HIGH2_WORDS + _HIGH2_KORE
 # The 301/1360 audit includes phosphate spellings fosfat/posfat and the OCR forms
 # "Metaf osfat" / "Bulfate". Never mask a whole token or the original HIGH1 input.
 _RE_HIGH2_NONRISK = re.compile(r"sulfat|sulphat|fosfat|posfat|metaf\s+osfat|bulfate|cowberry")
-_RE_MED = re.compile(r"enzyme|microbial|fermentation|flavo[u]?r|glycerin|glycerol|emulsifier|mono|diglyceride|e471|ethanol|alcohol|solvent|oleic|stearic|polysorbate|lecithin|colou?r|carmine|cochineal|코치닐|카민")
+_RE_MED = re.compile(r"enzyme|microbial|fermentation|flavo[u]?r|glycerin|glycerol|emulsifier|mono|diglyceride|e471|ethanol|alcohol|solvent|oleic|stearic|polysorbate|lecithin|colou?r(?!less)|carmine|cochineal|코치닐|카민")
 
 
 _CAS_NUMBER = re.compile(r"(?<![\w.-])([1-9][0-9]{1,6}-[0-9]{2}-[0-9])(?![\w-]|\.[0-9])")
@@ -1219,6 +1239,7 @@ def screen_text(text):
     haram = [h for h in hits if h["status"] == "haram"]
     return {"keyword_risk": risk, "ontology_hits": hits, "haram_hits": haram,
             "context_exclusions": exclusions,
+            **({"negated_hits": negated_declarations(text)} if os.environ.get("GLHAC_EDITION") == "preassess" else {}),
             "verdict": "high" if (haram or risk == "high") else risk}
 
 # ===================== 성분 설명 (판정 근거 + 해설) =====================

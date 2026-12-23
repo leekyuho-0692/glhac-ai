@@ -1,4 +1,11 @@
 """301 aliases retain source-row identity, ambiguity gates and risk precedence."""
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import json
 from pathlib import Path
 from types import SimpleNamespace

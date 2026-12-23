@@ -50,6 +50,7 @@ from .ontology_seed import seed
 # 종결 케이스의 예외는 메서드·라우트 단위로만 허용한다. 정지/재개는 종결이
 # 아닌 발급 케이스에서만 가능하며, 철회는 이미 종결된 신청의 인증서도 무효화한다.
 CLOSED_CASE_WRITE_EXCEPTIONS = {
+    ("POST", "/pe/cases/{case_id}/reopen-duplicate"): "관리자 사유·감사 기반 중복 종료 복원",
     ("POST", "/cases/{case_id}/fatwa/document"): "결정문 조회(조회 감사로그만 기록)",
     ("POST", "/cases/{case_id}/certificate/revoke"): "남아 있는 인증서의 철회 요청",
 }
@@ -203,6 +204,69 @@ async def _case_write_guard(request: Request, db: Session = Depends(get_db)):
 import os as _os
 # 운영 노출 차단: 개발 모드가 아니면 docs 비활성화 (A7)
 _docs_enabled = _os.environ.get("GLHAC_DEV") == "1" or _os.environ.get("GLHAC_API_DOCS") == "1"
+
+
+class _UploadMemoryGuardMiddleware:
+    """20MB 초과·크기 미상 요청은 2슬롯. ZIP 스트리밍은 본문 수신까지만 점유한다."""
+    def __init__(self, app):
+        self.app = app
+        self.slots = threading.BoundedSemaphore(2)
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "").rstrip("/")
+        if (scope["type"] != "http" or scope.get("method") != "POST"
+                or os.environ.get("GLHAC_EDITION") != "preassess"
+                or _upload_limit() <= _PUBLIC_UPLOAD_MAX_BYTES
+                or not re.fullmatch(r"/cases/[^/]+/(?:documents|intake-zip(?:-stream)?|parse-file|"
+                                    r"materials/(?:[^/]+/evidence|from-label-b64))", path)):
+            return await self.app(scope, receive, send)
+        limit = (_upload_limit() + 2) // 3 * 4 + 64 * 1024
+        detail = {"code": "UPLOAD_TOO_LARGE", "max_bytes": _upload_limit()}
+        declared = None
+        for key, value in scope.get("headers", []):
+            if key.lower() == b"content-length":
+                try:
+                    declared = int(value)
+                    if declared > limit:
+                        return await JSONResponse(status_code=413, content={"detail": detail})(scope, receive, send)
+                    if declared < 0:
+                        declared = None
+                except ValueError:
+                    pass
+        large = declared is None or declared > _PUBLIC_UPLOAD_MAX_BYTES
+        held = large and self.slots.acquire(blocking=False)
+        if large and not held:
+            return await JSONResponse(status_code=429, headers={"Retry-After": "5"}, content={"detail": {
+                "code": "BUSY", "message": "업로드 처리 중입니다. 잠시 후 다시 시도하세요.",
+                "retry_after": 5}})(scope, receive, send)
+        size = 0
+        # A forged small Content-Length cannot bypass the large-body slot.
+        receive_limit = min(limit, declared) if declared is not None else limit
+
+        def release():
+            nonlocal held
+            if held:
+                self.slots.release()
+                held = False
+
+        async def bounded_receive():
+            nonlocal size
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > receive_limit:
+                    # FastAPI의 HTTP 예외 처리로 전달한다. 별도 본문 복사/버퍼는 만들지 않는다.
+                    raise HTTPException(413, detail)
+                if not message.get("more_body", False) and path.endswith("/intake-zip-stream"):
+                    release()
+            return message
+
+        try:
+            await self.app(scope, bounded_receive, send)
+        finally:
+            release()
+
+
 app = FastAPI(
     dependencies=[Depends(_case_write_guard)],
     title="GL-HAC AI Dual-Pathway API",
@@ -211,6 +275,9 @@ app = FastAPI(
     redoc_url="/redoc" if _docs_enabled else None,
     openapi_url="/openapi.json" if _docs_enabled else None
 )
+
+# receive 예외가 FastAPI에 직접 도달하도록 가장 안쪽 사용자 미들웨어로 등록한다.
+app.add_middleware(_UploadMemoryGuardMiddleware)
 
 # GZip 압축 — 451KB index.html 등 정적/JSON 응답 전송 최적화(1KB 이상만 압축).
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -267,13 +334,14 @@ async def _observability_mw(request: Request, call_next):
 _RL_WRITE_WINDOW = 60
 _RL_WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _RL_WRITE_HITS = {}   # actor_key -> [timestamps] (인메모리·단일프로세스)
-_RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract"}
+_RL_PUBLIC_PATHS = {"/auth/register", "/auth/ocr-extract", "/pe/quick-check", "/pe/quick-check/extract"}
 
-# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 20MiB 원본의
+# JSON 파싱/스키마 검증보다 먼저 실제 수신 바이트를 제한한다. OCR과 가입 등록증은 고정 20MB 원본의
 # base64 팽창과 JSON/data-URL 여유를 허용하고, 일반 공개 인증 요청은 64KiB로 제한한다.
 _PUBLIC_BODY_MAX_BYTES = 64 * 1024
-_PUBLIC_UPLOAD_BODY_MAX_BYTES = (intake.UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
-_PUBLIC_UPLOAD_PATHS = {"/auth/ocr-extract", "/auth/register"}
+_PUBLIC_UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+_PUBLIC_UPLOAD_BODY_MAX_BYTES = (_PUBLIC_UPLOAD_MAX_BYTES + 2) // 3 * 4 + 64 * 1024
+_PUBLIC_UPLOAD_PATHS = {"/auth/ocr-extract", "/auth/register", "/pe/quick-check/extract"}
 
 
 class _PublicBodyLimitMiddleware:
@@ -283,7 +351,8 @@ class _PublicBodyLimitMiddleware:
     async def __call__(self, scope, receive, send):
         path = scope.get("path", "").rstrip("/")
         if (scope["type"] != "http" or scope.get("method") not in _RL_WRITE_METHODS
-                or not path.startswith("/auth/")):
+                or not (path.startswith("/auth/") or (scope.get("method") == "POST"
+                        and path in {"/pe/quick-check", "/pe/quick-check/extract"}))):
             return await self.app(scope, receive, send)
         limit = _PUBLIC_UPLOAD_BODY_MAX_BYTES if path in _PUBLIC_UPLOAD_PATHS else _PUBLIC_BODY_MAX_BYTES
 
@@ -474,8 +543,11 @@ def _sandboxed_path(raw_path: str) -> str:
 
 
 # 문서 P0(§9.3): 업로드 검증 — 크기·확장자 allowlist·매직바이트 sniff
-_UPLOAD_MAX_BYTES = intake.UPLOAD_MAX_BYTES  # 20MB (SRS NFR-05) — 원본 보관 상한과 같은 상수
+_UPLOAD_MAX_BYTES = intake.UPLOAD_MAX_BYTES  # 기본 20MB (SRS NFR-05) — 원본 보관 상한과 같은 상수
 _UPLOAD_EXT_ALLOW = intake.UPLOAD_EXT_ALLOW
+
+def _upload_limit():
+    return intake._upload_max_bytes(_UPLOAD_MAX_BYTES) if os.environ.get("GLHAC_EDITION") == "preassess" else _UPLOAD_MAX_BYTES
 
 
 def _upload_kind(raw):
@@ -518,8 +590,8 @@ def _valid_ooxml(raw, ext):
             infos = archive.infolist()
             names = {info.filename for info in infos}
             if (len(infos) > 4096 or len(names) != len(infos)
-                    or sum(info.file_size for info in infos) > 5 * _UPLOAD_MAX_BYTES
-                    or any(info.file_size > _UPLOAD_MAX_BYTES or info.flag_bits & 1 for info in infos)
+                    or sum(info.file_size for info in infos) > 5 * _upload_limit()
+                    or any(info.file_size > _upload_limit() or info.flag_bits & 1 for info in infos)
                     or any(n.startswith("/") or "\\" in n or ".." in n.split("/") for n in names)):
                 return False
             # CRC도 본문 전체를 읽어야 확인된다. 큰 파일의 앞부분만 통과시키지 않는다.
@@ -652,7 +724,7 @@ def _valid_ole(raw, ext):
             return out
         def stream(start, length):
             ids = chain(start, fat, count, used)
-            if length > _UPLOAD_MAX_BYTES or len(ids) != (length + size - 1) // size:
+            if length > _upload_limit() or len(ids) != (length + size - 1) // size:
                 raise ValueError("CFB stream length mismatch")
             return b"".join(sector(sid) for sid in ids)[:length]
         directory = b"".join(sector(sid) for sid in chain(u32(48), fat, count, used))
@@ -688,7 +760,7 @@ def _valid_ole(raw, ext):
             if kind == 1:
                 pending.append((child, path + "/"))
                 continue
-            if child != FREE or path in streams or length > _UPLOAD_MAX_BYTES:
+            if child != FREE or path in streams or length > _upload_limit():
                 return False
             if length < 4096:
                 ids = chain(start, mini_fat, len(mini) // 64, mini_used) if length else []
@@ -788,11 +860,16 @@ def _validate_upload_type(raw, filename):
         raise HTTPException(415, {"code": code, "ext": ext, "sniffed": kind})
 
 
-def _validate_upload(file_b64, filename, max_bytes=_UPLOAD_MAX_BYTES):
+def _validate_upload(file_b64, filename, max_bytes=None, *, public=False):
+    """base64 업로드 검증 후 정제된 b64 문자열 반환. 위반 시 400/413/415."""
+    if max_bytes is None:
+        max_bytes = _upload_limit()
     """base64 업로드 검증 후 정제된 b64 문자열 반환. 위반 시 400/413/415."""
     if not isinstance(file_b64, str) or (filename is not None and not isinstance(filename, str)):
         raise HTTPException(400, {"code": "BAD_UPLOAD"})
     b64 = file_b64.split(",")[-1]
+    if (public or os.environ.get("GLHAC_EDITION") == "preassess") and len(b64) > (max_bytes + 2) // 3 * 4:
+        raise HTTPException(413, {"code": "UPLOAD_TOO_LARGE", "max_bytes": max_bytes})
     try:
         raw = base64.b64decode(b64, validate=True)
     except Exception:  # noqa: BLE001
@@ -1057,30 +1134,59 @@ def _seed_auditor_profiles(db):
 
 @app.on_event("startup")
 def _startup():
-    auth.enforce_secret()   # 프로덕션에서 기본 시크릿이면 부팅 차단(토큰 위조 방지)
-    Base.metadata.create_all(bind=engine)
-    _migrate()
-    _ensure_indexes()   # Phase B: 핫 인덱스 + 경합 방지 유니크
-    db = SessionLocal()
-    try:
-        _bootstrap_chain_anchors(db)
-        seed(db)
-        auth.seed_users(db)
-        seed_menus(db)   # 동적 메뉴 시드(idempotent) — 설계서 §10
-        backfill_post_no(db)   # 글번호 없던 기존 문의에 채번(한 번만 돈다)
-        if os.environ.get("GLHAC_DEV") == "1":
-            _seed_auditor_profiles(db)   # 데모 시드 계정에만 프로필 부여
-        # load_ontology는 ORM 인스턴스를 모듈 캐시에 담으므로 반드시 마지막 —
-        # 이후 commit()이 나면 캐시 객체가 expire되어 DetachedInstanceError가 난다.
-        screening.load_ontology(db)
-    finally:
-        db.close()
-    _autoparse_start()
-    _verify_start()
-    from .routers import preassess_edition as edition
-    if os.environ.get("GLHAC_NOTIFY_WORKER") == "1" and not edition.enabled():
-        import threading
-        threading.Thread(target=_notify_worker_loop, daemon=True).start()
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        auth.enforce_secret()   # 프로덕션에서 기본 시크릿이면 부팅 차단(토큰 위조 방지)
+        Base.metadata.create_all(bind=engine, tables=[table for table in Base.metadata.sorted_tables
+            if table.name != "preassess_quick_check"])
+        _migrate()
+        _ensure_indexes()   # Phase B: 핫 인덱스 + 경합 방지 유니크
+        db = SessionLocal()
+        try:
+            _bootstrap_chain_anchors(db)
+            seed(db)
+            auth.seed_users(db)
+            seed_menus(db)   # 동적 메뉴 시드(idempotent) — 설계서 §10
+            backfill_post_no(db)   # 글번호 없던 기존 문의에 채번(한 번만 돈다)
+            if os.environ.get("GLHAC_DEV") == "1":
+                _seed_auditor_profiles(db)   # 데모 시드 계정에만 프로필 부여
+            # load_ontology는 ORM 인스턴스를 모듈 캐시에 담으므로 반드시 마지막 —
+            # 이후 commit()이 나면 캐시 객체가 expire되어 DetachedInstanceError가 난다.
+            screening.load_ontology(db)
+        finally:
+            db.close()
+        _autoparse_start()
+        _verify_start()
+        from .routers import preassess_edition as edition
+        if os.environ.get("GLHAC_NOTIFY_WORKER") == "1" and not edition.enabled():
+            import threading
+            threading.Thread(target=_notify_worker_loop, daemon=True).start()
+    else:
+        auth.enforce_secret()   # 프로덕션에서 기본 시크릿이면 부팅 차단(토큰 위조 방지)
+        Base.metadata.create_all(bind=engine)
+        _migrate()
+        _ensure_indexes()   # Phase B: 핫 인덱스 + 경합 방지 유니크
+        db = SessionLocal()
+        try:
+            _bootstrap_chain_anchors(db)
+            seed(db)
+            auth.seed_users(db)
+            seed_menus(db)   # 동적 메뉴 시드(idempotent) — 설계서 §10
+            backfill_post_no(db)   # 글번호 없던 기존 문의에 채번(한 번만 돈다)
+            if os.environ.get("GLHAC_DEV") == "1":
+                _seed_auditor_profiles(db)   # 데모 시드 계정에만 프로필 부여
+            # load_ontology는 ORM 인스턴스를 모듈 캐시에 담으므로 반드시 마지막 —
+            # 이후 commit()이 나면 캐시 객체가 expire되어 DetachedInstanceError가 난다.
+            screening.load_ontology(db)
+        finally:
+            db.close()
+        # 복구 문서가 즉시 분석을 마쳐도 후속 검증 큐가 준비되어 있어야 한다.
+        _verify_start()
+        _autoparse_start()
+        _autoparse_recover_pending()
+        from .routers import preassess_edition as edition
+        if os.environ.get("GLHAC_NOTIFY_WORKER") == "1" and not edition.enabled():
+            import threading
+            threading.Thread(target=_notify_worker_loop, daemon=True).start()
 
 
 # 인증기관 측 역할 — 회사가 아니라 인증기관에 속한다. 조직 경계로 막으면 안 된다.
@@ -1174,18 +1280,31 @@ def _assert_org_access(db, user, org_id, code="FORBIDDEN_ORG"):
 
 def _assigned_case_ids(db, uid):
     """이 사용자가 배정받은 케이스 id — 목록 필터용."""
-    out = set()
-    for e in (db.query(models.WorkflowEvent)
-              .filter(models.WorkflowEvent.action.in_(("ops.auditor_assigned",
-                                                       CONSULTANT_ASSIGN_ACTION))).all()):
-        p = e.payload or {}
-        for k in ("auditor_id", "consultant_id", "user_id", "uid"):
-            if p.get(k) and str(p[k]) == str(uid):
-                out.add(e.case_id)
-    # 서브(동반) 오디터 배정분 — _assigned_staff 와 같은 규칙. 빠져 있으면 서브 오디터가 케이스는
-    # 열어도 그 업체의 시설·할랄감독자 조회(_org_access_ok)와 업무 큐·알림에서 빠진다.
-    out.update(r.case_id for r in db.query(models.CaseAuditor).filter_by(user_id=uid))
-    return out
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """이 사용자가 배정받은 케이스 id — 목록 필터용."""
+        out = set()
+        for e in (db.query(models.WorkflowEvent)
+                  .filter(models.WorkflowEvent.action.in_(("ops.auditor_assigned",
+                                                           CONSULTANT_ASSIGN_ACTION))).all()):
+            p = e.payload or {}
+            for k in ("auditor_id", "consultant_id", "user_id", "uid"):
+                if p.get(k) and str(p[k]) == str(uid):
+                    out.add(e.case_id)
+        return out
+    else:
+        """이 사용자가 배정받은 케이스 id — 목록 필터용."""
+        out = set()
+        for e in (db.query(models.WorkflowEvent)
+                  .filter(models.WorkflowEvent.action.in_(("ops.auditor_assigned",
+                                                           CONSULTANT_ASSIGN_ACTION))).all()):
+            p = e.payload or {}
+            for k in ("auditor_id", "consultant_id", "user_id", "uid"):
+                if p.get(k) and str(p[k]) == str(uid):
+                    out.add(e.case_id)
+        # 서브(동반) 오디터 배정분 — _assigned_staff 와 같은 규칙. 빠져 있으면 서브 오디터가 케이스는
+        # 열어도 그 업체의 시설·할랄감독자 조회(_org_access_ok)와 업무 큐·알림에서 빠진다.
+        out.update(r.case_id for r in db.query(models.CaseAuditor).filter_by(user_id=uid))
+        return out
 
 
 def _assert_case_access(db, user, c):
@@ -1210,6 +1329,8 @@ def _assert_case_access(db, user, c):
         raise HTTPException(403, {"code": "ORG_FORBIDDEN", "hint": "현재 배정된 동반자만 볼 수 있습니다"})
     if role in CERTIFIER_ROLES:
         return
+    if role == "auditor" and os.environ.get("GLHAC_EDITION") == "preassess":
+        return  # 2026-12-21 사용자 지시: 사전심사판에서는 오디터 모두가 확인한다(본 앱은 배정 그대로)
     if c.org_id == user.get("org_id"):
         return
     if _is_my_client_org(db, user, c.org_id):
@@ -1342,23 +1463,48 @@ _PROFILE_IDENTITY_FIELDS = {"company_name_ko", "company_name_en", "corporate_reg
 
 def _assert_unique_case_identity(db, c):
     """회사명만 바꿔도 최종 회사명·번호 쌍으로 검사한다(수동·OCR·확인대기 공통)."""
-    key = schemas.normalize_nib(c.nib) if c.nib else None
-    if not key:
-        return
-    candidates = list(db.query(models.CaseApplication).filter(models.CaseApplication.nib.isnot(None)))
-    candidates += [x for x in db.new if isinstance(x, models.CaseApplication)]
-    for other in candidates:
-        if other is c or (c.case_id and other.case_id == c.case_id):
-            continue
-        if schemas.normalize_nib(other.nib or "") != key:
-            continue
-        same_company = (other.org_id, (other.company_name or "").strip()) == (c.org_id, (c.company_name or "").strip())
-        # 갱신은 원 인증서를 보존하면서 변경을 심사받는 별도 신청이다. 같은 업체의
-        # 갱신 계보 안에서만 상호 정정을 허용한다(다른 업체의 번호는 여전히 충돌).
-        related = (other.org_id == c.org_id and c.case_id and other.case_id
-                   and _renewal_root(db, c.case_id) == _renewal_root(db, other.case_id))
-        if not (same_company or related):
-            raise HTTPException(409, {"code": "NIB_ALREADY_USED", "used_by": other.company_name})
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """회사명만 바꿔도 최종 회사명·번호 쌍으로 검사한다(수동·OCR·확인대기 공통)."""
+        key = schemas.normalize_nib(c.nib) if c.nib else None
+        if not key:
+            return
+        candidates = list(db.query(models.CaseApplication).filter(models.CaseApplication.nib.isnot(None)))
+        candidates += [x for x in db.new if isinstance(x, models.CaseApplication)]
+        for other in candidates:
+            if other is c or (c.case_id and other.case_id == c.case_id):
+                continue
+            if schemas.normalize_nib(other.nib or "") != key:
+                continue
+            same_company = (other.org_id, (other.company_name or "").strip()) == (c.org_id, (c.company_name or "").strip())
+            # 갱신은 원 인증서를 보존하면서 변경을 심사받는 별도 신청이다. 같은 업체의
+            # 갱신 계보 안에서만 상호 정정을 허용한다(다른 업체의 번호는 여전히 충돌).
+            related = (other.org_id == c.org_id and c.case_id and other.case_id
+                       and _renewal_root(db, c.case_id) == _renewal_root(db, other.case_id))
+            if not (same_company or related):
+                raise HTTPException(409, {"code": "NIB_ALREADY_USED", "used_by": other.company_name})
+    else:
+        """회사명만 바꿔도 최종 회사명·번호 쌍으로 검사한다(수동·OCR·확인대기 공통)."""
+        key = schemas.normalize_nib(c.nib) if c.nib else None
+        if not key:
+            return
+        candidates = list(db.query(models.CaseApplication).filter(models.CaseApplication.nib.isnot(None)))
+        candidates += [x for x in db.new if isinstance(x, models.CaseApplication)]
+        for other in candidates:
+            if other is c or (c.case_id and other.case_id == c.case_id):
+                continue
+            if schemas.normalize_nib(other.nib or "") != key:
+                continue
+            same_company = (other.org_id, (other.company_name or "").strip()) == (c.org_id, (c.company_name or "").strip())
+            # 갱신은 원 인증서를 보존하면서 변경을 심사받는 별도 신청이다. 같은 업체의
+            # 갱신 계보 안에서만 상호 정정을 허용한다(다른 업체의 번호는 여전히 충돌).
+            related = (other.org_id == c.org_id and c.case_id and other.case_id
+                       and _renewal_root(db, c.case_id) == _renewal_root(db, other.case_id))
+            if not (same_company or related):
+                exc = HTTPException(409, {"code": "NIB_ALREADY_USED", "message": "사업자번호 확인이 필요합니다"})
+                # Internal provenance only; never add another case ID to an HTTP detail.
+                exc.used_case_id = other.case_id
+                exc.used_by = other.company_name
+                raise exc
 
 
 @event.listens_for(SessionLocal, "before_flush")
@@ -1722,6 +1868,11 @@ PROBLEM_DOC_MSG = {
         "en": ("An error occurred during automatic document analysis.", "The required application information may not have been fully extracted.", "Ask the reviewer to retry the analysis or check the required information manually."),
         "id": ("Terjadi kesalahan saat analisis dokumen otomatis.", "Informasi yang diperlukan untuk permohonan mungkin belum diambil seluruhnya.", "Minta petugas mengulangi analisis atau periksa informasi yang diperlukan secara manual."),
     },
+    "PARSE_FAILED": {
+        "ko": ("분석 실패 — 담당자 확인", "담당자가 원본을 확인하거나 재처리할 수 있습니다."),
+        "en": ("Analysis failed — reviewer check required", "The reviewer can check the original or retry analysis."),
+        "id": ("Analisis gagal — perlu pemeriksaan petugas", "Petugas dapat memeriksa dokumen asli atau mengulangi analisis."),
+    },
     "VERIFY_ERROR": {
         "ko": ("자동 검증을 완료하지 못했습니다.", "담당자가 확인합니다 — 업체 조치 불필요."),
         "en": ("Automatic verification could not be completed.", "The reviewer will check it — no company action is required."),
@@ -1875,9 +2026,14 @@ _PKG_LABEL = {"company": "업체 정보", "product": "제품", "material": "성�
 
 
 def _document_content_ok(d):
-    fields = d.fields or {}
-    return bool((d.text_full or d.text_excerpt or "").strip()) and not any(
-        fields.get(k) for k in ("_empty", "_ocr_error", "_llm_error"))
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        fields = d.fields or {}
+        return bool((d.text_full or d.text_excerpt or "").strip()) and not any(
+            fields.get(k) for k in ("_empty", "_ocr_error", "_llm_error"))
+    else:
+        fields = d.fields or {}
+        return bool((d.text_full or d.text_excerpt or "").strip()) and not any(
+            fields.get(k) for k in ("_empty", "_ocr_error", "_llm_error", "_parse_error"))
 
 
 def _document_parse_warnings(d):
@@ -2000,86 +2156,171 @@ _problem_doc_notify_lock = threading.Lock()
 
 def _problem_document_reasons(document, measurements=()):
     """저장 문서·출처 측정값 → 안내 사유. 공급사 인증서 만료일은 참고 정보다."""
-    fields = document.fields or {}
-    supplier_certificate = getattr(document, "doc_type", None) == "halal_certificate"
-    reasons = []
-    error = fields.get("_ocr_error")
-    primary = {"TIMEOUT": "OCR_FAILED", "ERROR": "OCR_FAILED",
-               "ENCRYPTED": "ENCRYPTED", "CORRUPT": "CORRUPT", "BOMB": "BOMB"}.get(error)
-    text = document.text_full if document.text_full is not None else document.text_excerpt
-    if not primary and document.content_b64 and not (text or "").strip():
-        primary = "EMPTY_TEXT"
-    if not primary and document.confidence is not None and document.confidence < PKG_UNREADABLE_CONF:
-        primary = "LOW_CONFIDENCE"
-    if primary:
-        reasons.append({"code": primary, "params": {}})
-    missing = [key for key in fields.get("_missing_fields") or []
-               if not (supplier_certificate and key == "expiry_date")]
-    if missing:
-        reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(missing)}})
-    from .cert_verify import certificate_evidence_issues, evidence_verification
-    cert_issues = certificate_evidence_issues({"fields": fields, "text": text,
-        "text_excerpt": document.text_excerpt,
-        "filename": getattr(document, "filename", ""), "doc_type": getattr(document, "doc_type", None),
-        "review_status": getattr(document, "review_status", None)}, honor_review=False)
-    if "invalid_status" in cert_issues:
-        reasons.append({"code": "CERT_NOT_VALID", "params": {}})
-    for issue, code in (("expired", "CERT_EXPIRED"), ("expiry_unknown", "CERT_EXPIRY_UNKNOWN")):
-        if not supplier_certificate and issue in cert_issues:
-            reasons.append({"code": code, "params": {}})
-    if "identifier" in cert_issues:
-        reasons.append({"code": "VERIFY_WARN", "params": {"fields": "cert_no"}})
-    if "issuer" in cert_issues:
-        reasons.append({"code": "VERIFY_WARN", "params": {"fields": "issuer"}})
-    if fields.get("_scope_pending"):
-        reasons.append({"code": "VERIFY_WARN", "params": {"fields": "material_names / product_names (scope pending)"}})
-    # 추출/AI 입력 상한은 시스템 제약이다. 업체 보완 요청 사유로 쓰지 않는다.
-    verify = fields.get("_verify") or {}
-    if supplier_certificate and getattr(document, "review_status", None) != "approved":
-        verify = evidence_verification({"doc_type": document.doc_type, "fields": fields})
-    if verify.get("llm_error"):
-        reasons.append({"code": "VERIFY_ERROR", "params": {}})
-    issues = [x for x in (verify.get("field_issues") or []) if isinstance(x, dict)
-              and x.get("code") != "partial_verification"]
-    if verify.get("verdict") == "fail":
-        details = ["%s: %s" % (x.get("field") or "?", x.get("issue") or x.get("code") or "?") for x in issues]
-        reasons.append({"code": "VERIFY_FAILED", "params": {"fields": "; ".join(details) or verify.get("summary") or "?"}})
-        if verify.get("applicant_action_required") and any(x.get("code") == "document_type_mismatch" for x in issues):
-            reasons[-1]["params"]["action_required"] = True
-    important = [x for x in issues if x.get("field") in (
-        "cert_no", "certificate_no", "nib", "business_reg_no", "factory_reg_no", "corporate_reg_no", "company_name",
-        "expiry_date", "issuer", "material_names", "ingredients", "scope", "factory_address", "product_names", "document")
-        and x.get("code") != "company_name_mismatch"]
-    # 소유권 불일치와 AI 경고는 담당자가 먼저 검토한다.
-    if verify.get("verdict") != "fail" and (verify.get("doc_type_ok") is False or verify.get("advisory") or
-                                           (verify.get("verdict") == "warn" and important)):
-        keys = (["doc_type"] if verify.get("doc_type_ok") is False else []) + [x["field"] for x in important]
-        keys += [x["field"] for x in verify.get("advisory", []) if isinstance(x, dict) and x.get("field")]
-        reasons.append({"code": "VERIFY_WARN", "params": {"fields": ", ".join(dict.fromkeys(keys))}})
-    ownership = ["%s: %s" % (x.get("field") or "company_name", x.get("issue") or x["code"])
-                 for x in issues if x.get("code") == "company_name_mismatch"]
-    # H1~H3 실제 저장 키. 사람 확인으로 해결한 conflicts는 재요청하지 않는다.
-    ownership += ["%s: %s" % (x.get("field") or "?", x["reason"])
-                  for x in ((fields.get("_autofill") or {}).get("conflicts") or [])
-                  if isinstance(x, dict) and x.get("status", "pending") == "pending" and
-                  x.get("reason") in ("nib_conflict", "company_conflict", "ownership_unconfirmed", "factory_conflict")]
-    if ownership:
-        reasons.append({"code": "OWNERSHIP_MISMATCH", "params": {"fields": "; ".join(ownership)}})
-    if fields.get("_llm_error"):
-        reasons.append({"code": "AI_ERROR", "params": {}})
-    if fields.get("_original_not_stored"):
-        reasons.append({"code": "ORIGINAL_NOT_STORED", "params": {}})
-    if any(x.document_id == document.document_id and x.param_key == "pork_dna"
-           and x.verdict == "review" for x in measurements):
-        reasons.append({"code": "PORK_DNA_UNCLEAR", "params": {}})
-    if any(x.document_id == document.document_id and x.param_key in QUANT_CRITERIA
-           and x.param_key != "pork_dna" and _measurement_verdict(x, document=document) == "review"
-           for x in measurements):
-        reasons.append({"code": "QUANT_REVIEW", "params": {}})
-    if any(x.document_id == document.document_id and x.param_key in QUANT_CRITERIA
-           and _measurement_verdict(x, document=document) == "fail" for x in measurements):
-        reasons.append({"code": "QUANT_FAIL", "params": {}})
-    return reasons
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """저장 문서·출처 측정값 → 안내 사유. 공급사 인증서 만료일은 참고 정보다."""
+        fields = document.fields or {}
+        supplier_certificate = getattr(document, "doc_type", None) == "halal_certificate"
+        reasons = []
+        error = fields.get("_ocr_error")
+        primary = {"TIMEOUT": "OCR_FAILED", "ERROR": "OCR_FAILED",
+                   "ENCRYPTED": "ENCRYPTED", "CORRUPT": "CORRUPT", "BOMB": "BOMB"}.get(error)
+        text = document.text_full if document.text_full is not None else document.text_excerpt
+        if not primary and document.content_b64 and not (text or "").strip():
+            primary = "EMPTY_TEXT"
+        if not primary and document.confidence is not None and document.confidence < PKG_UNREADABLE_CONF:
+            primary = "LOW_CONFIDENCE"
+        if primary:
+            reasons.append({"code": primary, "params": {}})
+        missing = [key for key in fields.get("_missing_fields") or []
+                   if not (supplier_certificate and key == "expiry_date")]
+        if missing:
+            reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(missing)}})
+        from .cert_verify import certificate_evidence_issues, evidence_verification
+        cert_issues = certificate_evidence_issues({"fields": fields, "text": text,
+            "text_excerpt": document.text_excerpt,
+            "filename": getattr(document, "filename", ""), "doc_type": getattr(document, "doc_type", None),
+            "review_status": getattr(document, "review_status", None)}, honor_review=False)
+        if "invalid_status" in cert_issues:
+            reasons.append({"code": "CERT_NOT_VALID", "params": {}})
+        for issue, code in (("expired", "CERT_EXPIRED"), ("expiry_unknown", "CERT_EXPIRY_UNKNOWN")):
+            if not supplier_certificate and issue in cert_issues:
+                reasons.append({"code": code, "params": {}})
+        if "identifier" in cert_issues:
+            reasons.append({"code": "VERIFY_WARN", "params": {"fields": "cert_no"}})
+        if "issuer" in cert_issues:
+            reasons.append({"code": "VERIFY_WARN", "params": {"fields": "issuer"}})
+        if fields.get("_scope_pending"):
+            reasons.append({"code": "VERIFY_WARN", "params": {"fields": "material_names / product_names (scope pending)"}})
+        # 추출/AI 입력 상한은 시스템 제약이다. 업체 보완 요청 사유로 쓰지 않는다.
+        verify = fields.get("_verify") or {}
+        if supplier_certificate and getattr(document, "review_status", None) != "approved":
+            verify = evidence_verification({"doc_type": document.doc_type, "fields": fields})
+        if verify.get("llm_error"):
+            reasons.append({"code": "VERIFY_ERROR", "params": {}})
+        issues = [x for x in (verify.get("field_issues") or []) if isinstance(x, dict)
+                  and x.get("code") != "partial_verification"]
+        if verify.get("verdict") == "fail":
+            details = ["%s: %s" % (x.get("field") or "?", x.get("issue") or x.get("code") or "?") for x in issues]
+            reasons.append({"code": "VERIFY_FAILED", "params": {"fields": "; ".join(details) or verify.get("summary") or "?"}})
+            if verify.get("applicant_action_required") and any(x.get("code") == "document_type_mismatch" for x in issues):
+                reasons[-1]["params"]["action_required"] = True
+        important = [x for x in issues if x.get("field") in (
+            "cert_no", "certificate_no", "nib", "business_reg_no", "factory_reg_no", "corporate_reg_no", "company_name",
+            "expiry_date", "issuer", "material_names", "ingredients", "scope", "factory_address", "product_names", "document")
+            and x.get("code") != "company_name_mismatch"]
+        # 소유권 불일치와 AI 경고는 담당자가 먼저 검토한다.
+        if verify.get("verdict") != "fail" and (verify.get("doc_type_ok") is False or verify.get("advisory") or
+                                               (verify.get("verdict") == "warn" and important)):
+            keys = (["doc_type"] if verify.get("doc_type_ok") is False else []) + [x["field"] for x in important]
+            keys += [x["field"] for x in verify.get("advisory", []) if isinstance(x, dict) and x.get("field")]
+            reasons.append({"code": "VERIFY_WARN", "params": {"fields": ", ".join(dict.fromkeys(keys))}})
+        ownership = ["%s: %s" % (x.get("field") or "company_name", x.get("issue") or x["code"])
+                     for x in issues if x.get("code") == "company_name_mismatch"]
+        # H1~H3 실제 저장 키. 사람 확인으로 해결한 conflicts는 재요청하지 않는다.
+        ownership += ["%s: %s" % (x.get("field") or "?", x["reason"])
+                      for x in ((fields.get("_autofill") or {}).get("conflicts") or [])
+                      if isinstance(x, dict) and x.get("status", "pending") == "pending" and
+                      x.get("reason") in ("nib_conflict", "company_conflict", "ownership_unconfirmed", "factory_conflict")]
+        if ownership:
+            reasons.append({"code": "OWNERSHIP_MISMATCH", "params": {"fields": "; ".join(ownership)}})
+        if fields.get("_llm_error"):
+            reasons.append({"code": "AI_ERROR", "params": {}})
+        if fields.get("_original_not_stored"):
+            reasons.append({"code": "ORIGINAL_NOT_STORED", "params": {}})
+        if any(x.document_id == document.document_id and x.param_key == "pork_dna"
+               and x.verdict == "review" for x in measurements):
+            reasons.append({"code": "PORK_DNA_UNCLEAR", "params": {}})
+        if any(x.document_id == document.document_id and x.param_key in QUANT_CRITERIA
+               and x.param_key != "pork_dna" and _measurement_verdict(x, document=document) == "review"
+               for x in measurements):
+            reasons.append({"code": "QUANT_REVIEW", "params": {}})
+        if any(x.document_id == document.document_id and x.param_key in QUANT_CRITERIA
+               and _measurement_verdict(x, document=document) == "fail" for x in measurements):
+            reasons.append({"code": "QUANT_FAIL", "params": {}})
+        return reasons
+    else:
+        """저장 문서·출처 측정값 → 안내 사유. 공급사 인증서 만료일은 참고값."""
+        fields = document.fields or {}
+        reasons = []
+        error = fields.get("_ocr_error")
+        primary = "PARSE_FAILED" if fields.get("_parse_error") else {"TIMEOUT": "OCR_FAILED", "ERROR": "OCR_FAILED",
+                   "ENCRYPTED": "ENCRYPTED", "CORRUPT": "CORRUPT", "BOMB": "BOMB"}.get(error)
+        text = document.text_full if document.text_full is not None else document.text_excerpt
+        if not primary and document.content_b64 and not (text or "").strip():
+            primary = "EMPTY_TEXT"
+        if not primary and document.confidence is not None and document.confidence < PKG_UNREADABLE_CONF:
+            primary = "LOW_CONFIDENCE"
+        if primary:
+            reasons.append({"code": primary, "params": {}})
+        supplier_certificate = getattr(document, "doc_type", None) == "halal_certificate"
+        missing = [key for key in (fields.get("_missing_fields") or []) if not (supplier_certificate and key == "expiry_date")]
+        if missing:
+            reasons.append({"code": "FIELDS_MISSING", "params": {"fields": ", ".join(missing)}})
+        from .cert_verify import certificate_evidence_issues, evidence_verification
+        cert_issues = certificate_evidence_issues({"fields": fields, "text": text,
+            "filename": getattr(document, "filename", ""), "doc_type": getattr(document, "doc_type", None)})
+        if "invalid_status" in cert_issues:
+            reasons.append({"code": "CERT_NOT_VALID", "params": {}})
+        if not supplier_certificate:
+            for issue, code in (("expired", "CERT_EXPIRED"), ("expiry_unknown", "CERT_EXPIRY_UNKNOWN")):
+                if issue in cert_issues:
+                    reasons.append({"code": code, "params": {}})
+        if "identifier" in cert_issues:
+            reasons.append({"code": "VERIFY_WARN", "params": {"fields": "cert_no"}})
+        if fields.get("_scope_pending"):
+            reasons.append({"code": "VERIFY_WARN", "params": {"fields": "material_names / product_names (scope pending)"}})
+        # 추출/AI 입력 상한은 시스템 제약이다. 업체 보완 요청 사유로 쓰지 않는다.
+        verify = evidence_verification({"fields": fields, "doc_type": getattr(document, "doc_type", None)})
+        if verify.get("llm_error"):
+            reasons.append({"code": "VERIFY_ERROR", "params": {}})
+        issues = [x for x in (verify.get("field_issues") or []) if isinstance(x, dict)
+                  and x.get("code") != "partial_verification"]
+        from .routers import preassess_edition as edition
+        if edition.enabled() and any(x.get("code") == "company_name_mismatch" for x in issues):
+            from sqlalchemy.orm import object_session
+            session = object_session(document)
+            case = session.get(models.CaseApplication, document.case_id) if session else None
+            if case and edition.company_name_pending(case.company_name):
+                issues = [x for x in issues if x.get("code") != "company_name_mismatch"]
+        if verify.get("verdict") == "fail":
+            details = ["%s: %s" % (x.get("field") or "?", x.get("issue") or x.get("code") or "?") for x in issues]
+            reasons.append({"code": "VERIFY_FAILED", "params": {"fields": "; ".join(details) or verify.get("summary") or "?"}})
+            if verify.get("applicant_action_required") and any(x.get("code") == "document_type_mismatch" for x in issues):
+                reasons[-1]["params"]["action_required"] = True
+        important = [x for x in issues if x.get("field") in (
+            "cert_no", "certificate_no", "nib", "business_reg_no", "factory_reg_no", "corporate_reg_no", "company_name",
+            "expiry_date", "issuer", "material_names", "ingredients", "scope", "factory_address", "product_names", "document")
+            and x.get("code") != "company_name_mismatch"]
+        # 소유권 불일치와 AI 경고는 담당자가 먼저 검토한다.
+        if verify.get("verdict") != "fail" and (verify.get("doc_type_ok") is False or verify.get("advisory") or
+                                               (verify.get("verdict") == "warn" and important)):
+            keys = (["doc_type"] if verify.get("doc_type_ok") is False else []) + [x["field"] for x in important]
+            keys += [x["field"] for x in verify.get("advisory", []) if isinstance(x, dict) and x.get("field")]
+            reasons.append({"code": "VERIFY_WARN", "params": {"fields": ", ".join(dict.fromkeys(keys))}})
+        ownership = ["%s: %s" % (x.get("field") or "company_name", x.get("issue") or x["code"])
+                     for x in issues if x.get("code") == "company_name_mismatch"]
+        # H1~H3 실제 저장 키. 사람 확인으로 해결한 conflicts는 재요청하지 않는다.
+        ownership += ["%s: %s" % (x.get("field") or "?", x.get("code") or x["reason"])
+                      for x in ((fields.get("_autofill") or {}).get("conflicts") or [])
+                      if isinstance(x, dict) and x.get("status", "pending") == "pending" and
+                      x.get("reason") in ("nib_conflict", "company_conflict", "ownership_unconfirmed", "factory_conflict", "identity_conflict")]
+        if ownership:
+            reasons.append({"code": "OWNERSHIP_MISMATCH", "params": {"fields": "; ".join(ownership)}})
+        if fields.get("_llm_error"):
+            reasons.append({"code": "AI_ERROR", "params": {}})
+        if fields.get("_original_not_stored"):
+            reasons.append({"code": "ORIGINAL_NOT_STORED", "params": {}})
+        if any(x.document_id == document.document_id and x.param_key == "pork_dna"
+               and x.verdict == "review" for x in measurements):
+            reasons.append({"code": "PORK_DNA_UNCLEAR", "params": {}})
+        if any(x.document_id == document.document_id and x.param_key in QUANT_CRITERIA
+               and x.param_key != "pork_dna" and _measurement_verdict(x, document=document) == "review"
+               for x in measurements):
+            reasons.append({"code": "QUANT_REVIEW", "params": {}})
+        if any(x.document_id == document.document_id and x.param_key in QUANT_CRITERIA
+               and _measurement_verdict(x, document=document) == "fail" for x in measurements):
+            reasons.append({"code": "QUANT_FAIL", "params": {}})
+        return reasons
 
 
 def _problem_document_explanation(reason, lang="ko"):
@@ -2089,7 +2330,10 @@ def _problem_document_explanation(reason, lang="ko"):
     if reason["code"] == "TRUNCATED":
         params["limits"] = ", ".join(str(x.get("limit", "?")) + copy.get(x.get("kind"), "")
                                     for x in params.get("limits", [])) or copy["unknown"]
-    return " ".join(s.format(**params) for s in PROBLEM_DOC_MSG[reason["code"]][lang])
+    messages = PROBLEM_DOC_MSG[reason["code"]][lang]
+    if reason["code"] == "ORIGINAL_NOT_STORED" and os.environ.get("GLHAC_EDITION") == "preassess":
+        messages = tuple(message.replace("20", str(_upload_limit() // (1024 * 1024))) for message in messages)
+    return " ".join(s.format(**params) for s in messages)
 
 
 def _problem_documents_body(params, lang):
@@ -2496,49 +2740,91 @@ def _save_ai_extraction(db, case_id, source, extracted, confidence=None, evidenc
 
 @automatic
 def _register_from_judgment(db, c, res):
-    from . import screening
-    _assert_scope_open(c)
-    created = []
-    certificates = material_tiers.case_certificates(db, c.case_id)
-    # 온톨로지 매칭 성분 등록
-    for ing in res["ingredients"]:
-        m = models.Material(case_id=c.case_id, name=ing["name"], e_number=ing.get("e_number"),
-                            screen_result=ing["result"], screen_status=ing["status"],
-                            screen_severity=ing["severity"], matched_uid=ing.get("matched_uid"))
-        m, _ = _upsert_material(db, m)
-        created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result,
-                        "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates)})
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        from . import screening
+        _assert_scope_open(c)
+        created = []
+        # 온톨로지 매칭 성분 등록
+        for ing in res["ingredients"]:
+            m = models.Material(case_id=c.case_id, name=ing["name"], e_number=ing.get("e_number"),
+                                screen_result=ing["result"], screen_status=ing["status"],
+                                screen_severity=ing["severity"], matched_uid=ing.get("matched_uid"))
+            m, _ = _upsert_material(db, m)
+            created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result})
 
-    # 미등재 성분(llm_unmatched) 등록 — ontology 판정값으로
-    for unmatched in res.get("llm_unmatched", []):
-        name = unmatched.get("name") if isinstance(unmatched, dict) else unmatched
-        enum = unmatched.get("e_number") if isinstance(unmatched, dict) else None
-        # 미등재 성분의 판정: ontology 스크린 결과 사용
-        sc = screening.screen_raw(name, enum)
-        m = models.Material(case_id=c.case_id, name=name, e_number=enum,
-                            screen_result=sc.get("result"), screen_status=sc.get("status"),
-                            screen_severity=sc.get("severity"), matched_uid=sc.get("matched_uid"))
-        m, _ = _upsert_material(db, m)
-        created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result,
-                        "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates)})
+        # 미등재 성분(llm_unmatched) 등록 — ontology 판정값으로
+        for unmatched in res.get("llm_unmatched", []):
+            name = unmatched.get("name") if isinstance(unmatched, dict) else unmatched
+            enum = unmatched.get("e_number") if isinstance(unmatched, dict) else None
+            # 미등재 성분의 판정: ontology 스크린 결과 사용
+            sc = screening.screen_raw(name, enum)
+            m = models.Material(case_id=c.case_id, name=name, e_number=enum,
+                                screen_result=sc.get("result"), screen_status=sc.get("status"),
+                                screen_severity=sc.get("severity"), matched_uid=sc.get("matched_uid"))
+            m, _ = _upsert_material(db, m)
+            created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result})
 
-    # §7.2 AI 근거저장 — 라벨 판정 원문/신뢰도 보존(Human-in-the-loop 추적)
-    ext = _save_ai_extraction(db, c.case_id, "label_judgment",
-                              {"ingredients": res.get("ingredients"),
-                               "critical_count": res.get("critical_count"),
-                               "pathway_implication": res.get("pathway_implication"),
-                               "llm_error": res.get("llm_error")},
-                              confidence=res.get("confidence"),
-                              evidence=res.get("raw_text") or res.get("explanation", ""),
-                              model_name="ocr_pipeline")
-    sm.record_event(db, c, c.status, c.status, "materials.from_label", "ai", None,
-                    {"count": len(created), "source": "label_ocr", "ai_extraction_id": ext.id,
-                     "llm_error": res.get("llm_error")})
-    db.commit()
-    return {"created": created, "count": len(created),
-            "critical_count": res["critical_count"], "pathway_implication": res["pathway_implication"],
-            "explanation": res.get("explanation", ""), "llm_error": res.get("llm_error"),
-            "ai_extraction_id": ext.id}
+        # §7.2 AI 근거저장 — 라벨 판정 원문/신뢰도 보존(Human-in-the-loop 추적)
+        ext = _save_ai_extraction(db, c.case_id, "label_judgment",
+                                  {"ingredients": res.get("ingredients"),
+                                   "critical_count": res.get("critical_count"),
+                                   "pathway_implication": res.get("pathway_implication"),
+                                   "llm_error": res.get("llm_error")},
+                                  confidence=res.get("confidence"),
+                                  evidence=res.get("raw_text") or res.get("explanation", ""),
+                                  model_name="ocr_pipeline")
+        sm.record_event(db, c, c.status, c.status, "materials.from_label", "ai", None,
+                        {"count": len(created), "source": "label_ocr", "ai_extraction_id": ext.id,
+                         "llm_error": res.get("llm_error")})
+        db.commit()
+        return {"created": created, "count": len(created),
+                "critical_count": res["critical_count"], "pathway_implication": res["pathway_implication"],
+                "explanation": res.get("explanation", ""), "llm_error": res.get("llm_error"),
+                "ai_extraction_id": ext.id}
+    else:
+        from . import screening
+        _assert_scope_open(c)
+        created = []
+        certificates = material_tiers.case_certificates(db, c.case_id)
+        # 온톨로지 매칭 성분 등록
+        for ing in res["ingredients"]:
+            m = models.Material(case_id=c.case_id, name=ing["name"], e_number=ing.get("e_number"),
+                                screen_result=ing["result"], screen_status=ing["status"],
+                                screen_severity=ing["severity"], matched_uid=ing.get("matched_uid"))
+            m, _ = _upsert_material(db, m)
+            created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result,
+                            "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates)})
+
+        # 미등재 성분(llm_unmatched) 등록 — ontology 판정값으로
+        for unmatched in res.get("llm_unmatched", []):
+            name = unmatched.get("name") if isinstance(unmatched, dict) else unmatched
+            enum = unmatched.get("e_number") if isinstance(unmatched, dict) else None
+            # 미등재 성분의 판정: ontology 스크린 결과 사용
+            sc = screening.screen_raw(name, enum)
+            m = models.Material(case_id=c.case_id, name=name, e_number=enum,
+                                screen_result=sc.get("result"), screen_status=sc.get("status"),
+                                screen_severity=sc.get("severity"), matched_uid=sc.get("matched_uid"))
+            m, _ = _upsert_material(db, m)
+            created.append({"material_id": m.material_id, "name": m.name, "result": m.screen_result,
+                            "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates)})
+
+        # §7.2 AI 근거저장 — 라벨 판정 원문/신뢰도 보존(Human-in-the-loop 추적)
+        ext = _save_ai_extraction(db, c.case_id, "label_judgment",
+                                  {"ingredients": res.get("ingredients"),
+                                   "critical_count": res.get("critical_count"),
+                                   "pathway_implication": res.get("pathway_implication"),
+                                   "llm_error": res.get("llm_error")},
+                                  confidence=res.get("confidence"),
+                                  evidence=res.get("raw_text") or res.get("explanation", ""),
+                                  model_name="ocr_pipeline")
+        sm.record_event(db, c, c.status, c.status, "materials.from_label", "ai", None,
+                        {"count": len(created), "source": "label_ocr", "ai_extraction_id": ext.id,
+                         "llm_error": res.get("llm_error")})
+        db.commit()
+        return {"created": created, "count": len(created),
+                "critical_count": res["critical_count"], "pathway_implication": res["pathway_implication"],
+                "explanation": res.get("explanation", ""), "llm_error": res.get("llm_error"),
+                "ai_extraction_id": ext.id}
 
 
 # ---------- health / auth ----------
@@ -2993,33 +3279,62 @@ def system_capabilities():
 
 @app.post("/auth/login")
 def login(body: schemas.LoginReq, request: Request, db: Session = Depends(get_db)):
-    rl_key = auth.normalize_username(body.username)
-    ip = _extract_real_ip(request)
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        rl_key = (body.username or "").lower()
+        ip = _extract_real_ip(request)
 
-    # username 단위 제한 확인
-    if auth.rate_limited(rl_key):
-        raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS", "retry_after_sec": auth._RL_WINDOW})
+        # username 단위 제한 확인
+        if auth.rate_limited(rl_key):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS", "retry_after_sec": auth._RL_WINDOW})
 
-    # IP 단위 제한 확인
-    if auth.rate_limited_by_ip(ip):
-        raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS", "retry_after_sec": auth._IP_RL_WINDOW})
+        # IP 단위 제한 확인
+        if auth.rate_limited_by_ip(ip):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS", "retry_after_sec": auth._IP_RL_WINDOW})
 
-    u = auth.find_user_by_username(db, body.username)
-    # 메일로 받은 임시 비밀번호로도 로그인된다(그 순간 그 값이 새 비밀번호가 됨 — mail_features)
-    if not u or not (auth.verify_pw(body.password, u.password_hash)
-                     or _mail_features.redeem_temp_password(db, u, body.password)):
-        auth.record_attempt(rl_key)
-        auth.record_ip_attempt(ip)
-        raise HTTPException(401, {"code": "BAD_CREDENTIALS"})
-    auth.clear_attempts(rl_key)
-    auth.clear_ip_attempts(ip)
-    if _user_suspended(db, u.user_id):
-        raise HTTPException(403, {"code": "USER_SUSPENDED"})
-    if auth.needs_rehash(u.password_hash):   # 레거시 sha256 → pbkdf2 자동 승격
-        u.password_hash = auth.hash_pw(body.password)
-    u.last_login_at = datetime.utcnow()
-    db.commit()
-    return {**auth.make_tokens(u), "role": u.role, "org_id": u.org_id, "username": u.username}
+        u = db.query(models.User).filter_by(username=body.username).first()
+        # 메일로 받은 임시 비밀번호로도 로그인된다(그 순간 그 값이 새 비밀번호가 됨 — mail_features)
+        if not u or not (auth.verify_pw(body.password, u.password_hash)
+                         or _mail_features.redeem_temp_password(db, u, body.password)):
+            auth.record_attempt(rl_key)
+            auth.record_ip_attempt(ip)
+            raise HTTPException(401, {"code": "BAD_CREDENTIALS"})
+        auth.clear_attempts(rl_key)
+        auth.clear_ip_attempts(ip)
+        if _user_suspended(db, u.user_id):
+            raise HTTPException(403, {"code": "USER_SUSPENDED"})
+        if auth.needs_rehash(u.password_hash):   # 레거시 sha256 → pbkdf2 자동 승격
+            u.password_hash = auth.hash_pw(body.password)
+        u.last_login_at = datetime.utcnow()
+        db.commit()
+        return {**auth.make_tokens(u), "role": u.role, "org_id": u.org_id, "username": u.username}
+    else:
+        rl_key = auth.normalize_username(body.username)
+        ip = _extract_real_ip(request)
+
+        # username 단위 제한 확인
+        if auth.rate_limited(rl_key):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS", "retry_after_sec": auth._RL_WINDOW})
+
+        # IP 단위 제한 확인
+        if auth.rate_limited_by_ip(ip):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS", "retry_after_sec": auth._IP_RL_WINDOW})
+
+        u = auth.find_user_by_username(db, body.username)
+        # 메일로 받은 임시 비밀번호로도 로그인된다(그 순간 그 값이 새 비밀번호가 됨 — mail_features)
+        if not u or not (auth.verify_pw(body.password, u.password_hash)
+                         or _mail_features.redeem_temp_password(db, u, body.password)):
+            auth.record_attempt(rl_key)
+            auth.record_ip_attempt(ip)
+            raise HTTPException(401, {"code": "BAD_CREDENTIALS"})
+        auth.clear_attempts(rl_key)
+        auth.clear_ip_attempts(ip)
+        if _user_suspended(db, u.user_id):
+            raise HTTPException(403, {"code": "USER_SUSPENDED"})
+        if auth.needs_rehash(u.password_hash):   # 레거시 sha256 → pbkdf2 자동 승격
+            u.password_hash = auth.hash_pw(body.password)
+        u.last_login_at = datetime.utcnow()
+        db.commit()
+        return {**auth.make_tokens(u), "role": u.role, "org_id": u.org_id, "username": u.username}
 
 
 
@@ -3049,25 +3364,52 @@ def handoff_login(body: schemas.LoginReq, db: Session = Depends(get_db)):
     """홈페이지(glhac.com)용 로그인 — 토큰 대신 일회용 인계코드만 돌려준다.
 
     토큰이 홈페이지 쪽 자바스크립트에 아예 닿지 않게 한다."""
-    rl_key = auth.normalize_username(body.username)
-    if auth.rate_limited(rl_key):
-        raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS",
-                                  "retry_after_sec": auth._RL_WINDOW})
-    u = auth.find_user_by_username(db, body.username)
-    if not u or not (auth.verify_pw(body.password, u.password_hash)
-                     or _mail_features.redeem_temp_password(db, u, body.password)):
-        auth.record_attempt(rl_key)
-        raise HTTPException(401, {"code": "BAD_CREDENTIALS"})
-    auth.clear_attempts(rl_key)
-    if _user_suspended(db, u.user_id):
-        raise HTTPException(403, {"code": "USER_SUSPENDED"})
-    db.commit()   # 임시 비밀번호로 들어왔으면 교체분 저장
-    _handoff_sweep()
-    code = secrets.token_urlsafe(24)
-    _HANDOFF[code] = (time.time(), {**auth.make_tokens(u), "role": u.role,
-                                    "org_id": u.org_id, "username": u.username})
-    return {"handoff": code, "expires_in": _HANDOFF_TTL,
-            "redirect": "%s%s#handoff=%s" % (APP_BASE_URL.rstrip("/"), _ui_home(), code)}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """홈페이지(glhac.com)용 로그인 — 토큰 대신 일회용 인계코드만 돌려준다.
+
+        토큰이 홈페이지 쪽 자바스크립트에 아예 닿지 않게 한다."""
+        rl_key = (body.username or "").lower()
+        if auth.rate_limited(rl_key):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS",
+                                      "retry_after_sec": auth._RL_WINDOW})
+        u = db.query(models.User).filter_by(username=body.username).first()
+        if not u or not (auth.verify_pw(body.password, u.password_hash)
+                         or _mail_features.redeem_temp_password(db, u, body.password)):
+            auth.record_attempt(rl_key)
+            raise HTTPException(401, {"code": "BAD_CREDENTIALS"})
+        auth.clear_attempts(rl_key)
+        if _user_suspended(db, u.user_id):
+            raise HTTPException(403, {"code": "USER_SUSPENDED"})
+        db.commit()   # 임시 비밀번호로 들어왔으면 교체분 저장
+        _handoff_sweep()
+        code = secrets.token_urlsafe(24)
+        _HANDOFF[code] = (time.time(), {**auth.make_tokens(u), "role": u.role,
+                                        "org_id": u.org_id, "username": u.username})
+        return {"handoff": code, "expires_in": _HANDOFF_TTL,
+                "redirect": "%s%s#handoff=%s" % (APP_BASE_URL.rstrip("/"), _ui_home(), code)}
+    else:
+        """홈페이지(glhac.com)용 로그인 — 토큰 대신 일회용 인계코드만 돌려준다.
+
+        토큰이 홈페이지 쪽 자바스크립트에 아예 닿지 않게 한다."""
+        rl_key = auth.normalize_username(body.username)
+        if auth.rate_limited(rl_key):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS",
+                                      "retry_after_sec": auth._RL_WINDOW})
+        u = auth.find_user_by_username(db, body.username)
+        if not u or not (auth.verify_pw(body.password, u.password_hash)
+                         or _mail_features.redeem_temp_password(db, u, body.password)):
+            auth.record_attempt(rl_key)
+            raise HTTPException(401, {"code": "BAD_CREDENTIALS"})
+        auth.clear_attempts(rl_key)
+        if _user_suspended(db, u.user_id):
+            raise HTTPException(403, {"code": "USER_SUSPENDED"})
+        db.commit()   # 임시 비밀번호로 들어왔으면 교체분 저장
+        _handoff_sweep()
+        code = secrets.token_urlsafe(24)
+        _HANDOFF[code] = (time.time(), {**auth.make_tokens(u), "role": u.role,
+                                        "org_id": u.org_id, "username": u.username})
+        return {"handoff": code, "expires_in": _HANDOFF_TTL,
+                "redirect": "%s%s#handoff=%s" % (APP_BASE_URL.rstrip("/"), _ui_home(), code)}
 
 
 @app.post("/auth/handoff/issue")
@@ -3172,7 +3514,7 @@ def _check_public_ocr_rate_limit(request: Request):
 def auth_ocr_extract(body: schemas.OCRExtractReq, request: Request):
     """공개 자동채움: AI 전체 추출 → 원문/규칙 검산. AI 불가 시에만 규칙 후보 사용."""
     _check_public_ocr_rate_limit(request)
-    raw = base64.b64decode(_validate_upload(body.image_b64, None))
+    raw = base64.b64decode(_validate_upload(body.image_b64, None, max_bytes=_PUBLIC_UPLOAD_MAX_BYTES, public=True))
     result = _cached_auth_ocr_extract(raw, request=request)
     return {k: v for k, v in result.items() if k != "signup_document"}
 
@@ -3261,7 +3603,7 @@ def _save_signup_document(db, case, user, body):
     """등록증을 서류로만 보존한다. 가입 폼·서명 영수증으로 정한 케이스 값은 건드리지 않는다."""
     import hashlib
     filename = intake._nfc(body.biz_doc_filename or "")
-    b64 = _validate_upload(body.biz_doc_b64, filename)
+    b64 = _validate_upload(body.biz_doc_b64, filename, max_bytes=_PUBLIC_UPLOAD_MAX_BYTES, public=True)
     raw = base64.b64decode(b64)
     filename = filename or "upload." + _upload_kind(raw)
     result = _cached_auth_ocr_extract(raw, filename=filename)
@@ -3294,13 +3636,28 @@ def check_username(username: str, request: Request, db: Session = Depends(get_db
     """회원가입 id 중복검사 (자체 DB). SIHALAL 회사 등록조회는 /sihalal/lookup 별도 사용.
 
     IP당 분당 20회 제한 (가입 화면에서만 사용하므로 막지는 않되, 스프레이 방지)."""
-    ip = _extract_real_ip(request)
-    if auth.check_username_rate_limited(ip):
-        raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS"})
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """회원가입 id 중복검사 (자체 DB). SIHALAL 회사 등록조회는 /sihalal/lookup 별도 사용.
 
-    auth.record_username_check(ip)
-    dup = auth.username_exists(db, username)
-    return {"username": username, "available": not dup, "duplicate": dup, "source": "internal"}
+        IP당 분당 20회 제한 (가입 화면에서만 사용하므로 막지는 않되, 스프레이 방지)."""
+        ip = _extract_real_ip(request)
+        if auth.check_username_rate_limited(ip):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS"})
+
+        auth.record_username_check(ip)
+        dup = bool(db.query(models.User).filter_by(username=username).first())
+        return {"username": username, "available": not dup, "duplicate": dup, "source": "internal"}
+    else:
+        """회원가입 id 중복검사 (자체 DB). SIHALAL 회사 등록조회는 /sihalal/lookup 별도 사용.
+
+        IP당 분당 20회 제한 (가입 화면에서만 사용하므로 막지는 않되, 스프레이 방지)."""
+        ip = _extract_real_ip(request)
+        if auth.check_username_rate_limited(ip):
+            raise HTTPException(429, {"code": "TOO_MANY_ATTEMPTS"})
+
+        auth.record_username_check(ip)
+        dup = auth.username_exists(db, username)
+        return {"username": username, "available": not dup, "duplicate": dup, "source": "internal"}
 
 
 def _signup_consultant(db, ident):
@@ -3359,6 +3716,12 @@ def search_signup_consultants(request: Request, q: str = Query(..., min_length=2
 def register(body: schemas.RegisterReq, db: Session = Depends(get_db)):
     if not body.email_consent:
         raise HTTPException(422, {"code": "EMAIL_CONSENT_REQUIRED"})
+    if body.biz_doc_b64:
+        try:
+            _validate_upload(body.biz_doc_b64, body.biz_doc_filename, max_bytes=_PUBLIC_UPLOAD_MAX_BYTES, public=True)
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                raise
     if auth.username_exists(db, body.username):
         raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
     company_name = (body.company_name or "").strip()
@@ -3650,25 +4013,47 @@ _STAFF_SIGNUP_ROLES = ["consultant", "auditor", "fatwa_liaison", "admin"]
 @app.post("/auth/staff-signup")
 def staff_signup(body: schemas.StaffSignupReq, db: Session = Depends(get_db)):
     """스태프 가입 신청(공개) — 대기 상태로만 저장한다. 승인 전 권한 0."""
-    role = (body.requested_role or "").strip()
-    if role not in _STAFF_SIGNUP_ROLES:
-        raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
-    uname = body.username.strip()
-    if auth.username_exists(db, uname):
-        raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
-    dup = (db.query(models.StaffSignupRequest)
-             .filter(func.lower(func.trim(models.StaffSignupRequest.username)) == auth.normalize_username(uname),
-                     models.StaffSignupRequest.status == "pending").first())
-    if dup:
-        raise HTTPException(409, {"code": "SIGNUP_PENDING",
-                                  "message": "이미 승인 대기 중인 신청이 있습니다"})
-    req = models.StaffSignupRequest(
-        username=uname, password_hash=auth.hash_pw(body.password),
-        requested_role=role, display_name=(body.display_name or None),
-        note=(body.note or None), status="pending")
-    db.add(req)
-    db.commit()
-    return {"status": "pending", "request_id": req.request_id, "requested_role": role}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """스태프 가입 신청(공개) — 대기 상태로만 저장한다. 승인 전 권한 0."""
+        role = (body.requested_role or "").strip()
+        if role not in _STAFF_SIGNUP_ROLES:
+            raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
+        uname = body.username.strip()
+        if db.query(models.User).filter_by(username=uname).first():
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        dup = (db.query(models.StaffSignupRequest)
+                 .filter_by(username=uname, status="pending").first())
+        if dup:
+            raise HTTPException(409, {"code": "SIGNUP_PENDING",
+                                      "message": "이미 승인 대기 중인 신청이 있습니다"})
+        req = models.StaffSignupRequest(
+            username=uname, password_hash=auth.hash_pw(body.password),
+            requested_role=role, display_name=(body.display_name or None),
+            note=(body.note or None), status="pending")
+        db.add(req)
+        db.commit()
+        return {"status": "pending", "request_id": req.request_id, "requested_role": role}
+    else:
+        """스태프 가입 신청(공개) — 대기 상태로만 저장한다. 승인 전 권한 0."""
+        role = (body.requested_role or "").strip()
+        if role not in _STAFF_SIGNUP_ROLES:
+            raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
+        uname = body.username.strip()
+        if auth.username_exists(db, uname):
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        dup = (db.query(models.StaffSignupRequest)
+                 .filter(func.lower(func.trim(models.StaffSignupRequest.username)) == auth.normalize_username(uname),
+                         models.StaffSignupRequest.status == "pending").first())
+        if dup:
+            raise HTTPException(409, {"code": "SIGNUP_PENDING",
+                                      "message": "이미 승인 대기 중인 신청이 있습니다"})
+        req = models.StaffSignupRequest(
+            username=uname, password_hash=auth.hash_pw(body.password),
+            requested_role=role, display_name=(body.display_name or None),
+            note=(body.note or None), status="pending")
+        db.add(req)
+        db.commit()
+        return {"status": "pending", "request_id": req.request_id, "requested_role": role}
 
 
 @app.get("/admin/staff-signups")
@@ -3693,26 +4078,50 @@ def admin_approve_staff_signup(request_id: str, body: schemas.StaffSignupReviewR
                                user=Depends(auth.require_roles("admin")),
                                db: Session = Depends(get_db)):
     """승인 — 이 시점에 비로소 User 를 만든다. 역할은 신청분(또는 관리자 지정)."""
-    from datetime import datetime as _dt
-    req = db.get(models.StaffSignupRequest, request_id)
-    if not req:
-        raise HTTPException(404, {"code": "REQUEST_NOT_FOUND"})
-    if req.status != "pending":
-        raise HTTPException(409, {"code": "ALREADY_REVIEWED", "status": req.status})
-    role = ((body.role if body else None) or req.requested_role)
-    if role not in _STAFF_SIGNUP_ROLES:
-        raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
-    if auth.username_exists(db, req.username):
-        raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
-    u = models.User(username=req.username, password_hash=req.password_hash,
-                    role=role, org_id="org_demo", display_name=req.display_name)
-    db.add(u)
-    req.status = "approved"; req.reviewed_by = user["uid"]; req.reviewed_at = _dt.utcnow().isoformat()
-    db.flush()
-    _audit(db, user, "staff.signup.approve", "staff_signup", request_id, None,
-           {"username": req.username, "role": role}, commit=False)
-    db.commit()
-    return {"status": "approved", "user_id": u.user_id, "username": u.username, "role": role}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """승인 — 이 시점에 비로소 User 를 만든다. 역할은 신청분(또는 관리자 지정)."""
+        from datetime import datetime as _dt
+        req = db.get(models.StaffSignupRequest, request_id)
+        if not req:
+            raise HTTPException(404, {"code": "REQUEST_NOT_FOUND"})
+        if req.status != "pending":
+            raise HTTPException(409, {"code": "ALREADY_REVIEWED", "status": req.status})
+        role = ((body.role if body else None) or req.requested_role)
+        if role not in _STAFF_SIGNUP_ROLES:
+            raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
+        if db.query(models.User).filter_by(username=req.username).first():
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        u = models.User(username=req.username, password_hash=req.password_hash,
+                        role=role, org_id="org_demo", display_name=req.display_name)
+        db.add(u)
+        req.status = "approved"; req.reviewed_by = user["uid"]; req.reviewed_at = _dt.utcnow().isoformat()
+        db.flush()
+        _audit(db, user, "staff.signup.approve", "staff_signup", request_id, None,
+               {"username": req.username, "role": role}, commit=False)
+        db.commit()
+        return {"status": "approved", "user_id": u.user_id, "username": u.username, "role": role}
+    else:
+        """승인 — 이 시점에 비로소 User 를 만든다. 역할은 신청분(또는 관리자 지정)."""
+        from datetime import datetime as _dt
+        req = db.get(models.StaffSignupRequest, request_id)
+        if not req:
+            raise HTTPException(404, {"code": "REQUEST_NOT_FOUND"})
+        if req.status != "pending":
+            raise HTTPException(409, {"code": "ALREADY_REVIEWED", "status": req.status})
+        role = ((body.role if body else None) or req.requested_role)
+        if role not in _STAFF_SIGNUP_ROLES:
+            raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _STAFF_SIGNUP_ROLES})
+        if auth.username_exists(db, req.username):
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        u = models.User(username=req.username, password_hash=req.password_hash,
+                        role=role, org_id="org_demo", display_name=req.display_name)
+        db.add(u)
+        req.status = "approved"; req.reviewed_by = user["uid"]; req.reviewed_at = _dt.utcnow().isoformat()
+        db.flush()
+        _audit(db, user, "staff.signup.approve", "staff_signup", request_id, None,
+               {"username": req.username, "role": role}, commit=False)
+        db.commit()
+        return {"status": "approved", "user_id": u.user_id, "username": u.username, "role": role}
 
 
 @app.post("/admin/staff-signups/{request_id}/reject")
@@ -3797,58 +4206,111 @@ def admin_list_users(user=Depends(auth.require_roles("operator")), db: Session =
 @app.get("/admin/users/{user_id}")
 def admin_user_detail(user_id: str, user=Depends(auth.require_roles("operator")), db: Session = Depends(get_db)):
     """사용자 상세(operator·admin 조회 전용 — 수정은 admin) — 연락처 원문 포함이라 열람 자체를 감사로그(user.view)에 남긴다."""
-    u = db.get(models.User, user_id)
-    if not u:
-        raise HTTPException(404, {"code": "USER_NOT_FOUND"})
-    out = _user_base(db, u, mask=False)
-    out["summary"] = _user_summary(db, u)
-    org = db.get(models.Org, u.org_id) if u.org_id else None
-    out["org"] = ({"org_id": org.org_id, "name": org.name, "consultant_id": org.consultant_id} if org else None)
-    out["status_history"] = [
-        {"status": (e.payload or {}).get("status"), "reason": (e.payload or {}).get("reason"),
-         "by": e.actor_id, "at": str(e.created_at)}
-        for e in (db.query(models.WorkflowEvent).filter_by(case_id="users:" + user_id, action=USER_STATUS_ACTION)
-                  .order_by(models.WorkflowEvent.created_at.desc()).limit(50).all())]
-    AL = models.AuditLog
-    out["admin_actions"] = [   # 역할 변경·정지/해제 등 이 계정에 대한 관리 조치
-        {"action": a.action, "by": a.actor_id, "at": str(a.created_at)}
-        for a in (db.query(AL).filter(AL.resource_type == "user", AL.resource_id == user_id,
-                                      AL.action.like("admin.user.%"))
-                  .order_by(AL.created_at.desc()).limit(50).all())]
-    out["recent_audit"] = [
-        {"action": a.action, "resource_type": a.resource_type, "resource_id": a.resource_id,
-         "case_id": a.case_id, "at": str(a.created_at)}
-        for a in db.query(AL).filter(AL.actor_id == user_id).order_by(AL.created_at.desc()).limit(50).all()]
-    CA = models.CaseApplication
-    if u.role == "consultant":
-        orgs = _my_client_org_ids(db, user_id)
-        cids = _assigned_case_ids(db, user_id)
-        cq = db.query(CA).filter(or_(CA.org_id.in_(orgs) if orgs else False, CA.case_id.in_(cids) if cids else False))
-    elif u.role in _ENT_ROLES:
-        cq = db.query(CA).filter(CA.org_id == u.org_id)
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """사용자 상세(operator·admin 조회 전용 — 수정은 admin) — 연락처 원문 포함이라 열람 자체를 감사로그(user.view)에 남긴다."""
+        u = db.get(models.User, user_id)
+        if not u:
+            raise HTTPException(404, {"code": "USER_NOT_FOUND"})
+        out = _user_base(db, u, mask=False)
+        out["summary"] = _user_summary(db, u)
+        org = db.get(models.Org, u.org_id) if u.org_id else None
+        out["org"] = ({"org_id": org.org_id, "name": org.name, "consultant_id": org.consultant_id} if org else None)
+        out["status_history"] = [
+            {"status": (e.payload or {}).get("status"), "reason": (e.payload or {}).get("reason"),
+             "by": e.actor_id, "at": str(e.created_at)}
+            for e in (db.query(models.WorkflowEvent).filter_by(case_id="users:" + user_id, action=USER_STATUS_ACTION)
+                      .order_by(models.WorkflowEvent.created_at.desc()).limit(50).all())]
+        AL = models.AuditLog
+        out["admin_actions"] = [   # 역할 변경·정지/해제 등 이 계정에 대한 관리 조치
+            {"action": a.action, "by": a.actor_id, "at": str(a.created_at)}
+            for a in (db.query(AL).filter(AL.resource_type == "user", AL.resource_id == user_id,
+                                          AL.action.like("admin.user.%"))
+                      .order_by(AL.created_at.desc()).limit(50).all())]
+        out["recent_audit"] = [
+            {"action": a.action, "resource_type": a.resource_type, "resource_id": a.resource_id,
+             "case_id": a.case_id, "at": str(a.created_at)}
+            for a in db.query(AL).filter(AL.actor_id == user_id).order_by(AL.created_at.desc()).limit(50).all()]
+        CA = models.CaseApplication
+        if u.role == "consultant":
+            orgs = _my_client_org_ids(db, user_id)
+            cids = _assigned_case_ids(db, user_id)
+            cq = db.query(CA).filter(or_(CA.org_id.in_(orgs) if orgs else False, CA.case_id.in_(cids) if cids else False))
+        elif u.role in _ENT_ROLES:
+            cq = db.query(CA).filter(CA.org_id == u.org_id)
+        else:
+            cids = _assigned_case_ids(db, user_id)
+            cq = db.query(CA).filter(CA.case_id.in_(cids)) if cids else None
+        rel = cq.order_by(CA.created_at.desc()).limit(50).all() if cq is not None else []
+        out["related_cases"] = [{"case_id": c.case_id, "company_name": c.company_name, "status": c.status} for c in rel]
+        out["login"] = {"last_login_at": out["last_login_at"],
+                        "rate_limited": auth.rate_limited((u.username or "").lower())}
+        _audit(db, user, "user.view", "user", user_id, None, {"target": u.username}, commit=True)
+        return out
     else:
-        cids = _assigned_case_ids(db, user_id)
-        cq = db.query(CA).filter(CA.case_id.in_(cids)) if cids else None
-    rel = cq.order_by(CA.created_at.desc()).limit(50).all() if cq is not None else []
-    out["related_cases"] = [{"case_id": c.case_id, "company_name": c.company_name, "status": c.status} for c in rel]
-    out["login"] = {"last_login_at": out["last_login_at"],
-                    "rate_limited": auth.rate_limited(auth.normalize_username(u.username))}
-    _audit(db, user, "user.view", "user", user_id, None, {"target": u.username}, commit=True)
-    return out
+        """사용자 상세(operator·admin 조회 전용 — 수정은 admin) — 연락처 원문 포함이라 열람 자체를 감사로그(user.view)에 남긴다."""
+        u = db.get(models.User, user_id)
+        if not u:
+            raise HTTPException(404, {"code": "USER_NOT_FOUND"})
+        out = _user_base(db, u, mask=False)
+        out["summary"] = _user_summary(db, u)
+        org = db.get(models.Org, u.org_id) if u.org_id else None
+        out["org"] = ({"org_id": org.org_id, "name": org.name, "consultant_id": org.consultant_id} if org else None)
+        out["status_history"] = [
+            {"status": (e.payload or {}).get("status"), "reason": (e.payload or {}).get("reason"),
+             "by": e.actor_id, "at": str(e.created_at)}
+            for e in (db.query(models.WorkflowEvent).filter_by(case_id="users:" + user_id, action=USER_STATUS_ACTION)
+                      .order_by(models.WorkflowEvent.created_at.desc()).limit(50).all())]
+        AL = models.AuditLog
+        out["admin_actions"] = [   # 역할 변경·정지/해제 등 이 계정에 대한 관리 조치
+            {"action": a.action, "by": a.actor_id, "at": str(a.created_at)}
+            for a in (db.query(AL).filter(AL.resource_type == "user", AL.resource_id == user_id,
+                                          AL.action.like("admin.user.%"))
+                      .order_by(AL.created_at.desc()).limit(50).all())]
+        out["recent_audit"] = [
+            {"action": a.action, "resource_type": a.resource_type, "resource_id": a.resource_id,
+             "case_id": a.case_id, "at": str(a.created_at)}
+            for a in db.query(AL).filter(AL.actor_id == user_id).order_by(AL.created_at.desc()).limit(50).all()]
+        CA = models.CaseApplication
+        if u.role == "consultant":
+            orgs = _my_client_org_ids(db, user_id)
+            cids = _assigned_case_ids(db, user_id)
+            cq = db.query(CA).filter(or_(CA.org_id.in_(orgs) if orgs else False, CA.case_id.in_(cids) if cids else False))
+        elif u.role in _ENT_ROLES:
+            cq = db.query(CA).filter(CA.org_id == u.org_id)
+        else:
+            cids = _assigned_case_ids(db, user_id)
+            cq = db.query(CA).filter(CA.case_id.in_(cids)) if cids else None
+        rel = cq.order_by(CA.created_at.desc()).limit(50).all() if cq is not None else []
+        out["related_cases"] = [{"case_id": c.case_id, "company_name": c.company_name, "status": c.status} for c in rel]
+        out["login"] = {"last_login_at": out["last_login_at"],
+                        "rate_limited": auth.rate_limited(auth.normalize_username(u.username))}
+        _audit(db, user, "user.view", "user", user_id, None, {"target": u.username}, commit=True)
+        return out
 
 
 @app.post("/admin/users")
 def admin_create_user(body: schemas.AdminUserReq, user=Depends(rbac.require_action("admin.user.manage")),
                       db: Session = Depends(get_db)):
-    if body.role not in _ALL_ROLES:
-        raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _ALL_ROLES})
-    if auth.username_exists(db, body.username):
-        raise HTTPException(409, {"code": "DUPLICATE_USER"})
-    u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
-                    role=body.role, org_id=body.org_id or "org_demo")
-    db.add(u)
-    db.commit()
-    return {"user_id": u.user_id, "username": u.username, "role": u.role, "org_id": u.org_id}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        if body.role not in _ALL_ROLES:
+            raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _ALL_ROLES})
+        if db.query(models.User).filter_by(username=body.username).first():
+            raise HTTPException(409, {"code": "DUPLICATE_USER"})
+        u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
+                        role=body.role, org_id=body.org_id or "org_demo")
+        db.add(u)
+        db.commit()
+        return {"user_id": u.user_id, "username": u.username, "role": u.role, "org_id": u.org_id}
+    else:
+        if body.role not in _ALL_ROLES:
+            raise HTTPException(422, {"code": "BAD_ROLE", "allowed": _ALL_ROLES})
+        if auth.username_exists(db, body.username):
+            raise HTTPException(409, {"code": "DUPLICATE_USER"})
+        u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
+                        role=body.role, org_id=body.org_id or "org_demo")
+        db.add(u)
+        db.commit()
+        return {"user_id": u.user_id, "username": u.username, "role": u.role, "org_id": u.org_id}
 
 
 USER_STATUS_ACTION = "user.status"
@@ -4086,17 +4548,30 @@ def admin_global_audit(user=Depends(auth.require_roles()), db: Session = Depends
 @app.post("/admin/seed-reset")
 def admin_seed_reset(body: schemas.SeedResetReq, user=Depends(auth.require_roles()),
                      db: Session = Depends(get_db)):
-    if not auth.dev_mode():
-        raise HTTPException(403, {"code": "DEMO_SEED_DISABLED", "hint": "GLHAC_DEV=1 에서만 허용"})
-    if body.confirm != "RESET":
-        raise HTTPException(400, {"code": "CONFIRM_REQUIRED", "hint": "confirm='RESET'"})
-    added = []
-    for u, pw, role, org in auth.DEFAULT_USERS:
-        if not auth.username_exists(db, u):
-            db.add(models.User(username=u, password_hash=auth.hash_pw(pw), role=role, org_id=org))
-            added.append(u)
-    db.commit()
-    return {"reset": True, "demo_users_ensured": added}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        if not auth.dev_mode():
+            raise HTTPException(403, {"code": "DEMO_SEED_DISABLED", "hint": "GLHAC_DEV=1 에서만 허용"})
+        if body.confirm != "RESET":
+            raise HTTPException(400, {"code": "CONFIRM_REQUIRED", "hint": "confirm='RESET'"})
+        added = []
+        for u, pw, role, org in auth.DEFAULT_USERS:
+            if not db.query(models.User).filter_by(username=u).first():
+                db.add(models.User(username=u, password_hash=auth.hash_pw(pw), role=role, org_id=org))
+                added.append(u)
+        db.commit()
+        return {"reset": True, "demo_users_ensured": added}
+    else:
+        if not auth.dev_mode():
+            raise HTTPException(403, {"code": "DEMO_SEED_DISABLED", "hint": "GLHAC_DEV=1 에서만 허용"})
+        if body.confirm != "RESET":
+            raise HTTPException(400, {"code": "CONFIRM_REQUIRED", "hint": "confirm='RESET'"})
+        added = []
+        for u, pw, role, org in auth.DEFAULT_USERS:
+            if not auth.username_exists(db, u):
+                db.add(models.User(username=u, password_hash=auth.hash_pw(pw), role=role, org_id=org))
+                added.append(u)
+        db.commit()
+        return {"reset": True, "demo_users_ensured": added}
 
 
 def _db_file_path():
@@ -5041,12 +5516,22 @@ def _consultant_full(u, prof):
 
 def _resolve_consultant(db, ident):
     """user_id 또는 username 으로 컨설턴트를 찾는다."""
-    u = db.get(models.User, ident) if ident else None
-    if not u:
-        u = auth.find_user_by_username(db, ident)
-    if not u or u.role != "consultant":
-        raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "id": ident})
-    return u
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """user_id 또는 username 으로 컨설턴트를 찾는다."""
+        u = db.get(models.User, ident) if ident else None
+        if not u:
+            u = db.query(models.User).filter(models.User.username == ident).first()
+        if not u or u.role != "consultant":
+            raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "id": ident})
+        return u
+    else:
+        """user_id 또는 username 으로 컨설턴트를 찾는다."""
+        u = db.get(models.User, ident) if ident else None
+        if not u:
+            u = auth.find_user_by_username(db, ident)
+        if not u or u.role != "consultant":
+            raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "id": ident})
+        return u
 
 
 @app.post("/admin/consultants")
@@ -5057,23 +5542,50 @@ def create_consultant(body: schemas.ConsultantCreate,
 
     자체 가입을 열지 않는 이유: 컨설턴트는 남의 업체 정보를 보고 수수료를 받는
     자리라, 누가 컨설턴트인지는 인증기관이 정해야 한다."""
-    if auth.username_exists(db, body.username):
-        raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
-    u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
-                    role="consultant", org_id=user.get("org_id") or "org_demo")
-    db.add(u)
-    db.flush()
-    prof = models.ConsultantProfile(
-        consultant_id=u.user_id, display_name=body.display_name or body.username,
-        company_name=body.company_name, biz_reg_no=body.biz_reg_no, phone=body.phone,
-        email=body.email, address=body.address, bank_name=body.bank_name,
-        bank_account=body.bank_account, account_holder=body.account_holder,
-        commission_rate=body.commission_rate, contract_note=body.contract_note)
-    db.add(prof)
-    _audit(db, user, "consultant.created", "consultant", u.user_id,
-           meta={"username": u.username}, commit=False)
-    db.commit()
-    return _consultant_full(u, prof)
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """컨설턴트 계정 등록 — 영업 담당자를 시스템에 들인다(운영자가 만든다).
+
+        자체 가입을 열지 않는 이유: 컨설턴트는 남의 업체 정보를 보고 수수료를 받는
+        자리라, 누가 컨설턴트인지는 인증기관이 정해야 한다."""
+        if db.query(models.User).filter_by(username=body.username).first():
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
+                        role="consultant", org_id=user.get("org_id") or "org_demo")
+        db.add(u)
+        db.flush()
+        prof = models.ConsultantProfile(
+            consultant_id=u.user_id, display_name=body.display_name or body.username,
+            company_name=body.company_name, biz_reg_no=body.biz_reg_no, phone=body.phone,
+            email=body.email, address=body.address, bank_name=body.bank_name,
+            bank_account=body.bank_account, account_holder=body.account_holder,
+            commission_rate=body.commission_rate, contract_note=body.contract_note)
+        db.add(prof)
+        _audit(db, user, "consultant.created", "consultant", u.user_id,
+               meta={"username": u.username}, commit=False)
+        db.commit()
+        return _consultant_full(u, prof)
+    else:
+        """컨설턴트 계정 등록 — 영업 담당자를 시스템에 들인다(운영자가 만든다).
+
+        자체 가입을 열지 않는 이유: 컨설턴트는 남의 업체 정보를 보고 수수료를 받는
+        자리라, 누가 컨설턴트인지는 인증기관이 정해야 한다."""
+        if auth.username_exists(db, body.username):
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        u = models.User(username=body.username, password_hash=auth.hash_pw(body.password),
+                        role="consultant", org_id=user.get("org_id") or "org_demo")
+        db.add(u)
+        db.flush()
+        prof = models.ConsultantProfile(
+            consultant_id=u.user_id, display_name=body.display_name or body.username,
+            company_name=body.company_name, biz_reg_no=body.biz_reg_no, phone=body.phone,
+            email=body.email, address=body.address, bank_name=body.bank_name,
+            bank_account=body.bank_account, account_holder=body.account_holder,
+            commission_rate=body.commission_rate, contract_note=body.contract_note)
+        db.add(prof)
+        _audit(db, user, "consultant.created", "consultant", u.user_id,
+               meta={"username": u.username}, commit=False)
+        db.commit()
+        return _consultant_full(u, prof)
 
 
 @app.get("/admin/consultants")
@@ -5815,28 +6327,58 @@ def issue_company_account(org_id: str, body: dict = None,
     """기업 계정 발급 — 업체 조직에 신청인(applicant) 계정을 만든다. 임시 비밀번호는 서버가
     만들어 한 번만 돌려준다(첫 로그인 후 본인이 /auth/change-password 로 바꾼다).
     컨설턴트는 자기 담당 업체에만, 관리자·운영자는 모든 업체에."""
-    import secrets as _sec
-    o = db.get(models.Org, org_id)
-    if not o or org_id in ("org_demo", "*"):
-        raise HTTPException(404, {"code": "ORG_NOT_FOUND"})
-    if user["role"] == "consultant" and not _is_my_client_org(db, user, org_id):
-        raise HTTPException(403, {"code": "NOT_MY_CLIENT"})
-    try:
-        uname = schemas._username(((body or {}).get("username") or "").strip())
-    except ValueError as e:
-        raise HTTPException(422, {"code": "VALIDATION_ERROR", "field": "username", "message": str(e)})
-    if auth.username_exists(db, uname):
-        raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
-    alpha = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
-    pw = "Gh-" + "".join(_sec.choice(alpha) for _ in range(10))
-    first = db.query(models.User).filter_by(org_id=org_id).count() == 0
-    u = models.User(username=uname, password_hash=auth.hash_pw(pw), role="applicant", org_id=org_id,
-                    company_role="client_admin" if first else "client_staff")
-    db.add(u)
-    _audit(db, user, "org.account.issue", "user", None, None, {"org_id": org_id, "username": uname}, commit=False)
-    db.commit()
-    return {"username": uname, "temp_password": pw, "org_id": org_id, "company": o.name,
-            "company_role": u.company_role}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """기업 계정 발급 — 업체 조직에 신청인(applicant) 계정을 만든다. 임시 비밀번호는 서버가
+        만들어 한 번만 돌려준다(첫 로그인 후 본인이 /auth/change-password 로 바꾼다).
+        컨설턴트는 자기 담당 업체에만, 관리자·운영자는 모든 업체에."""
+        import secrets as _sec
+        o = db.get(models.Org, org_id)
+        if not o or org_id in ("org_demo", "*"):
+            raise HTTPException(404, {"code": "ORG_NOT_FOUND"})
+        if user["role"] == "consultant" and not _is_my_client_org(db, user, org_id):
+            raise HTTPException(403, {"code": "NOT_MY_CLIENT"})
+        try:
+            uname = schemas._username(((body or {}).get("username") or "").strip())
+        except ValueError as e:
+            raise HTTPException(422, {"code": "VALIDATION_ERROR", "field": "username", "message": str(e)})
+        if db.query(models.User).filter_by(username=uname).first():
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        alpha = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+        pw = "Gh-" + "".join(_sec.choice(alpha) for _ in range(10))
+        first = db.query(models.User).filter_by(org_id=org_id).count() == 0
+        u = models.User(username=uname, password_hash=auth.hash_pw(pw), role="applicant", org_id=org_id,
+                        company_role="client_admin" if first else "client_staff")
+        db.add(u)
+        _audit(db, user, "org.account.issue", "user", None, None, {"org_id": org_id, "username": uname}, commit=False)
+        db.commit()
+        return {"username": uname, "temp_password": pw, "org_id": org_id, "company": o.name,
+                "company_role": u.company_role}
+    else:
+        """기업 계정 발급 — 업체 조직에 신청인(applicant) 계정을 만든다. 임시 비밀번호는 서버가
+        만들어 한 번만 돌려준다(첫 로그인 후 본인이 /auth/change-password 로 바꾼다).
+        컨설턴트는 자기 담당 업체에만, 관리자·운영자는 모든 업체에."""
+        import secrets as _sec
+        o = db.get(models.Org, org_id)
+        if not o or org_id in ("org_demo", "*"):
+            raise HTTPException(404, {"code": "ORG_NOT_FOUND"})
+        if user["role"] == "consultant" and not _is_my_client_org(db, user, org_id):
+            raise HTTPException(403, {"code": "NOT_MY_CLIENT"})
+        try:
+            uname = schemas._username(((body or {}).get("username") or "").strip())
+        except ValueError as e:
+            raise HTTPException(422, {"code": "VALIDATION_ERROR", "field": "username", "message": str(e)})
+        if auth.username_exists(db, uname):
+            raise HTTPException(409, {"code": "DUPLICATE_ACCOUNT"})
+        alpha = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+        pw = "Gh-" + "".join(_sec.choice(alpha) for _ in range(10))
+        first = db.query(models.User).filter_by(org_id=org_id).count() == 0
+        u = models.User(username=uname, password_hash=auth.hash_pw(pw), role="applicant", org_id=org_id,
+                        company_role="client_admin" if first else "client_staff")
+        db.add(u)
+        _audit(db, user, "org.account.issue", "user", None, None, {"org_id": org_id, "username": uname}, commit=False)
+        db.commit()
+        return {"username": uname, "temp_password": pw, "org_id": org_id, "company": o.name,
+                "company_role": u.company_role}
 
 
 @app.post("/cases")
@@ -6350,12 +6892,29 @@ def material_auditor_note(material_id: str, lang: str = Query("ko"),
     판정을 바꾸지 않는다. 오디터는 '걸린 목록'만으로 서명할 수 없어서, 근거와 확인 사항을
     한자리에 모아 준다. 인증번호가 있어도 자동으로 풀지 않는 이유(대조는 사람이 한다)도
     여기서 설명된다."""
-    m = db.get(models.Material, material_id)
-    if not m:
-        raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
-    _get_case(db, m.case_id, user)     # 조직 격리
-    return {**screening.auditor_note(m, (lang or "ko").lower()),
-            "evidence_tier": material_tiers.evidence_tier(db, m)}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """오디터 심사 참고 의견 — 왜 걸렸는지·언제 예외인지·이 건의 근거·확인할 것.
+
+        판정을 바꾸지 않는다. 오디터는 '걸린 목록'만으로 서명할 수 없어서, 근거와 확인 사항을
+        한자리에 모아 준다. 인증번호가 있어도 자동으로 풀지 않는 이유(대조는 사람이 한다)도
+        여기서 설명된다."""
+        m = db.get(models.Material, material_id)
+        if not m:
+            raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
+        _get_case(db, m.case_id, user)     # 조직 격리
+        return screening.auditor_note(m, (lang or "ko").lower())
+    else:
+        """오디터 심사 참고 의견 — 왜 걸렸는지·언제 예외인지·이 건의 근거·확인할 것.
+
+        판정을 바꾸지 않는다. 오디터는 '걸린 목록'만으로 서명할 수 없어서, 근거와 확인 사항을
+        한자리에 모아 준다. 인증번호가 있어도 자동으로 풀지 않는 이유(대조는 사람이 한다)도
+        여기서 설명된다."""
+        m = db.get(models.Material, material_id)
+        if not m:
+            raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
+        _get_case(db, m.case_id, user)     # 조직 격리
+        return {**screening.auditor_note(m, (lang or "ko").lower()),
+                "evidence_tier": material_tiers.evidence_tier(db, m)}
 
 
 # 원재료 유형(Jenis Bahan) — 서류에는 'BAHAN BAKU'·'CLEANING AGENT'처럼 제각각 적힌다.
@@ -6389,44 +6948,98 @@ def _material_certificate_input(db, case_id, cert_no, declared_cert_no=None, mat
     기존 클라이언트의 cert_no 자유 입력은 버리지 않고 declared_cert_no로 격리한다.
     선언 번호는 스크리닝에 넘기지 않으므로 CERT_VERIFY=off도 입력 신뢰를 우회하지 못한다.
     """
-    from . import cert_verify
-    candidate = (cert_no or "").strip()
-    declared = (declared_cert_no or "").strip() or None
-    if candidate:
-        docs = db.query(models.DocumentAsset).filter_by(case_id=case_id).all()
-        linked = {v.document_id for v in db.query(models.MaterialEvidenceLink).filter_by(
-            case_id=case_id, material_id=material_id)} if material_id else set()
-        latest = sm.document_review_events(db, case_id)
-        candidates = []
-        for d in docs:
-            if (d.doc_type != "halal_certificate" or d.review_status != "approved" or not d.content_b64
-                    or d.material_id not in (None, material_id) and d.document_id not in linked):
-                continue
-            recent = latest.get(d.document_id)
-            if recent and (recent.action != "documents.review" or recent.actor_type not in sm.REVIEWER_ROLES
-                           or (recent.payload or {}).get("review_status") != "approved"):
-                continue
-            # 새 사본 제출로 옛 승인본을 계속 참조하지 않는다. 문서 버전 자체의
-            # 업무 판정은 state_machine이 담당하고, 번호 입력도 최신 원본만 신뢰한다.
-            if any(other.document_id != d.document_id and other.created_at >= d.created_at
-                   and (intake._nfc(other.filename or "").casefold() == intake._nfc(d.filename or "").casefold()
-                        or other.doc_type == d.doc_type and (other.fields or {}).get("cert_no")
-                        and cert_verify.normalize(other.fields["cert_no"]) == cert_verify.normalize((d.fields or {}).get("cert_no")))
-                   for other in docs):
-                continue
-            candidates.append({"document_id": d.document_id, "doc_type": d.doc_type,
-                               "filename": d.filename, "review_status": d.review_status,
-                               "review_actor": sm.document_review_actor(recent),
-                               "fields": d.fields or {}, "text_excerpt": d.text_excerpt or "",
-                               "text_full": d.text_full or ""})
-        verification = cert_verify.verify(candidate, candidates)
-        if cert_verify.promotes(verification):
-            return verification["normalized"], declared, [verification["matched_document"]]
-        if declared and declared != candidate and not revalidate:
-            raise HTTPException(422, {"code": "CONFLICTING_CERTIFICATE_INPUT",
-                                      "message": "미검증 번호는 declared_cert_no 하나로 입력하세요"})
-        declared = declared or candidate
-    return None, declared, []
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """번호의 형식이 아니라 같은 케이스의 검토 완료 인증서 참조를 검증한다.
+
+        기존 클라이언트의 cert_no 자유 입력은 버리지 않고 declared_cert_no로 격리한다.
+        선언 번호는 스크리닝에 넘기지 않으므로 CERT_VERIFY=off도 입력 신뢰를 우회하지 못한다.
+        """
+        from . import cert_verify
+        candidate = (cert_no or "").strip()
+        declared = (declared_cert_no or "").strip() or None
+        if candidate:
+            docs = db.query(models.DocumentAsset).filter_by(case_id=case_id).all()
+            linked = {v.document_id for v in db.query(models.MaterialEvidenceLink).filter_by(
+                case_id=case_id, material_id=material_id)} if material_id else set()
+            latest = {}
+            for ev in (db.query(models.WorkflowEvent).filter(
+                    models.WorkflowEvent.case_id == case_id,
+                    models.WorkflowEvent.action.in_(("documents.review", "documents.reprocess")))
+                    .order_by(models.WorkflowEvent.created_at.desc(), models.WorkflowEvent.event_id.desc())):
+                latest.setdefault((ev.payload or {}).get("document_id"), ev)
+            candidates = []
+            for d in docs:
+                if (d.doc_type != "halal_certificate" or d.review_status != "approved" or not d.content_b64
+                        or d.material_id not in (None, material_id) and d.document_id not in linked):
+                    continue
+                recent = latest.get(d.document_id)
+                if recent and (recent.action != "documents.review" or recent.actor_type not in sm.REVIEWER_ROLES
+                               or (recent.payload or {}).get("review_status") != "approved"):
+                    continue
+                # 새 사본 제출로 옛 승인본을 계속 참조하지 않는다. 문서 버전 자체의
+                # 업무 판정은 state_machine이 담당하고, 번호 입력도 최신 원본만 신뢰한다.
+                if any(other.document_id != d.document_id and other.created_at >= d.created_at
+                       and (intake._nfc(other.filename or "").casefold() == intake._nfc(d.filename or "").casefold()
+                            or other.doc_type == d.doc_type and (other.fields or {}).get("cert_no")
+                            and cert_verify.normalize(other.fields["cert_no"]) == cert_verify.normalize((d.fields or {}).get("cert_no")))
+                       for other in docs):
+                    continue
+                candidates.append({"document_id": d.document_id, "doc_type": d.doc_type,
+                                   "filename": d.filename, "review_status": d.review_status,
+                                   "fields": d.fields or {}, "text_excerpt": d.text_excerpt or "",
+                                   "text_full": d.text_full or ""})
+            verification = cert_verify.verify(candidate, candidates)
+            if cert_verify.promotes(verification):
+                return verification["normalized"], declared, [verification["matched_document"]]
+            if declared and declared != candidate and not revalidate:
+                raise HTTPException(422, {"code": "CONFLICTING_CERTIFICATE_INPUT",
+                                          "message": "미검증 번호는 declared_cert_no 하나로 입력하세요"})
+            declared = declared or candidate
+        return None, declared, []
+    else:
+        """번호의 형식이 아니라 같은 케이스의 검토 완료 인증서 참조를 검증한다.
+
+        기존 클라이언트의 cert_no 자유 입력은 버리지 않고 declared_cert_no로 격리한다.
+        선언 번호는 스크리닝에 넘기지 않으므로 CERT_VERIFY=off도 입력 신뢰를 우회하지 못한다.
+        """
+        from . import cert_verify
+        candidate = (cert_no or "").strip()
+        declared = (declared_cert_no or "").strip() or None
+        if candidate:
+            docs = db.query(models.DocumentAsset).filter_by(case_id=case_id).all()
+            linked = {v.document_id for v in db.query(models.MaterialEvidenceLink).filter_by(
+                case_id=case_id, material_id=material_id)} if material_id else set()
+            latest = sm.document_review_events(db, case_id)
+            candidates = []
+            for d in docs:
+                if (d.doc_type != "halal_certificate" or d.review_status != "approved" or not d.content_b64
+                        or d.material_id not in (None, material_id) and d.document_id not in linked):
+                    continue
+                recent = latest.get(d.document_id)
+                if recent and (recent.action != "documents.review" or recent.actor_type not in sm.REVIEWER_ROLES
+                               or (recent.payload or {}).get("review_status") != "approved"):
+                    continue
+                # 새 사본 제출로 옛 승인본을 계속 참조하지 않는다. 문서 버전 자체의
+                # 업무 판정은 state_machine이 담당하고, 번호 입력도 최신 원본만 신뢰한다.
+                if any(other.document_id != d.document_id and other.created_at >= d.created_at
+                       and (intake._nfc(other.filename or "").casefold() == intake._nfc(d.filename or "").casefold()
+                            or other.doc_type == d.doc_type and (other.fields or {}).get("cert_no")
+                            and cert_verify.normalize(other.fields["cert_no"]) == cert_verify.normalize((d.fields or {}).get("cert_no")))
+                       for other in docs):
+                    continue
+                candidates.append({"document_id": d.document_id, "doc_type": d.doc_type,
+                                   "filename": d.filename, "review_status": d.review_status,
+                                   "review_actor": sm.document_review_actor(recent),
+                                   "fields": d.fields or {}, "text_excerpt": d.text_excerpt or "",
+                                   "text_full": d.text_full or ""})
+            verification = cert_verify.verify(candidate, candidates)
+            if cert_verify.promotes(verification):
+                return verification["normalized"], declared, [verification["matched_document"]]
+            if declared and declared != candidate and not revalidate:
+                raise HTTPException(422, {"code": "CONFLICTING_CERTIFICATE_INPUT",
+                                          "message": "미검증 번호는 declared_cert_no 하나로 입력하세요"})
+            declared = declared or candidate
+        return None, declared, []
 
 
 def _material_certificate_declarations(db, case_id):
@@ -6471,13 +7084,24 @@ def _certificate_material_ids(db, case_id, document_id):
 @event.listens_for(SessionLocal, "before_flush")
 def _collect_certificate_changes(db, flush_context, instances, *, rows=None):
     """검토·재처리·워커·교체·삭제의 저장 경계를 공통으로 잡는다."""
-    for row in (list(db.new) + list(db.dirty) + list(db.deleted) if rows is None else rows):
-        if isinstance(row, models.DocumentAsset):
-            previous = inspect(row).attrs.doc_type.history.deleted
-            if row.doc_type == "halal_certificate" or "halal_certificate" in previous:
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """검토·재처리·워커·교체·삭제의 저장 경계를 공통으로 잡는다."""
+        for row in (list(db.new) + list(db.dirty) + list(db.deleted) if rows is None else rows):
+            if isinstance(row, models.DocumentAsset):
+                previous = inspect(row).attrs.doc_type.history.deleted
+                if row.doc_type == "halal_certificate" or "halal_certificate" in previous:
+                    db.info.setdefault("certificate_changes", set()).add(row.case_id)
+            elif isinstance(row, models.WorkflowEvent) and row.action == "documents.reprocess":
                 db.info.setdefault("certificate_changes", set()).add(row.case_id)
-        elif isinstance(row, models.WorkflowEvent) and row.action in ("documents.reprocess", "documents.reclassify"):
-            db.info.setdefault("certificate_changes", set()).add(row.case_id)
+    else:
+        """검토·재처리·워커·교체·삭제의 저장 경계를 공통으로 잡는다."""
+        for row in (list(db.new) + list(db.dirty) + list(db.deleted) if rows is None else rows):
+            if isinstance(row, models.DocumentAsset):
+                previous = inspect(row).attrs.doc_type.history.deleted
+                if row.doc_type == "halal_certificate" or "halal_certificate" in previous:
+                    db.info.setdefault("certificate_changes", set()).add(row.case_id)
+            elif isinstance(row, models.WorkflowEvent) and row.action in ("documents.reprocess", "documents.reclassify"):
+                db.info.setdefault("certificate_changes", set()).add(row.case_id)
 
 
 @event.listens_for(SessionLocal, "before_commit")
@@ -6497,45 +7121,83 @@ def _revalidate_certificate_changes(db):
 @app.get("/cases/{case_id}/materials")
 def list_materials(case_id: str, lang: str = Query("ko"),
                    user=Depends(auth.get_current_user), db: Session = Depends(get_db)):
-    _get_case(db, case_id, user)
-    rows = db.query(models.Material).filter_by(case_id=case_id).all()
-    declarations = _material_certificate_declarations(db, case_id)
-    certificates = material_tiers.case_certificates(db, case_id)
-    ontology_index = material_tiers.ontology_index(db)
-    # 조회는 사본에 현재 문서 신뢰를 투영하여 종결 기록을 변경하지 않는다.
-    from types import SimpleNamespace
-    for index, material in enumerate(rows):
-        if material.cert_no:
-            view = SimpleNamespace(**{col.name: getattr(material, col.name) for col in models.Material.__table__.columns})
-            _screen_reviewed_material(db, view, persist=False)
-            if not view.cert_no:
-                declarations[material.material_id] = declarations.get(material.material_id) or material.cert_no
-            rows[index] = view
-    ev = {}
-    for d in (db.query(models.DocumentAsset)
-              .filter(models.DocumentAsset.case_id == case_id,
-                      models.DocumentAsset.material_id.isnot(None)).all()):
-        ev.setdefault(d.material_id, []).append(
-            {"document_id": d.document_id, "filename": d.filename,
-             "evidence_type": d.doc_type, "review_status": d.review_status, "review_note": d.review_note,
-             "has_file": bool(d.content_b64)})
-    return [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
-             "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
-             # 제조사가 비면 공급사를 보여준다 — 서류에 한 칸만 있는 경우가 흔하고,
-             # 빈칸으로 두면 화면에서 '정보가 없다'로 읽혀 오디터가 다시 묻는다.
-             "manufacturer": m.manufacturer or m.supplier or "",
-             "manufacturer_is_supplier": bool(not m.manufacturer and m.supplier),
-             "mat_type_code": _mat_type_code(m.mat_type),
-             "mat_type_label": _mat_type_label(m.mat_type, lang),
-             "origin": m.origin,
-             "cert": m.cert, "cert_no": m.cert_no, "v1_risk": m.v1_risk, "note": m.note,
-             "declared_cert_no": declarations.get(m.material_id),
-             "result": m.screen_result, "status": m.screen_status, "severity": m.screen_severity,
-             "matched_uid": m.matched_uid,
-             "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates,
-                                                         ontology_index=ontology_index),
-             "evidence_count": len(ev.get(m.material_id) or []),
-             "evidence": ev.get(m.material_id) or []} for m in rows]
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        _get_case(db, case_id, user)
+        rows = db.query(models.Material).filter_by(case_id=case_id).all()
+        declarations = _material_certificate_declarations(db, case_id)
+        # 시간 경과에 의한 만료는 DB 쓰기 이벤트가 없다. 조회는 사본에 현재 신뢰를
+        # 투영하여 종결 기록을 변경하지 않고도 낡은 CLEARED/검증 번호를 표시하지 않는다.
+        from types import SimpleNamespace
+        for index, material in enumerate(rows):
+            if material.cert_no:
+                view = SimpleNamespace(**{col.name: getattr(material, col.name) for col in models.Material.__table__.columns})
+                _screen_reviewed_material(db, view, persist=False)
+                if not view.cert_no:
+                    declarations[material.material_id] = declarations.get(material.material_id) or material.cert_no
+                rows[index] = view
+        ev = {}
+        for d in (db.query(models.DocumentAsset)
+                  .filter(models.DocumentAsset.case_id == case_id,
+                          models.DocumentAsset.material_id.isnot(None)).all()):
+            ev.setdefault(d.material_id, []).append(
+                {"document_id": d.document_id, "filename": d.filename,
+                 "evidence_type": d.doc_type, "review_status": d.review_status, "review_note": d.review_note,
+                 "has_file": bool(d.content_b64)})
+        return [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
+                 "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
+                 # 제조사가 비면 공급사를 보여준다 — 서류에 한 칸만 있는 경우가 흔하고,
+                 # 빈칸으로 두면 화면에서 '정보가 없다'로 읽혀 오디터가 다시 묻는다.
+                 "manufacturer": m.manufacturer or m.supplier or "",
+                 "manufacturer_is_supplier": bool(not m.manufacturer and m.supplier),
+                 "mat_type_code": _mat_type_code(m.mat_type),
+                 "mat_type_label": _mat_type_label(m.mat_type, lang),
+                 "origin": m.origin,
+                 "cert": m.cert, "cert_no": m.cert_no, "v1_risk": m.v1_risk, "note": m.note,
+                 "declared_cert_no": declarations.get(m.material_id),
+                 "result": m.screen_result, "status": m.screen_status, "severity": m.screen_severity,
+                 "matched_uid": m.matched_uid,
+                 "evidence_count": len(ev.get(m.material_id) or []),
+                 "evidence": ev.get(m.material_id) or []} for m in rows]
+    else:
+        _get_case(db, case_id, user)
+        rows = db.query(models.Material).filter_by(case_id=case_id).all()
+        declarations = _material_certificate_declarations(db, case_id)
+        certificates = material_tiers.case_certificates(db, case_id)
+        ontology_index = material_tiers.ontology_index(db)
+        # 조회는 사본에 현재 문서 신뢰를 투영하여 종결 기록을 변경하지 않는다.
+        from types import SimpleNamespace
+        for index, material in enumerate(rows):
+            if material.cert_no:
+                view = SimpleNamespace(**{col.name: getattr(material, col.name) for col in models.Material.__table__.columns})
+                _screen_reviewed_material(db, view, persist=False)
+                if not view.cert_no:
+                    declarations[material.material_id] = declarations.get(material.material_id) or material.cert_no
+                rows[index] = view
+        ev = {}
+        for d in (db.query(models.DocumentAsset)
+                  .filter(models.DocumentAsset.case_id == case_id,
+                          models.DocumentAsset.material_id.isnot(None)).all()):
+            ev.setdefault(d.material_id, []).append(
+                {"document_id": d.document_id, "filename": d.filename,
+                 "evidence_type": d.doc_type, "review_status": d.review_status, "review_note": d.review_note,
+                 "has_file": bool(d.content_b64)})
+        return [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
+                 "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
+                 # 제조사가 비면 공급사를 보여준다 — 서류에 한 칸만 있는 경우가 흔하고,
+                 # 빈칸으로 두면 화면에서 '정보가 없다'로 읽혀 오디터가 다시 묻는다.
+                 "manufacturer": m.manufacturer or m.supplier or "",
+                 "manufacturer_is_supplier": bool(not m.manufacturer and m.supplier),
+                 "mat_type_code": _mat_type_code(m.mat_type),
+                 "mat_type_label": _mat_type_label(m.mat_type, lang),
+                 "origin": m.origin,
+                 "cert": m.cert, "cert_no": m.cert_no, "v1_risk": m.v1_risk, "note": m.note,
+                 "declared_cert_no": declarations.get(m.material_id),
+                 "result": m.screen_result, "status": m.screen_status, "severity": m.screen_severity,
+                 "matched_uid": m.matched_uid,
+                 "evidence_tier": material_tiers.evidence_tier(db, m, certificates_by_material=certificates,
+                                                             ontology_index=ontology_index),
+                 "evidence_count": len(ev.get(m.material_id) or []),
+                 "evidence": ev.get(m.material_id) or []} for m in rows]
 
 
 # ---------- products / materials ----------
@@ -6571,39 +7233,73 @@ def add_product(case_id: str, body: schemas.ProductCreate,
 def add_material(case_id: str, body: schemas.MaterialCreate,
                  user=Depends(rbac.require_action("material.add")),
                  db: Session = Depends(get_db)):
-    _c0 = _get_case(db, case_id, user)
-    _assert_case_open(_c0)   # 종결 케이스 쓰기 차단(R1-1)
-    _assert_scope_open(_c0)   # 동결 후 원재료 변경 금지(감사 K5)
-    key = _norm_material(body.name)
-    dup = next((m for m in db.query(models.Material).with_entities(
-        models.Material.material_id, models.Material.name).filter_by(case_id=case_id)
-                if _norm_material(m.name) == key), None)
-    if dup:
-        raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": dup.material_id})
-    cert_no, declared, cert_docs = _material_certificate_input(
-        db, case_id, body.cert_no, body.declared_cert_no)
-    sk = True if body.source_known is None else bool(body.source_known)
-    # 증빙 해소는 검토자 승인으로만(D1) — 신청자 evidence_provided 입력은 무시. 인증번호는 검증된 것만(S1).
-    r = screening.screen_merged(body.name, body.e_number, body.source, cert_no,
-                                False, sk, body.note or "", docs=cert_docs)
-    m = models.Material(case_id=case_id, name=body.name, e_number=body.e_number,
-                        mat_type=body.mat_type, source=body.source, supplier=body.supplier,
-                        manufacturer=body.manufacturer, origin=body.origin,
-                        cert=r.get("v1_cert"), cert_no=cert_no, note=body.note,
-                        v1_risk=r.get("v1_risk"), evidence_provided=False,
-                        source_known=sk, screen_result=r["result"], screen_status=r["status"],
-                        screen_severity=r["severity"], matched_uid=r.get("matched_uid"))
-    m, created = _upsert_material(db, m)
-    if not created:
-        raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": m.material_id})
-    if cert_no or declared:
-        _record_material_certificate(db, _c0, user, m.material_id, cert_no, declared, cert_docs)
-    _audit(db, user, "material.add", "material", m.material_id, case_id,
-           {"name": m.name, "supplier": m.supplier, "origin": m.origin,
-            "evidence_submitted": bool(body.evidence_provided)}, commit=False)
-    db.commit()
-    return {"material_id": m.material_id, "screen": r, "cert_no": cert_no, "declared_cert_no": declared,
-            "evidence_tier": material_tiers.evidence_tier(db, m)}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        _c0 = _get_case(db, case_id, user)
+        _assert_case_open(_c0)   # 종결 케이스 쓰기 차단(R1-1)
+        _assert_scope_open(_c0)   # 동결 후 원재료 변경 금지(감사 K5)
+        key = _norm_material(body.name)
+        dup = next((m for m in db.query(models.Material).with_entities(
+            models.Material.material_id, models.Material.name).filter_by(case_id=case_id)
+                    if _norm_material(m.name) == key), None)
+        if dup:
+            raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": dup.material_id})
+        cert_no, declared, cert_docs = _material_certificate_input(
+            db, case_id, body.cert_no, body.declared_cert_no)
+        sk = True if body.source_known is None else bool(body.source_known)
+        # 증빙 해소는 검토자 승인으로만(D1) — 신청자 evidence_provided 입력은 무시. 인증번호는 검증된 것만(S1).
+        r = screening.screen_merged(body.name, body.e_number, body.source, cert_no,
+                                    False, sk, body.note or "", docs=cert_docs)
+        m = models.Material(case_id=case_id, name=body.name, e_number=body.e_number,
+                            mat_type=body.mat_type, source=body.source, supplier=body.supplier,
+                            manufacturer=body.manufacturer, origin=body.origin,
+                            cert=r.get("v1_cert"), cert_no=cert_no, note=body.note,
+                            v1_risk=r.get("v1_risk"), evidence_provided=False,
+                            source_known=sk, screen_result=r["result"], screen_status=r["status"],
+                            screen_severity=r["severity"], matched_uid=r.get("matched_uid"))
+        m, created = _upsert_material(db, m)
+        if not created:
+            raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": m.material_id})
+        if cert_no or declared:
+            _record_material_certificate(db, _c0, user, m.material_id, cert_no, declared, cert_docs)
+        _audit(db, user, "material.add", "material", m.material_id, case_id,
+               {"name": m.name, "supplier": m.supplier, "origin": m.origin,
+                "evidence_submitted": bool(body.evidence_provided)}, commit=False)
+        db.commit()
+        return {"material_id": m.material_id, "screen": r, "cert_no": cert_no, "declared_cert_no": declared}
+    else:
+        _c0 = _get_case(db, case_id, user)
+        _assert_case_open(_c0)   # 종결 케이스 쓰기 차단(R1-1)
+        _assert_scope_open(_c0)   # 동결 후 원재료 변경 금지(감사 K5)
+        key = _norm_material(body.name)
+        dup = next((m for m in db.query(models.Material).with_entities(
+            models.Material.material_id, models.Material.name).filter_by(case_id=case_id)
+                    if _norm_material(m.name) == key), None)
+        if dup:
+            raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": dup.material_id})
+        cert_no, declared, cert_docs = _material_certificate_input(
+            db, case_id, body.cert_no, body.declared_cert_no)
+        sk = True if body.source_known is None else bool(body.source_known)
+        # 증빙 해소는 검토자 승인으로만(D1) — 신청자 evidence_provided 입력은 무시. 인증번호는 검증된 것만(S1).
+        r = screening.screen_merged(body.name, body.e_number, body.source, cert_no,
+                                    False, sk, body.note or "", docs=cert_docs)
+        m = models.Material(case_id=case_id, name=body.name, e_number=body.e_number,
+                            mat_type=body.mat_type, source=body.source, supplier=body.supplier,
+                            manufacturer=body.manufacturer, origin=body.origin,
+                            cert=r.get("v1_cert"), cert_no=cert_no, note=body.note,
+                            v1_risk=r.get("v1_risk"), evidence_provided=False,
+                            source_known=sk, screen_result=r["result"], screen_status=r["status"],
+                            screen_severity=r["severity"], matched_uid=r.get("matched_uid"))
+        m, created = _upsert_material(db, m)
+        if not created:
+            raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": m.material_id})
+        if cert_no or declared:
+            _record_material_certificate(db, _c0, user, m.material_id, cert_no, declared, cert_docs)
+        _audit(db, user, "material.add", "material", m.material_id, case_id,
+               {"name": m.name, "supplier": m.supplier, "origin": m.origin,
+                "evidence_submitted": bool(body.evidence_provided)}, commit=False)
+        db.commit()
+        return {"material_id": m.material_id, "screen": r, "cert_no": cert_no, "declared_cert_no": declared,
+                "evidence_tier": material_tiers.evidence_tier(db, m)}
 
 
 @app.delete("/materials/{material_id}")
@@ -6641,58 +7337,118 @@ def patch_material(material_id: str, body: schemas.MaterialPatch,
 
     검토 완료 인증서와 대조한 번호만 cert_no에 저장한다. 자유 입력은 declared_cert_no에
     보존하며 판정을 승격하지 않는다. 변경·참조 문서는 같은 트랜잭션의 이력에 남긴다."""
-    m = db.get(models.Material, material_id)
-    if not m:
-        raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
-    _c0 = _get_case(db, m.case_id, user)
-    _assert_case_open(_c0)   # 종결 케이스 쓰기 차단(R1-1)
-    _assert_scope_open(_c0)   # 동결 후 원재료 변경 금지(감사 K5)
-    before = {"status": m.screen_status, "result": m.screen_result,
-              "cert_no": m.cert_no, "manufacturer": m.manufacturer,
-              "supplier": m.supplier, "mat_type": m.mat_type}
-    old_declared = _material_certificate_declarations(db, m.case_id).get(material_id)
-    requested_cert = body.cert_no if body.cert_no is not None else m.cert_no
-    requested_declared = body.declared_cert_no if body.declared_cert_no is not None else old_declared
-    # 구 화면에서 번호를 수정/삭제하면 이전 신고 번호도 교체한다.
-    if body.cert_no is not None and body.declared_cert_no is None:
-        requested_declared = None
-    cert_no, declared, cert_docs = _material_certificate_input(
-        db, m.case_id, requested_cert, requested_declared, material_id)
-    changed = {}
-    if m.cert_no != cert_no:
-        m.cert_no = cert_no
-        changed["cert_no"] = cert_no
-    if old_declared != declared:
-        changed["declared_cert_no"] = declared
-    if changed:
-        _record_material_certificate(db, _c0, user, material_id, cert_no, declared, cert_docs)
-    for f in ("mat_type", "source", "supplier", "manufacturer", "origin", "cert", "note"):
-        v = getattr(body, f, None)
-        if v is not None and (v or "") != (getattr(m, f) or ""):
-            setattr(m, f, v or None)
-            changed[f] = v
-    if not changed:
-        return {"material_id": material_id, "changed": {}, "screen": None,
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """원재료 속성 수정(제조사·유형·인증번호 등) → 즉시 재판정.
+
+        검토 완료 인증서와 대조한 번호만 cert_no에 저장한다. 자유 입력은 declared_cert_no에
+        보존하며 판정을 승격하지 않는다. 변경·참조 문서는 같은 트랜잭션의 이력에 남긴다."""
+        m = db.get(models.Material, material_id)
+        if not m:
+            raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
+        _c0 = _get_case(db, m.case_id, user)
+        _assert_case_open(_c0)   # 종결 케이스 쓰기 차단(R1-1)
+        _assert_scope_open(_c0)   # 동결 후 원재료 변경 금지(감사 K5)
+        before = {"status": m.screen_status, "result": m.screen_result,
+                  "cert_no": m.cert_no, "manufacturer": m.manufacturer,
+                  "supplier": m.supplier, "mat_type": m.mat_type}
+        old_declared = _material_certificate_declarations(db, m.case_id).get(material_id)
+        requested_cert = body.cert_no if body.cert_no is not None else m.cert_no
+        requested_declared = body.declared_cert_no if body.declared_cert_no is not None else old_declared
+        # 구 화면에서 번호를 수정/삭제하면 이전 신고 번호도 교체한다.
+        if body.cert_no is not None and body.declared_cert_no is None:
+            requested_declared = None
+        cert_no, declared, cert_docs = _material_certificate_input(
+            db, m.case_id, requested_cert, requested_declared, material_id)
+        changed = {}
+        if m.cert_no != cert_no:
+            m.cert_no = cert_no
+            changed["cert_no"] = cert_no
+        if old_declared != declared:
+            changed["declared_cert_no"] = declared
+        if changed:
+            _record_material_certificate(db, _c0, user, material_id, cert_no, declared, cert_docs)
+        for f in ("mat_type", "source", "supplier", "manufacturer", "origin", "cert", "note"):
+            v = getattr(body, f, None)
+            if v is not None and (v or "") != (getattr(m, f) or ""):
+                setattr(m, f, v or None)
+                changed[f] = v
+        if not changed:
+            return {"material_id": material_id, "changed": {}, "screen": None,
+                    "cert_no": cert_no, "declared_cert_no": declared}
+        m.evidence_provided = sm.approved_material_evidence(db, m)
+        r = screening.screen_merged(m.name, m.e_number, m.source, m.cert_no,
+                                    bool(m.evidence_provided),
+                                    True if m.source_known is None else bool(m.source_known),
+                                    m.note or "", docs=cert_docs)
+        m.cert = r.get("v1_cert")
+        m.v1_risk = r.get("v1_risk")
+        m.screen_result, m.screen_status = r["result"], r["status"]
+        m.screen_severity, m.matched_uid = r["severity"], r.get("matched_uid")
+        _audit(db, user, "material.update", "material", material_id, m.case_id,
+               {"name": m.name, "changed": changed, "before": before,
+                "after": {"status": m.screen_status, "result": m.screen_result},
+                "decision_by": r.get("decision_by"),
+                "cert_promoted": bool(r.get("cert_promoted"))}, commit=False)
+        db.commit()
+        return {"material_id": material_id, "changed": changed, "screen": r,
+                "cert_no": cert_no, "declared_cert_no": declared}
+    else:
+        """원재료 속성 수정(제조사·유형·인증번호 등) → 즉시 재판정.
+
+        검토 완료 인증서와 대조한 번호만 cert_no에 저장한다. 자유 입력은 declared_cert_no에
+        보존하며 판정을 승격하지 않는다. 변경·참조 문서는 같은 트랜잭션의 이력에 남긴다."""
+        m = db.get(models.Material, material_id)
+        if not m:
+            raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
+        _c0 = _get_case(db, m.case_id, user)
+        _assert_case_open(_c0)   # 종결 케이스 쓰기 차단(R1-1)
+        _assert_scope_open(_c0)   # 동결 후 원재료 변경 금지(감사 K5)
+        before = {"status": m.screen_status, "result": m.screen_result,
+                  "cert_no": m.cert_no, "manufacturer": m.manufacturer,
+                  "supplier": m.supplier, "mat_type": m.mat_type}
+        old_declared = _material_certificate_declarations(db, m.case_id).get(material_id)
+        requested_cert = body.cert_no if body.cert_no is not None else m.cert_no
+        requested_declared = body.declared_cert_no if body.declared_cert_no is not None else old_declared
+        # 구 화면에서 번호를 수정/삭제하면 이전 신고 번호도 교체한다.
+        if body.cert_no is not None and body.declared_cert_no is None:
+            requested_declared = None
+        cert_no, declared, cert_docs = _material_certificate_input(
+            db, m.case_id, requested_cert, requested_declared, material_id)
+        changed = {}
+        if m.cert_no != cert_no:
+            m.cert_no = cert_no
+            changed["cert_no"] = cert_no
+        if old_declared != declared:
+            changed["declared_cert_no"] = declared
+        if changed:
+            _record_material_certificate(db, _c0, user, material_id, cert_no, declared, cert_docs)
+        for f in ("mat_type", "source", "supplier", "manufacturer", "origin", "cert", "note"):
+            v = getattr(body, f, None)
+            if v is not None and (v or "") != (getattr(m, f) or ""):
+                setattr(m, f, v or None)
+                changed[f] = v
+        if not changed:
+            return {"material_id": material_id, "changed": {}, "screen": None,
+                    "evidence_tier": material_tiers.evidence_tier(db, m),
+                    "cert_no": cert_no, "declared_cert_no": declared}
+        m.evidence_provided = sm.approved_material_evidence(db, m)
+        r = screening.screen_merged(m.name, m.e_number, m.source, m.cert_no,
+                                    bool(m.evidence_provided),
+                                    True if m.source_known is None else bool(m.source_known),
+                                    m.note or "", docs=cert_docs)
+        m.cert = r.get("v1_cert")
+        m.v1_risk = r.get("v1_risk")
+        m.screen_result, m.screen_status = r["result"], r["status"]
+        m.screen_severity, m.matched_uid = r["severity"], r.get("matched_uid")
+        _audit(db, user, "material.update", "material", material_id, m.case_id,
+               {"name": m.name, "changed": changed, "before": before,
+                "after": {"status": m.screen_status, "result": m.screen_result},
+                "decision_by": r.get("decision_by"),
+                "cert_promoted": bool(r.get("cert_promoted"))}, commit=False)
+        db.commit()
+        return {"material_id": material_id, "changed": changed, "screen": r,
                 "evidence_tier": material_tiers.evidence_tier(db, m),
                 "cert_no": cert_no, "declared_cert_no": declared}
-    m.evidence_provided = sm.approved_material_evidence(db, m)
-    r = screening.screen_merged(m.name, m.e_number, m.source, m.cert_no,
-                                bool(m.evidence_provided),
-                                True if m.source_known is None else bool(m.source_known),
-                                m.note or "", docs=cert_docs)
-    m.cert = r.get("v1_cert")
-    m.v1_risk = r.get("v1_risk")
-    m.screen_result, m.screen_status = r["result"], r["status"]
-    m.screen_severity, m.matched_uid = r["severity"], r.get("matched_uid")
-    _audit(db, user, "material.update", "material", material_id, m.case_id,
-           {"name": m.name, "changed": changed, "before": before,
-            "after": {"status": m.screen_status, "result": m.screen_result},
-            "decision_by": r.get("decision_by"),
-            "cert_promoted": bool(r.get("cert_promoted"))}, commit=False)
-    db.commit()
-    return {"material_id": material_id, "changed": changed, "screen": r,
-            "evidence_tier": material_tiers.evidence_tier(db, m),
-            "cert_no": cert_no, "declared_cert_no": declared}
 
 
 @app.patch("/materials/{material_id}/rename")
@@ -6700,38 +7456,73 @@ def rename_material(material_id: str, body: schemas.MaterialRenameReq,
                     user=Depends(auth.require_roles("applicant", "consultant")),
                     db: Session = Depends(get_db)):
     """원재료명 교정(OCR 오독 수기 수정) → 재스크리닝. 정확한 성분명으로 판정 갱신."""
-    nm = (body.name or "").strip()
-    if not nm:
-        raise HTTPException(422, {"code": "NAME_REQUIRED"})
-    m = db.get(models.Material, material_id)
-    if not m:
-        raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
-    c = _get_case(db, m.case_id, user)
-    _assert_case_open(c)   # 종결 케이스 쓰기 차단(R1-1)
-    _assert_scope_open(c)   # 동결 후 원재료 변경 금지(감사 K5)
-    prev = m.name
-    m.name = nm
-    m.evidence_provided = sm.approved_material_evidence(db, m)
-    sc = screening.screen_merged(nm, m.e_number, m.source, m.cert_no,
-                                 bool(m.evidence_provided),
-                                 m.source_known if m.source_known is not None else True, m.note or "")
-    m.screen_result, m.screen_status, m.screen_severity = sc["result"], sc["status"], sc["severity"]
-    m.matched_uid = sc.get("matched_uid")
-    try:
-        db.flush()
-    except IntegrityError:
-        db.rollback()
-        duplicate = db.query(models.Material).filter_by(
-            case_id=c.case_id, normalized_name=_norm_material(nm)).first()
-        if duplicate and duplicate.material_id != material_id:
-            raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": duplicate.material_id})
-        raise
-    sm.record_event(db, c, c.status, c.status, "material.rename", user["role"], user["uid"],
-                    {"material_id": material_id, "from": prev, "to": nm, "result": sc["result"]})
-    db.commit()
-    return {"material_id": material_id, "name": nm, "screen_result": sc["result"],
-            "evidence_tier": material_tiers.evidence_tier(db, m),
-            "matched_uid": sc.get("matched_uid")}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """원재료명 교정(OCR 오독 수기 수정) → 재스크리닝. 정확한 성분명으로 판정 갱신."""
+        nm = (body.name or "").strip()
+        if not nm:
+            raise HTTPException(422, {"code": "NAME_REQUIRED"})
+        m = db.get(models.Material, material_id)
+        if not m:
+            raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
+        c = _get_case(db, m.case_id, user)
+        _assert_case_open(c)   # 종결 케이스 쓰기 차단(R1-1)
+        _assert_scope_open(c)   # 동결 후 원재료 변경 금지(감사 K5)
+        prev = m.name
+        m.name = nm
+        m.evidence_provided = sm.approved_material_evidence(db, m)
+        sc = screening.screen_merged(nm, m.e_number, m.source, m.cert_no,
+                                     bool(m.evidence_provided),
+                                     m.source_known if m.source_known is not None else True, m.note or "")
+        m.screen_result, m.screen_status, m.screen_severity = sc["result"], sc["status"], sc["severity"]
+        m.matched_uid = sc.get("matched_uid")
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            duplicate = db.query(models.Material).filter_by(
+                case_id=c.case_id, normalized_name=_norm_material(nm)).first()
+            if duplicate and duplicate.material_id != material_id:
+                raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": duplicate.material_id})
+            raise
+        sm.record_event(db, c, c.status, c.status, "material.rename", user["role"], user["uid"],
+                        {"material_id": material_id, "from": prev, "to": nm, "result": sc["result"]})
+        db.commit()
+        return {"material_id": material_id, "name": nm, "screen_result": sc["result"],
+                "matched_uid": sc.get("matched_uid")}
+    else:
+        """원재료명 교정(OCR 오독 수기 수정) → 재스크리닝. 정확한 성분명으로 판정 갱신."""
+        nm = (body.name or "").strip()
+        if not nm:
+            raise HTTPException(422, {"code": "NAME_REQUIRED"})
+        m = db.get(models.Material, material_id)
+        if not m:
+            raise HTTPException(404, {"code": "MATERIAL_NOT_FOUND"})
+        c = _get_case(db, m.case_id, user)
+        _assert_case_open(c)   # 종결 케이스 쓰기 차단(R1-1)
+        _assert_scope_open(c)   # 동결 후 원재료 변경 금지(감사 K5)
+        prev = m.name
+        m.name = nm
+        m.evidence_provided = sm.approved_material_evidence(db, m)
+        sc = screening.screen_merged(nm, m.e_number, m.source, m.cert_no,
+                                     bool(m.evidence_provided),
+                                     m.source_known if m.source_known is not None else True, m.note or "")
+        m.screen_result, m.screen_status, m.screen_severity = sc["result"], sc["status"], sc["severity"]
+        m.matched_uid = sc.get("matched_uid")
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            duplicate = db.query(models.Material).filter_by(
+                case_id=c.case_id, normalized_name=_norm_material(nm)).first()
+            if duplicate and duplicate.material_id != material_id:
+                raise HTTPException(409, {"code": "DUPLICATE_MATERIAL", "material_id": duplicate.material_id})
+            raise
+        sm.record_event(db, c, c.status, c.status, "material.rename", user["role"], user["uid"],
+                        {"material_id": material_id, "from": prev, "to": nm, "result": sc["result"]})
+        db.commit()
+        return {"material_id": material_id, "name": nm, "screen_result": sc["result"],
+                "evidence_tier": material_tiers.evidence_tier(db, m),
+                "matched_uid": sc.get("matched_uid")}
 
 
 def _norm_material(name):
@@ -6818,6 +7609,13 @@ def _measurement_verdict(row, document=None):
                 doc = db.get(models.DocumentAsset, row.document_id) if db else None
             if doc and doc.document_id == row.document_id:
                 meta = (doc.fields or {}).get("measurements_meta", {}).get(row.param_key, {})
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        from .measurement_evidence import verdict
+        if document is None and row.document_id:
+            from sqlalchemy.orm import object_session
+            session = object_session(row)
+            document = session.get(models.DocumentAsset, row.document_id) if session else None
+        return verdict(row, document)
     value = row.value
     if meta.get("qualifier") == "<" and "lod" not in meta and value == 0:
         value = None  # R2의 <LOD(상한 미상)도 0이라는 대표값으로 통과시키지 않는다.
@@ -6876,6 +7674,9 @@ def _case_blockers(db, c):
 @automatic
 def _apply_document_measurements(db, c, doc):
     """자동 추출을 (출처 문서, 항목, 결과 순번)별 보존한다. 수동 입력은 유지한다."""
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        from .measurement_evidence import apply
+        return apply(db, c, doc)
     import json
     fields = doc.fields or {}
     measurements = dict(fields.get("measurements") or {})
@@ -7017,23 +7818,42 @@ def send_document_request(case_id: str, lang: str = Query("ko"),
 
 @app.get("/cases/{case_id}/measurements")
 def list_measurements(case_id: str, user=Depends(auth.get_current_user), db: Session = Depends(get_db)):
-    _get_case(db, case_id, user)
-    rows = (db.query(models.MaterialMeasurement).filter_by(case_id=case_id)
-            .order_by(models.MaterialMeasurement.created_at.desc()).all())
-    names = {m.material_id: m.name for m in db.query(models.Material).filter_by(case_id=case_id)}
-    out = []
-    for r in rows:
-        crit = QUANT_CRITERIA.get(r.param_key, {})
-        out.append({"measurement_id": r.measurement_id, "material_id": r.material_id,
-                    "material_name": names.get(r.material_id), "param_key": r.param_key,
-                    "param_ko": crit.get("ko", r.param_key), "value": r.value, "unit": r.unit or crit.get("unit"),
-                    "threshold": crit.get("max"), "basis": crit.get("basis"), "verdict": r.verdict,
-                    "method": r.method, "lab_name": r.lab_name, "tested_at": r.tested_at,
-                    "document_id": r.document_id, "note": r.note})
-    return {"items": out, "count": len(out),
-            "fail_count": sum(1 for r in rows if _measurement_verdict(r) == "fail"),
-            "review_count": sum(1 for r in rows if _measurement_verdict(r) == "review"),
-            "verdict": _case_quant_verdict(db, case_id)}
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        _get_case(db, case_id, user)
+        rows = (db.query(models.MaterialMeasurement).filter_by(case_id=case_id)
+                .order_by(models.MaterialMeasurement.created_at.desc()).all())
+        names = {m.material_id: m.name for m in db.query(models.Material).filter_by(case_id=case_id)}
+        out = []
+        for r in rows:
+            crit = QUANT_CRITERIA.get(r.param_key, {})
+            out.append({"measurement_id": r.measurement_id, "material_id": r.material_id,
+                        "material_name": names.get(r.material_id), "param_key": r.param_key,
+                        "param_ko": crit.get("ko", r.param_key), "value": r.value, "unit": r.unit or crit.get("unit"),
+                        "threshold": crit.get("max"), "basis": crit.get("basis"), "verdict": r.verdict,
+                        "method": r.method, "lab_name": r.lab_name, "tested_at": r.tested_at,
+                        "document_id": r.document_id, "note": r.note})
+        return {"items": out, "count": len(out),
+                "fail_count": sum(1 for r in rows if _measurement_verdict(r) == "fail"),
+                "review_count": sum(1 for r in rows if _measurement_verdict(r) == "review"),
+                "verdict": _case_quant_verdict(db, case_id)}
+    else:
+        _get_case(db, case_id, user)
+        rows = (db.query(models.MaterialMeasurement).filter_by(case_id=case_id)
+                .order_by(models.MaterialMeasurement.created_at.desc()).all())
+        names = {m.material_id: m.name for m in db.query(models.Material).filter_by(case_id=case_id)}
+        out = []
+        for r in rows:
+            crit = QUANT_CRITERIA.get(r.param_key, {})
+            out.append({"measurement_id": r.measurement_id, "material_id": r.material_id,
+                        "material_name": names.get(r.material_id), "param_key": r.param_key,
+                        "param_ko": crit.get("ko", r.param_key), "value": r.value, "unit": r.unit or crit.get("unit"),
+                        "threshold": crit.get("max"), "basis": crit.get("basis"), "verdict": r.verdict,
+                        "method": r.method, "lab_name": r.lab_name, "tested_at": r.tested_at,
+                        "document_id": r.document_id, "note": _measurement_visible_note(r.note, user["role"])})
+        return {"items": out, "count": len(out),
+                "fail_count": sum(1 for r in rows if _measurement_verdict(r) == "fail"),
+                "review_count": sum(1 for r in rows if _measurement_verdict(r) == "review"),
+                "verdict": _case_quant_verdict(db, case_id)}
 
 
 @app.post("/cases/{case_id}/measurements")
@@ -7089,31 +7909,57 @@ def delete_measurement(measurement_id: str,
 def org_material_catalog(q: str = Query("", max_length=80), limit: int = Query(50, le=200),
                          user=Depends(auth.get_current_user), db: Session = Depends(get_db)):
     """조직 내 기존 케이스들의 원재료 카탈로그(정규화명 dedup) — 신규 케이스에서 재사용."""
-    org_cases = [c.case_id for c in db.query(models.CaseApplication.case_id)
-                 .filter(models.CaseApplication.org_id == user.get("org_id")).all()]
-    if not org_cases:
-        return {"items": [], "count": 0}
-    rows = db.query(models.Material).filter(models.Material.case_id.in_(org_cases)).all()
-    best = {}
-    for m in rows:
-        key = _norm_material(m.name)
-        if q and q.lower() not in (m.name or "").lower():
-            continue
-        cur = best.get(key)
-        # 우선순위: 증빙 보유 > CLEARED/PASS 판정 > 인증번호 보유 > 최신
-        rank = (1 if m.evidence_provided else 0, 1 if m.screen_result in ("CLEARED", "PASS") else 0,
-                1 if m.cert_no else 0)
-        if not cur or rank > cur[0]:
-            best[key] = (rank, m)
-    selected = [m for _, m in sorted(best.values(), key=lambda x: -x[0][0])][:limit]
-    tiers = material_tiers.evidence_tiers(db, selected)
-    items = [{"name": m.name, "e_number": m.e_number, "mat_type": m.mat_type, "source": m.source,
-              "supplier": m.supplier, "cert": m.cert, "cert_no": m.cert_no,
-              "screen_result": m.screen_result, "screen_status": m.screen_status,
-              "evidence_tier": tiers[m.material_id],
-              "evidence_provided": bool(m.evidence_provided), "source_case_id": m.case_id}
-             for m in selected]
-    return {"items": items, "count": len(items)}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """조직 내 기존 케이스들의 원재료 카탈로그(정규화명 dedup) — 신규 케이스에서 재사용."""
+        org_cases = [c.case_id for c in db.query(models.CaseApplication.case_id)
+                     .filter(models.CaseApplication.org_id == user.get("org_id")).all()]
+        if not org_cases:
+            return {"items": [], "count": 0}
+        rows = db.query(models.Material).filter(models.Material.case_id.in_(org_cases)).all()
+        best = {}
+        for m in rows:
+            key = _norm_material(m.name)
+            if q and q.lower() not in (m.name or "").lower():
+                continue
+            cur = best.get(key)
+            # 우선순위: 증빙 보유 > CLEARED/PASS 판정 > 인증번호 보유 > 최신
+            rank = (1 if m.evidence_provided else 0, 1 if m.screen_result in ("CLEARED", "PASS") else 0,
+                    1 if m.cert_no else 0)
+            if not cur or rank > cur[0]:
+                best[key] = (rank, m)
+        items = [{"name": m.name, "e_number": m.e_number, "mat_type": m.mat_type, "source": m.source,
+                  "supplier": m.supplier, "cert": m.cert, "cert_no": m.cert_no,
+                  "screen_result": m.screen_result, "screen_status": m.screen_status,
+                  "evidence_provided": bool(m.evidence_provided), "source_case_id": m.case_id}
+                 for _, m in sorted(best.values(), key=lambda x: -x[0][0])][:limit]
+        return {"items": items, "count": len(items)}
+    else:
+        """조직 내 기존 케이스들의 원재료 카탈로그(정규화명 dedup) — 신규 케이스에서 재사용."""
+        org_cases = [c.case_id for c in db.query(models.CaseApplication.case_id)
+                     .filter(models.CaseApplication.org_id == user.get("org_id")).all()]
+        if not org_cases:
+            return {"items": [], "count": 0}
+        rows = db.query(models.Material).filter(models.Material.case_id.in_(org_cases)).all()
+        best = {}
+        for m in rows:
+            key = _norm_material(m.name)
+            if q and q.lower() not in (m.name or "").lower():
+                continue
+            cur = best.get(key)
+            # 우선순위: 증빙 보유 > CLEARED/PASS 판정 > 인증번호 보유 > 최신
+            rank = (1 if m.evidence_provided else 0, 1 if m.screen_result in ("CLEARED", "PASS") else 0,
+                    1 if m.cert_no else 0)
+            if not cur or rank > cur[0]:
+                best[key] = (rank, m)
+        selected = [m for _, m in sorted(best.values(), key=lambda x: -x[0][0])][:limit]
+        tiers = material_tiers.evidence_tiers(db, selected)
+        items = [{"name": m.name, "e_number": m.e_number, "mat_type": m.mat_type, "source": m.source,
+                  "supplier": m.supplier, "cert": m.cert, "cert_no": m.cert_no,
+                  "screen_result": m.screen_result, "screen_status": m.screen_status,
+                  "evidence_tier": tiers[m.material_id],
+                  "evidence_provided": bool(m.evidence_provided), "source_case_id": m.case_id}
+                 for m in selected]
+        return {"items": items, "count": len(items)}
 
 
 @app.post("/cases/{case_id}/materials/reuse")
@@ -7233,26 +8079,48 @@ def list_products(case_id: str, user=Depends(auth.get_current_user), db: Session
 def get_product(case_id: str, product_id: str, user=Depends(auth.get_current_user),
                 db: Session = Depends(get_db)):
     """제품 상세 + 소속 원재료(Material Matrix) — Rizky Product Detail."""
-    _get_case(db, case_id, user)
-    p = db.get(models.Product, product_id)
-    if not p or p.case_id != case_id:
-        raise HTTPException(404, {"code": "PRODUCT_NOT_FOUND"})
-    lmids = [lk.material_id for lk in db.query(models.ProductMaterial).filter_by(case_id=case_id, product_id=product_id)]
-    mats = (db.query(models.Material).filter(models.Material.material_id.in_(lmids)).all() if lmids else [])
-    tiers = material_tiers.evidence_tiers(db, mats)
-    cert = db.query(models.HalalCertificate).filter_by(case_id=case_id, status="active").first()
-    return {"product_id": p.product_id, "name": p.name, "category": p.category,
-            "description": p.description or "",
-            "registration_type": p.registration_type, "status": p.status or "draft",
-            "certificate_no": cert.certificate_no if cert else None,
-            "expiry_date": cert.expiry_date if cert else None,
-            "materials": [{"material_id": m.material_id, "name": m.name,
-                           "evidence_tier": tiers[m.material_id],
-                           "screen_status": m.screen_status, "screen_severity": m.screen_severity,
-                           "result": m.screen_result, "matched_uid": m.matched_uid, "v1_risk": m.v1_risk,
-                           "e_number": m.e_number, "cert": m.cert, "supplier": m.supplier,
-                           "evidence_count": (1 if m.evidence_provided else 0),
-                           "evidence_provided": bool(m.evidence_provided)} for m in mats]}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """제품 상세 + 소속 원재료(Material Matrix) — Rizky Product Detail."""
+        _get_case(db, case_id, user)
+        p = db.get(models.Product, product_id)
+        if not p or p.case_id != case_id:
+            raise HTTPException(404, {"code": "PRODUCT_NOT_FOUND"})
+        lmids = [lk.material_id for lk in db.query(models.ProductMaterial).filter_by(case_id=case_id, product_id=product_id)]
+        mats = (db.query(models.Material).filter(models.Material.material_id.in_(lmids)).all() if lmids else [])
+        cert = db.query(models.HalalCertificate).filter_by(case_id=case_id, status="active").first()
+        return {"product_id": p.product_id, "name": p.name, "category": p.category,
+                "description": p.description or "",
+                "registration_type": p.registration_type, "status": p.status or "draft",
+                "certificate_no": cert.certificate_no if cert else None,
+                "expiry_date": cert.expiry_date if cert else None,
+                "materials": [{"material_id": m.material_id, "name": m.name,
+                               "screen_status": m.screen_status, "screen_severity": m.screen_severity,
+                               "result": m.screen_result, "matched_uid": m.matched_uid, "v1_risk": m.v1_risk,
+                               "e_number": m.e_number, "cert": m.cert, "supplier": m.supplier,
+                               "evidence_count": (1 if m.evidence_provided else 0),
+                               "evidence_provided": bool(m.evidence_provided)} for m in mats]}
+    else:
+        """제품 상세 + 소속 원재료(Material Matrix) — Rizky Product Detail."""
+        _get_case(db, case_id, user)
+        p = db.get(models.Product, product_id)
+        if not p or p.case_id != case_id:
+            raise HTTPException(404, {"code": "PRODUCT_NOT_FOUND"})
+        lmids = [lk.material_id for lk in db.query(models.ProductMaterial).filter_by(case_id=case_id, product_id=product_id)]
+        mats = (db.query(models.Material).filter(models.Material.material_id.in_(lmids)).all() if lmids else [])
+        tiers = material_tiers.evidence_tiers(db, mats)
+        cert = db.query(models.HalalCertificate).filter_by(case_id=case_id, status="active").first()
+        return {"product_id": p.product_id, "name": p.name, "category": p.category,
+                "description": p.description or "",
+                "registration_type": p.registration_type, "status": p.status or "draft",
+                "certificate_no": cert.certificate_no if cert else None,
+                "expiry_date": cert.expiry_date if cert else None,
+                "materials": [{"material_id": m.material_id, "name": m.name,
+                               "evidence_tier": tiers[m.material_id],
+                               "screen_status": m.screen_status, "screen_severity": m.screen_severity,
+                               "result": m.screen_result, "matched_uid": m.matched_uid, "v1_risk": m.v1_risk,
+                               "e_number": m.e_number, "cert": m.cert, "supplier": m.supplier,
+                               "evidence_count": (1 if m.evidence_provided else 0),
+                               "evidence_provided": bool(m.evidence_provided)} for m in mats]}
 
 
 @app.patch("/cases/{case_id}/products/{product_id}")
@@ -7527,243 +8395,547 @@ def _apply_owned_autofill(db, c, doc, *, base_case=None):
     보류·충돌은 문서 JSON에 출처와 두 후보를 보관한다.
     집계된 회사 필드는 출처를 잃으므로 이 함수의 입력으로 사용하지 않는다.
     """
-    if doc.doc_type not in intake._APPLICANT_DOCS:
-        return {}
-    # 재진입 시 앞서 반영한 변경은 먼저 저장하고, 문서 JSON도 잠금 이후 다시 읽는다.
-    case_id, document_id = c.case_id, doc.document_id
-    persisted = inspect(doc).persistent
-    _lock_autofill_cases(db, case_id)
-    db.flush()
-    c = _lock_case(db, case_id)
-    _assert_case_open(c)
-    base_case = case_write_base(db, case_id, base_case)
-    if persisted:
-        doc = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
-        if doc is None:
-            return {"skipped": "document_missing"}
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """문서 단위 원문·소유권·검증 게이트. 단건/ZIP/재처리는 이 규칙만 쓴다.
+
+        사업자번호가 일치하는 등록증은 회사명·번호·주소의 정본이며, 그 외에는 빈 칸만 채운다.
+        보류·충돌은 문서 JSON에 출처와 두 후보를 보관한다.
+        집계된 회사 필드는 출처를 잃으므로 이 함수의 입력으로 사용하지 않는다.
+        """
         if doc.doc_type not in intake._APPLICANT_DOCS:
             return {}
-    f, text = dict(doc.fields or {}), doc.text_full or ""
-    from .routers import preassess_edition as edition
-    edition_on = edition.enabled()
-    replaceable_name = edition.company_name_pending if edition_on else _is_co_placeholder
-    is_nib = doc.doc_type == "nib_business_license"
-    candidates = ({k: f.get(k) for k in ("company_name", "nib", "address", "responsible_person")}
-                  if is_nib else {k: f.get(k) for k in ("factory_reg_no", "factory_address")})
-    if not is_nib and not candidates.get("factory_address"):
-        candidates["factory_address"] = f.get("address")
-    profile_keys = (("city", "city"), ("country", "country"), ("zip", "zip"),
-                    ("office_phone", "phone"), ("business_type", "business_type"),
-                    ("establishment_date", "establishment_date"), ("corporate_reg_no", "corporate_reg_no"),
-                    ("company_name_ko", "company_name_ko"), ("company_name_en", "company_name_en"),
-                    ("responsible_person_en", "responsible_person_en"), ("address_en", "address_en"),
-                    ("total_employee", "employee_count")) if is_nib else (("total_employee", "employee_count"),)
-    profile = {k: f.get(src) for k, src in profile_keys}
-    if is_nib:
-        for key in ("company_name", "responsible_person"):
-            if f.get(key):
-                suffix = "_ko" if re.search(r"[가-힣]", str(f[key])) else "_en"
-                if key + suffix in dict(profile_keys):
-                    profile.setdefault(key + suffix, None)
-                    profile[key + suffix] = profile[key + suffix] or f[key]
-    candidates = {k: v for k, v in candidates.items() if v not in (None, "")}
-    profile = {k: v for k, v in profile.items() if v not in (None, "")}
-    if not candidates and not profile:
-        return {"skipped": "no_nib"} if is_nib else {}
-
-    # 요청 경로에서는 원문 규칙만 쓴다. LLM 검증은 커밋 뒤 verify_enqueue에서 수행한다.
-    confirmed_type, _ = intake.refine_doctype_reason("", None, text)
-    nib, current_nib = _autofill_key(f.get("nib"), "nib"), _autofill_key(c.nib, "nib")
-    refs = _autofill_references(db, c)
-    different_ref = next((r for r in refs if _autofill_key(r["value"], "nib") != nib), None) if nib else None
-    names = [c.company_name] + [(c.profile_ext or {}).get(k) for k in ("company_name_ko", "company_name_en")]
-    org = db.get(models.Org, c.org_id)
-    if replaceable_name(c.company_name) and org:
-        names += [org.name, (org.profile_ext or {}).get("company_name_en")]
-    names = [n for n in names if not replaceable_name(n)]
-    company = f.get("company_name") or f.get("company_name_ko") or f.get("company_name_en")
-    company_key = _autofill_company_key(company)
-    company_matches = bool(company_key and any(company_key == _autofill_company_key(n) for n in names))
-    number_matches = bool(nib and any(_autofill_key(r["value"], "nib") == nib for r in refs))
-    if not number_matches and nib and current_nib == nib:
-        number_matches = (is_nib or
-                          _autofill_current_source(db, c, "nib", c.nib, doc.document_id)["source"] != "ai_unconfirmed")
-    reason = None
-    if is_nib and not nib:
-        reason = "no_nib"
-    elif nib and (different_ref or (current_nib and current_nib != nib)):
-        reason = "nib_conflict"
-    elif nib and (len(nib) not in schemas.NIB_DIGIT_LENGTHS
-                  or not intake.autofill_value_in_text("nib", f["nib"], text)):
-        reason = "value_not_in_text"
-    elif confirmed_type != doc.doc_type:
-        reason = "unconfirmed_document_type"
-    elif is_nib and not company_matches and (not current_nib or not number_matches):
-        reason = "company_conflict" if company and names else "ownership_unconfirmed"
-    elif not is_nib and company and names and not company_matches:
-        reason = "company_conflict"
-    elif not is_nib and not (company_matches and intake.autofill_value_in_text("company_name", company, text)
-                            or number_matches):
-        reason = "ownership_unconfirmed"
-    # Account-only signup has no identity to match yet. Only the first grounded
-    # registration may establish it; number/type/conflict gates above still apply.
-    first_registration_nib_only = False
-    if (edition_on and is_nib and reason == "ownership_unconfirmed"
-            and replaceable_name(c.company_name) and org and replaceable_name(org.name)
-            and not names and not refs and not current_nib):
-        prior_registration = False
-        for (fields,) in (db.query(models.DocumentAsset.fields)
-                .join(models.CaseApplication, models.CaseApplication.case_id == models.DocumentAsset.case_id)
-                .filter(models.CaseApplication.org_id == c.org_id,
-                        models.DocumentAsset.doc_type == "nib_business_license",
-                        models.DocumentAsset.document_id != doc.document_id)):
-            meta = (fields or {}).get("_autofill") or {}
-            if (meta.get("applied") or any(change.get("status") in ("applied", "confirmed", "reverted")
-                    for change in meta.get("changes", {}).values()) or
-                    any(conflict.get("status") == "confirmed" for conflict in meta.get("conflicts", []))):
-                prior_registration = True
-                break
-        if not prior_registration:
-            if not replaceable_name(company) and intake.autofill_value_in_text("company_name", company, text):
-                reason = None
-            elif not company:
-                # A grounded number can establish the first identity on its own.
-                # Other fields still require the original ownership gate.
-                first_registration_nib_only = True
-
-    applied, conflicts = {}, []
-    case_changes = {}
-    pe = dict(c.profile_ext or {})
-    previous = dict(f.get("_autofill") or {})
-    changes = {k: dict(v) for k, v in previous.get("changes", {}).items()}
-    def evidence(field, value, source):
-        if intake.autofill_value_in_text(field, value, source):
-            return True
-        # 주소에서 규칙으로 도출한 국가·우편번호는 그 주소 자체가 원문에 있을 때만 인정한다.
-        if field in ("country", "zip", "factory_country", "factory_zip"):
-            addr = f.get("factory_address" if field.startswith("factory_") else "address")
-            if addr and intake.autofill_value_in_text("address", addr, source):
-                country, zipcode = intake._infer_country_zip(addr)
-                inferred = zipcode if field.endswith("zip") else country
-                return bool(inferred and _autofill_key(value) == _autofill_key(inferred))
-        return False
-
-    def fill(obj, field, value, *, scope="case", source_field=None, facility_id=None):
-        current = obj.get(field) if isinstance(obj, dict) else getattr(obj, field)
-        src = source_field or field
-        key = (scope + "." if scope != "case" else "") + field
-        authoritative = is_nib and number_matches and scope == "case" and field in ("nib", "company_name", "address")
-        if edition_on and scope == "case" and field == "company_name":
-            authoritative = False  # An existing real name is never replaced in the edition.
-        if current == value or (not authoritative and _autofill_key(current, src) == _autofill_key(value, src)):
-            return
-        blocked = reason
-        if first_registration_nib_only and scope == "case" and field == "nib":
-            blocked = None
-        if base_case is not None and scope in ("case", "profile"):
-            before = ((base_case.get("profile_ext") or {}).get(field) if scope == "profile"
-                      else base_case.get(field))
-            if current != before:
-                blocked = "value_conflict"
-        if not blocked and changes.get(key, {}).get("status") == "reverted":
-            blocked = "verify_failed"   # 실패로 회수된 후보는 사람이 확인해야 다시 반영한다.
-        if (not blocked and not authoritative and current not in (None, "")
-                and not (field == "company_name" and replaceable_name(current))):
-            blocked = "value_conflict"
-        if not blocked and not evidence(src, value, text):
-            blocked = "value_not_in_text"
-        if blocked:
-            conflict = {"field": field, "scope": scope, "current": current, "proposed": value,
-                        "reason": blocked, "status": "pending", "document_id": doc.document_id,
-                        "filename": doc.filename,
-                        "current_source": _autofill_current_source(db, c, src, current, doc.document_id)}
-            if scope == "facility":
-                conflict["facility_id"] = obj.facility_id
-            elif scope == "facility_profile":
-                conflict["facility_id"] = facility_id
-            if different_ref:
-                conflict["reference"] = different_ref
-            conflicts.append(conflict)
-            return
-        changes[key] = {"field": field, "scope": scope, "before": current, "value": value,
-                        "present": field in obj if isinstance(obj, dict) else True, "status": "applied"}
+        # 재진입 시 앞서 반영한 변경은 먼저 저장하고, 문서 JSON도 잠금 이후 다시 읽는다.
+        case_id, document_id = c.case_id, doc.document_id
+        persisted = inspect(doc).persistent
+        _lock_autofill_cases(db, case_id)
+        db.flush()
+        c = _lock_case(db, case_id)
+        _assert_case_open(c)
+        base_case = case_write_base(db, case_id, base_case)
+        if persisted:
+            doc = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
+            if doc is None:
+                return {"skipped": "document_missing"}
+            if doc.doc_type not in intake._APPLICANT_DOCS:
+                return {}
+        f, text = dict(doc.fields or {}), doc.text_full or ""
+        from .routers import preassess_edition as edition
+        edition_on = edition.enabled()
+        replaceable_name = edition.company_name_pending if edition_on else _is_co_placeholder
+        is_nib = doc.doc_type == "nib_business_license"
+        candidates = ({k: f.get(k) for k in ("company_name", "nib", "address", "responsible_person")}
+                      if is_nib else {k: f.get(k) for k in ("factory_reg_no", "factory_address")})
+        if not is_nib and not candidates.get("factory_address"):
+            candidates["factory_address"] = f.get("address")
+        profile_keys = (("city", "city"), ("country", "country"), ("zip", "zip"),
+                        ("office_phone", "phone"), ("business_type", "business_type"),
+                        ("establishment_date", "establishment_date"), ("corporate_reg_no", "corporate_reg_no"),
+                        ("company_name_ko", "company_name_ko"), ("company_name_en", "company_name_en"),
+                        ("responsible_person_en", "responsible_person_en"), ("address_en", "address_en"),
+                        ("total_employee", "employee_count")) if is_nib else (("total_employee", "employee_count"),)
+        profile = {k: f.get(src) for k, src in profile_keys}
         if is_nib:
-            changes[key]["source"] = "ai_unconfirmed"
-        if scope in ("facility", "facility_profile"):
-            changes[key]["facility_id"] = facility_id or obj.facility_id
-        if isinstance(obj, dict):
-            obj[field] = value
-        elif isinstance(obj, models.CaseApplication):
-            case_changes[field] = value
-        else:
-            setattr(obj, field, value)
-        applied[key] = value
+            for key in ("company_name", "responsible_person"):
+                if f.get(key):
+                    suffix = "_ko" if re.search(r"[가-힣]", str(f[key])) else "_en"
+                    if key + suffix in dict(profile_keys):
+                        profile.setdefault(key + suffix, None)
+                        profile[key + suffix] = profile[key + suffix] or f[key]
+        candidates = {k: v for k, v in candidates.items() if v not in (None, "")}
+        profile = {k: v for k, v in profile.items() if v not in (None, "")}
+        if not candidates and not profile:
+            return {"skipped": "no_nib"} if is_nib else {}
 
-    # 번호와 주소가 다른 공장이라면 일부 빈 필드도 섞지 않는다.
-    if not is_nib and not reason:
-        if any(getattr(c, k) and _autofill_key(getattr(c, k)) != _autofill_key(v)
-               for k, v in candidates.items()):
-            reason = "factory_conflict"
-    for k, v in candidates.items():
-        fill(c, k, v)
-    for k, v in profile.items():
-        fill(pe, k, v, scope="profile", source_field=dict(profile_keys)[k])
-    profile_updates = {k: pe[k] for k in profile if "profile." + k in applied}
-    if profile_updates:
-        case_changes["profile_ext"] = {**(c.profile_ext or {}), **profile_updates}
-    if case_changes:
-        write_case(db, c, base=base_case if base_case is not None else case_snapshot(c),
-                   changes=case_changes, source="owned_autofill")
-    if edition_on and is_nib and "company_name" in applied and org:
-        org = db.get(models.Org, c.org_id, populate_existing=True, with_for_update=True)
-        if replaceable_name(org.name):
-            # Keep rollback provenance with the case name, not a second identity candidate.
-            changes["company_name"]["pe_org_name_before"] = org.name
-            org.name = applied["company_name"]
+        # 요청 경로에서는 원문 규칙만 쓴다. LLM 검증은 커밋 뒤 verify_enqueue에서 수행한다.
+        confirmed_type, _ = intake.refine_doctype_reason("", None, text)
+        nib, current_nib = _autofill_key(f.get("nib"), "nib"), _autofill_key(c.nib, "nib")
+        refs = _autofill_references(db, c)
+        different_ref = next((r for r in refs if _autofill_key(r["value"], "nib") != nib), None) if nib else None
+        names = [c.company_name] + [(c.profile_ext or {}).get(k) for k in ("company_name_ko", "company_name_en")]
+        org = db.get(models.Org, c.org_id)
+        if replaceable_name(c.company_name) and org:
+            names += [org.name, (org.profile_ext or {}).get("company_name_en")]
+        names = [n for n in names if not replaceable_name(n)]
+        company = f.get("company_name") or f.get("company_name_ko") or f.get("company_name_en")
+        company_key = _autofill_company_key(company)
+        company_matches = bool(company_key and any(company_key == _autofill_company_key(n) for n in names))
+        number_matches = bool(nib and any(_autofill_key(r["value"], "nib") == nib for r in refs))
+        if not number_matches and nib and current_nib == nib:
+            number_matches = (is_nib or
+                              _autofill_current_source(db, c, "nib", c.nib, doc.document_id)["source"] != "ai_unconfirmed")
+        reason = None
+        if is_nib and not nib:
+            reason = "no_nib"
+        elif nib and (different_ref or (current_nib and current_nib != nib)):
+            reason = "nib_conflict"
+        elif nib and (len(nib) not in schemas.NIB_DIGIT_LENGTHS
+                      or not intake.autofill_value_in_text("nib", f["nib"], text)):
+            reason = "value_not_in_text"
+        elif confirmed_type != doc.doc_type:
+            reason = "unconfirmed_document_type"
+        elif is_nib and not company_matches and (not current_nib or not number_matches):
+            reason = "company_conflict" if company and names else "ownership_unconfirmed"
+        elif not is_nib and company and names and not company_matches:
+            reason = "company_conflict"
+        elif not is_nib and not (company_matches and intake.autofill_value_in_text("company_name", company, text)
+                                or number_matches):
+            reason = "ownership_unconfirmed"
+        # Account-only signup has no identity to match yet. Only the first grounded
+        # registration may establish it; number/type/conflict gates above still apply.
+        first_registration_nib_only = False
+        if (edition_on and is_nib and reason == "ownership_unconfirmed"
+                and replaceable_name(c.company_name) and org and replaceable_name(org.name)
+                and not names and not refs and not current_nib):
+            prior_registration = False
+            for (fields,) in (db.query(models.DocumentAsset.fields)
+                    .join(models.CaseApplication, models.CaseApplication.case_id == models.DocumentAsset.case_id)
+                    .filter(models.CaseApplication.org_id == c.org_id,
+                            models.DocumentAsset.doc_type == "nib_business_license",
+                            models.DocumentAsset.document_id != doc.document_id)):
+                meta = (fields or {}).get("_autofill") or {}
+                if (meta.get("applied") or any(change.get("status") in ("applied", "confirmed", "reverted")
+                        for change in meta.get("changes", {}).values()) or
+                        any(conflict.get("status") == "confirmed" for conflict in meta.get("conflicts", []))):
+                    prior_registration = True
+                    break
+            if not prior_registration:
+                if not replaceable_name(company) and intake.autofill_value_in_text("company_name", company, text):
+                    reason = None
+                elif not company:
+                    # A grounded number can establish the first identity on its own.
+                    # Other fields still require the original ownership gate.
+                    first_registration_nib_only = True
 
-    # 신청 업체와 일치하는 공장만 조직 자산으로 등록한다. OEM 등은 사람이 선택한다.
-    if not is_nib and reason in (None, "factory_conflict") and candidates and company_matches:
-        facilities = db.query(models.Facility).filter_by(org_id=c.org_id).all()
-        same_company = [v for v in facilities if _autofill_key(v.name) in {_autofill_key(n) for n in names}]
-        linked = [v for v in same_company if v.facility_id in (c.facility_ids or [])]
-        matched = [v for v in same_company if
-                   (v.reg_no and _autofill_key(v.reg_no) == _autofill_key(candidates.get("factory_reg_no"))) or
-                   (v.address and _autofill_key(v.address) == _autofill_key(candidates.get("factory_address")))]
-        choices = matched or linked or same_company
-        fac = choices[0] if len(choices) == 1 else None
-        supported = {k: v for k, v in candidates.items() if evidence(k, v, text)}
-        if not choices and supported and not reason:
-            fac = models.Facility(org_id=c.org_id, name=c.company_name)
-            db.add(fac)
-            db.flush()
-        if fac:
-            for key, src in (("reg_no", "factory_reg_no"), ("address", "factory_address"),
-                             ("city", "factory_city"), ("country", "factory_country"), ("zip", "factory_zip")):
-                value = candidates.get(src) or f.get(src)
-                if value not in (None, ""):
-                    fill(fac, key, value, scope="facility", source_field=src)
-            phone = f.get("factory_phone") or f.get("phone")
-            if phone:
-                fp = dict(fac.profile_ext or {})
-                fill(fp, "phone", phone, scope="facility_profile", source_field="factory_phone", facility_id=fac.facility_id)
-                fac.profile_ext = fp
-            if not reason and not any(x["scope"].startswith("facility") for x in conflicts):
-                if fac.facility_id not in (c.facility_ids or []):
-                    changes["facility"] = {"scope": "facility_link", "field": "facility_ids",
-                                           "facility_id": fac.facility_id, "value": fac.facility_id,
-                                           "status": "applied"}
-                c.facility_ids = list(dict.fromkeys(list(c.facility_ids or []) + [fac.facility_id]))
-                applied["facility"] = fac.facility_id
-    confirmed = [x for x in previous.get("conflicts", []) if x.get("status") == "confirmed"]
-    f["_autofill"] = {**previous, "applied": {**(previous.get("applied") or {}), **applied},
-                      "changes": changes, "conflicts": confirmed + conflicts}
-    write_document_fields(db, doc, base_fields=document_snapshot(doc), new_fields=f, source="owned_autofill",
-                          decision_keys=("_autofill.applied", "_autofill.changes", "_autofill.conflicts"))
-    if reason:
-        applied["skipped"] = reason
-    if conflicts:
-        applied["conflicts"] = conflicts
-    return applied
+        applied, conflicts = {}, []
+        case_changes = {}
+        pe = dict(c.profile_ext or {})
+        previous = dict(f.get("_autofill") or {})
+        changes = {k: dict(v) for k, v in previous.get("changes", {}).items()}
+        def evidence(field, value, source):
+            if intake.autofill_value_in_text(field, value, source):
+                return True
+            # 주소에서 규칙으로 도출한 국가·우편번호는 그 주소 자체가 원문에 있을 때만 인정한다.
+            if field in ("country", "zip", "factory_country", "factory_zip"):
+                addr = f.get("factory_address" if field.startswith("factory_") else "address")
+                if addr and intake.autofill_value_in_text("address", addr, source):
+                    country, zipcode = intake._infer_country_zip(addr)
+                    inferred = zipcode if field.endswith("zip") else country
+                    return bool(inferred and _autofill_key(value) == _autofill_key(inferred))
+            return False
+
+        def fill(obj, field, value, *, scope="case", source_field=None, facility_id=None):
+            current = obj.get(field) if isinstance(obj, dict) else getattr(obj, field)
+            src = source_field or field
+            key = (scope + "." if scope != "case" else "") + field
+            authoritative = is_nib and number_matches and scope == "case" and field in ("nib", "company_name", "address")
+            if edition_on and scope == "case" and field == "company_name":
+                authoritative = False  # An existing real name is never replaced in the edition.
+            if current == value or (not authoritative and _autofill_key(current, src) == _autofill_key(value, src)):
+                return
+            blocked = reason
+            if first_registration_nib_only and scope == "case" and field == "nib":
+                blocked = None
+            if base_case is not None and scope in ("case", "profile"):
+                before = ((base_case.get("profile_ext") or {}).get(field) if scope == "profile"
+                          else base_case.get(field))
+                if current != before:
+                    blocked = "value_conflict"
+            if not blocked and changes.get(key, {}).get("status") == "reverted":
+                blocked = "verify_failed"   # 실패로 회수된 후보는 사람이 확인해야 다시 반영한다.
+            if (not blocked and not authoritative and current not in (None, "")
+                    and not (field == "company_name" and replaceable_name(current))):
+                blocked = "value_conflict"
+            if not blocked and not evidence(src, value, text):
+                blocked = "value_not_in_text"
+            if blocked:
+                conflict = {"field": field, "scope": scope, "current": current, "proposed": value,
+                            "reason": blocked, "status": "pending", "document_id": doc.document_id,
+                            "filename": doc.filename,
+                            "current_source": _autofill_current_source(db, c, src, current, doc.document_id)}
+                if scope == "facility":
+                    conflict["facility_id"] = obj.facility_id
+                elif scope == "facility_profile":
+                    conflict["facility_id"] = facility_id
+                if different_ref:
+                    conflict["reference"] = different_ref
+                conflicts.append(conflict)
+                return
+            changes[key] = {"field": field, "scope": scope, "before": current, "value": value,
+                            "present": field in obj if isinstance(obj, dict) else True, "status": "applied"}
+            if is_nib:
+                changes[key]["source"] = "ai_unconfirmed"
+            if scope in ("facility", "facility_profile"):
+                changes[key]["facility_id"] = facility_id or obj.facility_id
+            if isinstance(obj, dict):
+                obj[field] = value
+            elif isinstance(obj, models.CaseApplication):
+                case_changes[field] = value
+            else:
+                setattr(obj, field, value)
+            applied[key] = value
+
+        # 번호와 주소가 다른 공장이라면 일부 빈 필드도 섞지 않는다.
+        if not is_nib and not reason:
+            if any(getattr(c, k) and _autofill_key(getattr(c, k)) != _autofill_key(v)
+                   for k, v in candidates.items()):
+                reason = "factory_conflict"
+        for k, v in candidates.items():
+            fill(c, k, v)
+        for k, v in profile.items():
+            fill(pe, k, v, scope="profile", source_field=dict(profile_keys)[k])
+        profile_updates = {k: pe[k] for k in profile if "profile." + k in applied}
+        if profile_updates:
+            case_changes["profile_ext"] = {**(c.profile_ext or {}), **profile_updates}
+        if case_changes:
+            write_case(db, c, base=base_case if base_case is not None else case_snapshot(c),
+                       changes=case_changes, source="owned_autofill")
+        if edition_on and is_nib and "company_name" in applied and org:
+            org = db.get(models.Org, c.org_id, populate_existing=True, with_for_update=True)
+            if replaceable_name(org.name):
+                # Keep rollback provenance with the case name, not a second identity candidate.
+                changes["company_name"]["pe_org_name_before"] = org.name
+                org.name = applied["company_name"]
+
+        # 신청 업체와 일치하는 공장만 조직 자산으로 등록한다. OEM 등은 사람이 선택한다.
+        if not is_nib and reason in (None, "factory_conflict") and candidates and company_matches:
+            facilities = db.query(models.Facility).filter_by(org_id=c.org_id).all()
+            same_company = [v for v in facilities if _autofill_key(v.name) in {_autofill_key(n) for n in names}]
+            linked = [v for v in same_company if v.facility_id in (c.facility_ids or [])]
+            matched = [v for v in same_company if
+                       (v.reg_no and _autofill_key(v.reg_no) == _autofill_key(candidates.get("factory_reg_no"))) or
+                       (v.address and _autofill_key(v.address) == _autofill_key(candidates.get("factory_address")))]
+            choices = matched or linked or same_company
+            fac = choices[0] if len(choices) == 1 else None
+            supported = {k: v for k, v in candidates.items() if evidence(k, v, text)}
+            if not choices and supported and not reason:
+                fac = models.Facility(org_id=c.org_id, name=c.company_name)
+                db.add(fac)
+                db.flush()
+            if fac:
+                for key, src in (("reg_no", "factory_reg_no"), ("address", "factory_address"),
+                                 ("city", "factory_city"), ("country", "factory_country"), ("zip", "factory_zip")):
+                    value = candidates.get(src) or f.get(src)
+                    if value not in (None, ""):
+                        fill(fac, key, value, scope="facility", source_field=src)
+                phone = f.get("factory_phone") or f.get("phone")
+                if phone:
+                    fp = dict(fac.profile_ext or {})
+                    fill(fp, "phone", phone, scope="facility_profile", source_field="factory_phone", facility_id=fac.facility_id)
+                    fac.profile_ext = fp
+                if not reason and not any(x["scope"].startswith("facility") for x in conflicts):
+                    if fac.facility_id not in (c.facility_ids or []):
+                        changes["facility"] = {"scope": "facility_link", "field": "facility_ids",
+                                               "facility_id": fac.facility_id, "value": fac.facility_id,
+                                               "status": "applied"}
+                    c.facility_ids = list(dict.fromkeys(list(c.facility_ids or []) + [fac.facility_id]))
+                    applied["facility"] = fac.facility_id
+        confirmed = [x for x in previous.get("conflicts", []) if x.get("status") == "confirmed"]
+        f["_autofill"] = {**previous, "applied": {**(previous.get("applied") or {}), **applied},
+                          "changes": changes, "conflicts": confirmed + conflicts}
+        write_document_fields(db, doc, base_fields=document_snapshot(doc), new_fields=f, source="owned_autofill",
+                              decision_keys=("_autofill.applied", "_autofill.changes", "_autofill.conflicts"))
+        if reason:
+            applied["skipped"] = reason
+        if conflicts:
+            applied["conflicts"] = conflicts
+        return applied
+    else:
+        """문서 단위 원문·소유권·검증 게이트. 단건/ZIP/재처리는 이 규칙만 쓴다.
+
+        사업자번호가 일치하는 등록증은 회사명·번호·주소의 정본이며, 그 외에는 빈 칸만 채운다.
+        보류·충돌은 문서 JSON에 출처와 두 후보를 보관한다.
+        집계된 회사 필드는 출처를 잃으므로 이 함수의 입력으로 사용하지 않는다.
+        """
+        if doc.doc_type not in intake._APPLICANT_DOCS:
+            return {}
+        # 재진입 시 앞서 반영한 변경은 먼저 저장하고, 문서 JSON도 잠금 이후 다시 읽는다.
+        case_id, document_id = c.case_id, doc.document_id
+        persisted = inspect(doc).persistent
+        _lock_autofill_cases(db, case_id)
+        db.flush()
+        c = _lock_case(db, case_id)
+        _assert_case_open(c)
+        base_case = case_write_base(db, case_id, base_case)
+        if persisted:
+            doc = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
+            if doc is None:
+                return {"skipped": "document_missing"}
+            if doc.doc_type not in intake._APPLICANT_DOCS:
+                return {}
+        f, text = dict(doc.fields or {}), doc.text_full or ""
+        from .routers import preassess_edition as edition
+        edition_on = edition.enabled()
+        replaceable_name = edition.company_name_pending if edition_on else _is_co_placeholder
+        is_nib = doc.doc_type == "nib_business_license"
+        is_form = doc.doc_type == "application_form"
+        candidates = ({k: f.get(k) for k in ("company_name", "nib", "address", "responsible_person")}
+                      if is_nib else {k: f.get(k) for k in ("factory_reg_no", "factory_address")})
+        if is_form:
+            candidates = {k: f.get(k) for k in ("company_name", "address", "responsible_person",
+                                               "email", "phone", "factory_address")}
+        if not is_nib and not is_form and not candidates.get("factory_address"):
+            candidates["factory_address"] = f.get("address")
+        profile_keys = (("city", "city"), ("country", "country"), ("zip", "zip"),
+                        ("office_phone", "phone"), ("business_type", "business_type"),
+                        ("establishment_date", "establishment_date"), ("corporate_reg_no", "corporate_reg_no"),
+                        ("company_name_ko", "company_name_ko"), ("company_name_en", "company_name_en"),
+                        ("responsible_person_en", "responsible_person_en"), ("address_en", "address_en"),
+                        ("total_employee", "employee_count")) if is_nib else (("total_employee", "employee_count"),)
+        if is_form:
+            profile_keys = tuple((key, key) for key in (
+                "city", "country", "zip", "office_phone", "business_type", "pic_name", "pic_title", "pic_phone", "pic_email",
+                "cp_name", "cp_title", "cp_phone", "cp_email", "registration_type", "application_type",
+                "registration_status", "product_type", "marketing_type", "production_capacity", "si_halal")) + (
+                    ("total_employee", "employee_count"),)
+        profile = {k: f.get(src) for k, src in profile_keys}
+        if is_nib:
+            for key in ("company_name", "responsible_person"):
+                if f.get(key):
+                    suffix = "_ko" if re.search(r"[가-힣]", str(f[key])) else "_en"
+                    if key + suffix in dict(profile_keys):
+                        profile.setdefault(key + suffix, None)
+                        profile[key + suffix] = profile[key + suffix] or f[key]
+        candidates = {k: v for k, v in candidates.items() if v not in (None, "")}
+        profile = {k: v for k, v in profile.items() if v not in (None, "")}
+        if not candidates and not profile:
+            return {"skipped": "no_nib"} if is_nib else {}
+
+        # 요청 경로에서는 원문 규칙만 쓴다. LLM 검증은 커밋 뒤 verify_enqueue에서 수행한다.
+        confirmed_type, _ = intake.refine_doctype_reason("", None, text)
+        verification = f.get("_verify") or {}
+        if (edition_on and is_nib and confirmed_type is None
+                and (f.get("_classification") or {}).get("rule_type") == "nib_business_license"
+                and verification.get("verdict") in ("ok", "warn") and verification.get("doc_type_ok") is not False):
+            confirmed_type = "nib_business_license"
+        if edition_on and replaceable_name(c.company_name):
+            mismatch = [i for i in verification.get("field_issues", []) if i.get("code") == "company_name_mismatch"]
+            if mismatch:
+                f["_verify"] = {**verification, "field_issues": [i for i in verification.get("field_issues", [])
+                                                               if i not in mismatch],
+                                "context_exclusions": list(verification.get("context_exclusions", [])) + mismatch}
+        nib, current_nib = _autofill_key(f.get("nib"), "nib"), _autofill_key(c.nib, "nib")
+        refs = _autofill_references(db, c)
+        different_ref = next((r for r in refs if _autofill_key(r["value"], "nib") != nib), None) if nib else None
+        names = [c.company_name] + [(c.profile_ext or {}).get(k) for k in ("company_name_ko", "company_name_en")]
+        org = db.get(models.Org, c.org_id)
+        if replaceable_name(c.company_name) and org:
+            names += [org.name, (org.profile_ext or {}).get("company_name_en")]
+        names = [n for n in names if not replaceable_name(n)]
+        company = f.get("company_name") or f.get("company_name_ko") or f.get("company_name_en")
+        company_key = _autofill_company_key(company)
+        company_matches = bool(company_key and any(company_key == _autofill_company_key(n) for n in names))
+        number_matches = bool(nib and any(_autofill_key(r["value"], "nib") == nib for r in refs))
+        if not number_matches and nib and current_nib == nib:
+            number_matches = (is_nib or
+                              _autofill_current_source(db, c, "nib", c.nib, doc.document_id)["source"] != "ai_unconfirmed")
+        reason = None
+        if edition_on and (verification.get("verdict") == "fail" or verification.get("doc_type_ok") is False):
+            reason = "verify_failed"
+        elif is_nib and not nib:
+            reason = "no_nib"
+        elif nib and (different_ref or (current_nib and current_nib != nib)):
+            reason = "nib_conflict"
+        elif nib and (len(nib) not in schemas.NIB_DIGIT_LENGTHS
+                      or not intake.autofill_value_in_text("nib", f["nib"], text)):
+            reason = "value_not_in_text"
+        elif confirmed_type != doc.doc_type:
+            reason = "unconfirmed_document_type"
+        elif is_nib and not company_matches and (not current_nib or not number_matches):
+            reason = "company_conflict" if company and names else "ownership_unconfirmed"
+        elif not is_nib and company and names and not company_matches:
+            reason = "company_conflict"
+        elif not is_nib and not (company_matches and intake.autofill_value_in_text("company_name", company, text)
+                                or number_matches):
+            reason = "ownership_unconfirmed"
+        # Account-only signup has no identity to match yet. Only the first grounded
+        # registration may establish it; number/type/conflict gates above still apply.
+        first_registration_nib_only = False
+        if (edition_on and is_nib and reason == "ownership_unconfirmed"
+                and replaceable_name(c.company_name) and org and replaceable_name(org.name)
+                and not names and not refs and not current_nib):
+            prior_registration = False
+            for (fields,) in (db.query(models.DocumentAsset.fields)
+                    .join(models.CaseApplication, models.CaseApplication.case_id == models.DocumentAsset.case_id)
+                    .filter(models.CaseApplication.org_id == c.org_id,
+                            models.DocumentAsset.doc_type == "nib_business_license",
+                            models.DocumentAsset.document_id != doc.document_id)):
+                meta = (fields or {}).get("_autofill") or {}
+                if (meta.get("applied") or any(change.get("status") in ("applied", "confirmed", "reverted")
+                        for change in meta.get("changes", {}).values()) or
+                        any(conflict.get("status") == "confirmed" for conflict in meta.get("conflicts", []))):
+                    prior_registration = True
+                    break
+            if not prior_registration:
+                if not replaceable_name(company) and intake.autofill_value_in_text("company_name", company, text):
+                    reason = None
+                elif not company:
+                    # A grounded number can establish the first identity on its own.
+                    # Other fields still require the original ownership gate.
+                    first_registration_nib_only = True
+
+        applied, conflicts = {}, []
+        case_changes = {}
+        pe = dict(c.profile_ext or {})
+        previous = dict(f.get("_autofill") or {})
+        changes = {k: dict(v) for k, v in previous.get("changes", {}).items()}
+        def evidence(field, value, source):
+            if intake.autofill_value_in_text(field, value, source):
+                return True
+            # 주소에서 규칙으로 도출한 국가·우편번호는 그 주소 자체가 원문에 있을 때만 인정한다.
+            if field in ("country", "zip", "factory_country", "factory_zip"):
+                addr = f.get("factory_address" if field.startswith("factory_") else "address")
+                if addr and intake.autofill_value_in_text("address", addr, source):
+                    country, zipcode = intake._infer_country_zip(addr)
+                    inferred = zipcode if field.endswith("zip") else country
+                    return bool(inferred and _autofill_key(value) == _autofill_key(inferred))
+            return False
+
+        def fill(obj, field, value, *, scope="case", source_field=None, facility_id=None):
+            current = obj.get(field) if isinstance(obj, dict) else getattr(obj, field)
+            src = source_field or field
+            key = (scope + "." if scope != "case" else "") + field
+            authoritative = is_nib and number_matches and scope == "case" and field in ("nib", "company_name", "address")
+            if edition_on and scope == "case" and field == "company_name":
+                authoritative = False  # An existing real name is never replaced in the edition.
+            if current == value or (not authoritative and _autofill_key(current, src) == _autofill_key(value, src)):
+                return
+            blocked = reason
+            if (is_form and field == "factory_address" and f.get("factory_company_name")
+                    and _autofill_company_key(f["factory_company_name"]) != company_key):
+                blocked = "company_conflict"
+            if first_registration_nib_only and scope == "case" and field == "nib":
+                blocked = None
+            if base_case is not None and scope in ("case", "profile"):
+                before = ((base_case.get("profile_ext") or {}).get(field) if scope == "profile"
+                          else base_case.get(field))
+                if current != before:
+                    blocked = "value_conflict"
+            if not blocked and changes.get(key, {}).get("status") == "reverted":
+                blocked = "verify_failed"   # 실패로 회수된 후보는 사람이 확인해야 다시 반영한다.
+            if (not blocked and not authoritative and current not in (None, "")
+                    and not (field == "company_name" and replaceable_name(current))):
+                blocked = "value_conflict"
+            if not blocked and not evidence(src, value, text):
+                blocked = "value_not_in_text"
+            if blocked:
+                conflict = {"field": field, "scope": scope, "current": current, "proposed": value,
+                            "reason": blocked, "status": "pending", "document_id": doc.document_id,
+                            "filename": doc.filename,
+                            "current_source": _autofill_current_source(db, c, src, current, doc.document_id)}
+                if scope == "facility":
+                    conflict["facility_id"] = obj.facility_id
+                elif scope == "facility_profile":
+                    conflict["facility_id"] = facility_id
+                if different_ref:
+                    conflict["reference"] = different_ref
+                conflicts.append(conflict)
+                return
+            changes[key] = {"field": field, "scope": scope, "before": current, "value": value,
+                            "present": field in obj if isinstance(obj, dict) else True, "status": "applied"}
+            if is_nib:
+                changes[key]["source"] = "ai_unconfirmed"
+            if scope in ("facility", "facility_profile"):
+                changes[key]["facility_id"] = facility_id or obj.facility_id
+            if isinstance(obj, dict):
+                obj[field] = value
+            elif isinstance(obj, models.CaseApplication):
+                case_changes[field] = value
+            else:
+                setattr(obj, field, value)
+            applied[key] = value
+
+        # 번호와 주소가 다른 공장이라면 일부 빈 필드도 섞지 않는다.
+        if not is_nib and not is_form and not reason:
+            if any(getattr(c, k) and _autofill_key(getattr(c, k)) != _autofill_key(v)
+                   for k, v in candidates.items()):
+                reason = "factory_conflict"
+        for k, v in candidates.items():
+            fill(c, k, v)
+        for k, v in profile.items():
+            fill(pe, k, v, scope="profile", source_field=dict(profile_keys)[k])
+        profile_updates = {k: pe[k] for k in profile if "profile." + k in applied}
+        if profile_updates:
+            case_changes["profile_ext"] = {**(c.profile_ext or {}), **profile_updates}
+        if case_changes:
+            try:
+                # Extraction has already been flushed. Roll back only the optional
+                # identity write, including its version/provenance, on ownership conflicts.
+                with db.begin_nested():
+                    write_case(db, c, base=base_case if base_case is not None else case_snapshot(c),
+                               changes=case_changes, source="owned_autofill")
+                    db.flush()
+            except HTTPException as exc:
+                detail = exc.detail if isinstance(exc.detail, dict) else {}
+                code = detail.get("code")
+                if exc.status_code != 409 or code not in ("NIB_ALREADY_USED", "IDENTITY_CHANGE_REQUIRES_RENEWAL"):
+                    raise
+                reason = "nib_conflict" if code == "NIB_ALREADY_USED" else "identity_conflict"
+                for key in applied:
+                    change = changes[key]
+                    conflicts.append({"field": change["field"], "scope": change["scope"],
+                        "current": change["before"], "proposed": change["value"], "reason": reason,
+                        "code": code, "status": "pending", "document_id": doc.document_id,
+                        "filename": doc.filename,
+                        **({"used_by": getattr(exc, "used_by", detail.get("used_by")),
+                            "used_case_id": getattr(exc, "used_case_id", None)}
+                           if code == "NIB_ALREADY_USED" else {})})
+                    if key in previous.get("changes", {}):
+                        changes[key] = dict(previous["changes"][key])
+                    else:
+                        changes.pop(key)
+                applied.clear()
+        if edition_on and is_nib and "company_name" in applied and org:
+            org = db.get(models.Org, c.org_id, populate_existing=True, with_for_update=True)
+            if replaceable_name(org.name):
+                # Keep rollback provenance with the case name, not a second identity candidate.
+                changes["company_name"]["pe_org_name_before"] = org.name
+                org.name = applied["company_name"]
+
+        # 신청 업체와 일치하는 공장만 조직 자산으로 등록한다. OEM 등은 사람이 선택한다.
+        if not is_nib and not is_form and reason in (None, "factory_conflict") and candidates and company_matches:
+            facilities = db.query(models.Facility).filter_by(org_id=c.org_id).all()
+            same_company = [v for v in facilities if _autofill_key(v.name) in {_autofill_key(n) for n in names}]
+            linked = [v for v in same_company if v.facility_id in (c.facility_ids or [])]
+            matched = [v for v in same_company if
+                       (v.reg_no and _autofill_key(v.reg_no) == _autofill_key(candidates.get("factory_reg_no"))) or
+                       (v.address and _autofill_key(v.address) == _autofill_key(candidates.get("factory_address")))]
+            choices = matched or linked or same_company
+            fac = choices[0] if len(choices) == 1 else None
+            supported = {k: v for k, v in candidates.items() if evidence(k, v, text)}
+            if not choices and supported and not reason:
+                fac = models.Facility(org_id=c.org_id, name=c.company_name)
+                db.add(fac)
+                db.flush()
+            if fac:
+                for key, src in (("reg_no", "factory_reg_no"), ("address", "factory_address"),
+                                 ("city", "factory_city"), ("country", "factory_country"), ("zip", "factory_zip")):
+                    value = candidates.get(src) or f.get(src)
+                    if value not in (None, ""):
+                        fill(fac, key, value, scope="facility", source_field=src)
+                phone = f.get("factory_phone") or f.get("phone")
+                if phone:
+                    fp = dict(fac.profile_ext or {})
+                    fill(fp, "phone", phone, scope="facility_profile", source_field="factory_phone", facility_id=fac.facility_id)
+                    fac.profile_ext = fp
+                if not reason and not any(x["scope"].startswith("facility") for x in conflicts):
+                    if fac.facility_id not in (c.facility_ids or []):
+                        changes["facility"] = {"scope": "facility_link", "field": "facility_ids",
+                                               "facility_id": fac.facility_id, "value": fac.facility_id,
+                                               "status": "applied"}
+                    c.facility_ids = list(dict.fromkeys(list(c.facility_ids or []) + [fac.facility_id]))
+                    applied["facility"] = fac.facility_id
+        confirmed = [x for x in previous.get("conflicts", []) if x.get("status") == "confirmed"]
+        f["_autofill"] = {**previous, "applied": {**(previous.get("applied") or {}), **applied},
+                          "changes": changes, "conflicts": confirmed + conflicts}
+        write_document_fields(db, doc, base_fields=document_snapshot(doc), new_fields=f, source="owned_autofill",
+                              decision_keys=("_autofill.applied", "_autofill.changes", "_autofill.conflicts"))
+        if reason:
+            applied["skipped"] = reason
+        if conflicts:
+            # Full provenance lives on the document; events/aggregate replies need
+            # only the public conflict projection.
+            applied["conflicts"] = _document_visible_fields(conflicts, "applicant")
+        return applied
 
 
 def _autofill_org_case_ids(db, org_id):
@@ -8054,150 +9226,317 @@ def _material_source_names(fields):
              if item["kind"] == "material_names"])
 
 
+def _link_product_photos(db, c):
+    """Link an unassigned photo only to one existing same-case name or confirmed alias."""
+    db.flush()
+    products = db.query(models.Product).filter_by(case_id=c.case_id).all()
+    aliases = (c.profile_ext or {}).get("product_aliases") or {}
+    keys = {}
+    for product in products:
+        for name in [product.name, *aliases.get(product.product_id, [])]:
+            key = intake._norm_key(name)
+            if key:
+                keys.setdefault(key, set()).add(product.product_id)
+    for photo in (db.query(models.DocumentAsset).filter_by(case_id=c.case_id, doc_type="product_photo",
+                  product_id=None).order_by(models.DocumentAsset.document_id).populate_existing().with_for_update()):
+        name = os.path.splitext(os.path.basename(photo.filename or ""))[0]
+        matches = keys.get(intake._norm_key(name), set())
+        if len(matches) == 1:
+            photo.product_id = next(iter(matches))
+
+
 @automatic(when=lambda arguments: bool(arguments.get("documents")))
 def _apply_agg_to_case(db, c, agg, documents=(), *, material_sources=None, base_case=None):
     """목록 집계만 직접 반영한다. 업체·공장은 원문 문서별 소유권 게이트를 통과해야 한다."""
-    applied = {"company_set": False, "nib_set": False, "products": 0, "materials": 0,
-               "profile": [], "pending": len(agg.get("pending") or [])}
-    if any(d.doc_type in intake._APPLICANT_DOCS for d in documents):
-        _lock_autofill_cases(db, c.case_id)
-    rejected_products = sm.rejected_product_autofill_names(db, c.case_id) if documents else set()
-    if (agg.get("products") or agg.get("product_aliases") or rejected_products or
-            any(x["kind"] == "product_names" for x in agg.get("pending", []))):
-        # 분석 대기 중 끝난 합치기·프로필 저장을 제품 판정 전에 읽는다.
-        # 제품 작업이 없는 원료 전용 업로드는 기존처럼 스크리닝 이후에 잠근다.
-        database.lock_cases(db, [c.case_id])
-        db.flush()  # 같은 트랜잭션의 수동 확인·문서 갱신을 refresh로 잃지 않는다.
-        c = _lock_case(db, c.case_id)
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """목록 집계만 직접 반영한다. 업체·공장은 원문 문서별 소유권 게이트를 통과해야 한다."""
+        applied = {"company_set": False, "nib_set": False, "products": 0, "materials": 0,
+                   "profile": [], "pending": len(agg.get("pending") or [])}
+        if any(d.doc_type in intake._APPLICANT_DOCS for d in documents):
+            _lock_autofill_cases(db, c.case_id)
         rejected_products = sm.rejected_product_autofill_names(db, c.case_id) if documents else set()
-    _assert_case_open(c)
-    if rejected_products:
-        # 별칭으로 승격된 집계 결과를 사후 필터하면 남은 이름도 쌍의 자격을 물려받는다.
-        # 원문 후보에서 거부 이름을 먼저 빼고 단독 제품의 등록 요건을 다시 판정한다.
-        product_agg = intake.aggregate_fields([{
-            "doc_type": doc.doc_type, "text_full": doc.text_full,
-            "fields": {k: v for k, v in (doc.fields or {}).items()
-                       if k in ("product_names", "product_name_ko", "product_name_en", "_sources", "_rule_omissions")}
-        } for doc in documents], rejected_product_names=rejected_products)
-        # HTTP 응답의 집계·대기 건수도 실제 저장에 사용한 후보와 일치시킨다.
-        agg.update(products=product_agg["products"], product_aliases=product_agg["product_aliases"],
-                   pending=[x for x in agg.get("pending", []) if x["kind"] != "product_names"] +
-                           [x for x in product_agg["pending"] if x["kind"] == "product_names"])
-        applied["pending"] = len(agg["pending"])
-    try:
-        _assert_scope_open(c, lock=False)
-    except HTTPException as exc:
-        if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
-            raise
+        if (agg.get("products") or agg.get("product_aliases") or rejected_products or
+                any(x["kind"] == "product_names" for x in agg.get("pending", []))):
+            # 분석 대기 중 끝난 합치기·프로필 저장을 제품 판정 전에 읽는다.
+            # 제품 작업이 없는 원료 전용 업로드는 기존처럼 스크리닝 이후에 잠근다.
+            database.lock_cases(db, [c.case_id])
+            db.flush()  # 같은 트랜잭션의 수동 확인·문서 갱신을 refresh로 잃지 않는다.
+            c = _lock_case(db, c.case_id)
+            rejected_products = sm.rejected_product_autofill_names(db, c.case_id) if documents else set()
+        _assert_case_open(c)
+        if rejected_products:
+            # 별칭으로 승격된 집계 결과를 사후 필터하면 남은 이름도 쌍의 자격을 물려받는다.
+            # 원문 후보에서 거부 이름을 먼저 빼고 단독 제품의 등록 요건을 다시 판정한다.
+            product_agg = intake.aggregate_fields([{
+                "doc_type": doc.doc_type, "text_full": doc.text_full,
+                "fields": {k: v for k, v in (doc.fields or {}).items()
+                           if k in ("product_names", "product_name_ko", "product_name_en", "_sources", "_rule_omissions")}
+            } for doc in documents], rejected_product_names=rejected_products)
+            # HTTP 응답의 집계·대기 건수도 실제 저장에 사용한 후보와 일치시킨다.
+            agg.update(products=product_agg["products"], product_aliases=product_agg["product_aliases"],
+                       pending=[x for x in agg.get("pending", []) if x["kind"] != "product_names"] +
+                               [x for x in product_agg["pending"] if x["kind"] == "product_names"])
+            applied["pending"] = len(agg["pending"])
+        try:
+            _assert_scope_open(c, lock=False)
+        except HTTPException as exc:
+            if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
+                raise
+            for doc in documents:
+                fields = dict(doc.fields or {})
+                # 동결 보류에는 목록만 필요하다. 잠금 안에서 주소 조회를 다시 하지 않는다.
+                list_fields = {k: v for k, v in fields.items() if k in (
+                    "product_names", "product_name_ko", "product_name_en", "material_names",
+                    "_sources", "_rule_omissions", "_material_pending")}
+                extracted = intake.aggregate_fields([{"doc_type": doc.doc_type, "fields": list_fields,
+                                                      "text_full": doc.text_full}],
+                                                     rejected_product_names=rejected_products)
+                deferred = list(fields.get("_scope_pending") or []) + list(extracted.get("pending") or [])
+                for bucket, kind in (("products", "product_names"), ("materials", "material_names")):
+                    deferred += [{"kind": kind, "value": value, "reason": "scope_frozen"}
+                                 for value in extracted.get(bucket, [])]
+                fields["_scope_pending"] = list({(x["kind"], x["value"]): x for x in deferred
+                    if x["kind"] != "product_names" or _norm_material(x["value"]) not in rejected_products}.values())
+                write_document_fields(db, doc, base_fields=document_snapshot(doc), new_fields=fields, source="defer_scope",
+                                      decision_keys=("_scope_pending",))
+            applied.update(scope_frozen=True, requires_scope_unlock=True,
+                           pending=sum(len((d.fields or {}).get("_scope_pending") or []) for d in documents))
+            return applied
+        if not documents and agg.get("nib") and c.nib and _autofill_key(agg["nib"], "nib") != _autofill_key(c.nib, "nib"):
+            applied["nib_conflict"] = True   # 구 집계 호출도 충돌은 알리되 원문 없이 값을 쓰지 않는다
         for doc in documents:
-            fields = dict(doc.fields or {})
-            # 동결 보류에는 목록만 필요하다. 잠금 안에서 주소 조회를 다시 하지 않는다.
-            list_fields = {k: v for k, v in fields.items() if k in (
-                "product_names", "product_name_ko", "product_name_en", "material_names",
-                "_sources", "_rule_omissions", "_material_pending")}
-            extracted = intake.aggregate_fields([{"doc_type": doc.doc_type, "fields": list_fields,
-                                                  "text_full": doc.text_full}],
-                                                 rejected_product_names=rejected_products)
-            deferred = list(fields.get("_scope_pending") or []) + list(extracted.get("pending") or [])
-            for bucket, kind in (("products", "product_names"), ("materials", "material_names")):
-                deferred += [{"kind": kind, "value": value, "reason": "scope_frozen"}
-                             for value in extracted.get(bucket, [])]
-            fields["_scope_pending"] = list({(x["kind"], x["value"]): x for x in deferred
-                if x["kind"] != "product_names" or _norm_material(x["value"]) not in rejected_products}.values())
-            write_document_fields(db, doc, base_fields=document_snapshot(doc), new_fields=fields, source="defer_scope",
-                                  decision_keys=("_scope_pending",))
-        applied.update(scope_frozen=True, requires_scope_unlock=True,
-                       pending=sum(len((d.fields or {}).get("_scope_pending") or []) for d in documents))
-        return applied
-    if not documents and agg.get("nib") and c.nib and _autofill_key(agg["nib"], "nib") != _autofill_key(c.nib, "nib"):
-        applied["nib_conflict"] = True   # 구 집계 호출도 충돌은 알리되 원문 없이 값을 쓰지 않는다
-    for doc in documents:
-        own = _apply_owned_autofill(db, c, doc, base_case=base_case)
-        applied["company_set"] |= "company_name" in own
-        applied["nib_set"] |= "nib" in own
-        applied["profile"] += [k for k in own if k not in ("company_name", "nib", "conflicts", "skipped", "facility")]
-        if own.get("conflicts"):
-            applied.setdefault("conflicts", []).extend(own["conflicts"])
-        if own.get("skipped") == "nib_conflict":
-            applied["nib_conflict"] = True
-        if own.get("facility"):
-            applied["facility"] = own["facility"]
-    if documents:
-        # 사람이 이름을 수정하거나 제외한 원래 추출값은 재처리로 되살리지 않는다.
-        handled = {"product_names": rejected_products,
-                   "material_names": sm.rejected_material_autofill_names(db, c.case_id)}
-        agg = {**agg, **{bucket: [n for n in agg.get(bucket, []) if _norm_material(n) not in handled[kind]]
-                       for bucket, kind in (("products", "product_names"), ("materials", "material_names"))}}
-    if agg.get("products"):
-        try:
-            _assert_scope_open(c)
-        except HTTPException as exc:
-            if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
-                raise
-            return _apply_agg_to_case(db, c, agg, documents=documents, material_sources=material_sources, base_case=base_case)
-    applied["products"], deferred = _autofill_products(db, c, agg, documents, rejected_products)
-    applied["pending"] += deferred
-    have_m = {_norm_material(m.name) for m in db.query(models.Material).filter_by(case_id=c.case_id)}
-    structural_materials = {_norm_material(name) for doc in documents
-                            if ((doc.fields or {}).get("_sources") or {}).get("material_names") == "structural"
-                            for name in intake._normalise_names((doc.fields or {}).get("material_names"))}
-    materials = []
-    for mn in agg.get("materials", []):
-        nk = _norm_material(mn)
-        if mn and nk and nk not in have_m:
+            own = _apply_owned_autofill(db, c, doc, base_case=base_case)
+            applied["company_set"] |= "company_name" in own
+            applied["nib_set"] |= "nib" in own
+            applied["profile"] += [k for k in own if k not in ("company_name", "nib", "conflicts", "skipped", "facility")]
+            if own.get("conflicts"):
+                applied.setdefault("conflicts", []).extend(own["conflicts"])
+            if own.get("skipped") == "nib_conflict":
+                applied["nib_conflict"] = True
+            if own.get("facility"):
+                applied["facility"] = own["facility"]
+        if documents:
+            # 사람이 이름을 수정하거나 제외한 원래 추출값은 재처리로 되살리지 않는다.
+            handled = {"product_names": rejected_products,
+                       "material_names": sm.rejected_material_autofill_names(db, c.case_id)}
+            agg = {**agg, **{bucket: [n for n in agg.get(bucket, []) if _norm_material(n) not in handled[kind]]
+                           for bucket, kind in (("products", "product_names"), ("materials", "material_names"))}}
+        if agg.get("products"):
             try:
-                enum = screening.extract_e_number(mn)
-                sc = screening.screen_merged(mn, enum, None, None, False, True, "")
-                # 집계 후 스크리너가 실패해도 문서 후보를 잃거나 임의 등록하지 않는다.
-                if not intake._material_screening_valid(sc):
-                    raise ValueError("Invalid material screening response")
-                # 구조 파서는 정상 위험 판정도 저장해 기존 심의 차단을 유지한다.
-                if documents and nk not in structural_materials and not intake._material_screening_safe(sc):
-                    raise ValueError("AI material screening requires review")
-                sc_result, sc_status, sc_severity = (sc[key] for key in ("result", "status", "severity"))
-            except Exception:
-                if not documents:
+                _assert_scope_open(c)
+            except HTTPException as exc:
+                if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
                     raise
-                log.warning("Material registration screening unavailable; candidate kept pending", exc_info=True)
-                applied["pending"] += 1
-                agg.setdefault("pending", []).append({"kind": "material_names", "value": mn,
-                                                      "source": "llm", "reason": "screening_review"})
-                continue
-            materials.append(models.Material(case_id=c.case_id, name=mn, e_number=enum, screen_result=sc_result,
-                                   screen_status=sc_status, screen_severity=sc_severity,
-                                   matched_uid=sc.get("matched_uid"), v1_risk=sc.get("v1_risk"),
-                                   cert=sc.get("v1_cert")))
-            have_m.add(nk)
-    # 스크리닝을 모두 끝낸 뒤 짧게 쓰기 트랜잭션을 잡는다(SQLite 동시 업로드 대기 제한).
-    created_material_ids = []
-    for material in materials:
+                return _apply_agg_to_case(db, c, agg, documents=documents, material_sources=material_sources, base_case=base_case)
+        applied["products"], deferred = _autofill_products(db, c, agg, documents, rejected_products)
+        applied["pending"] += deferred
+        have_m = {_norm_material(m.name) for m in db.query(models.Material).filter_by(case_id=c.case_id)}
+        structural_materials = {_norm_material(name) for doc in documents
+                                if ((doc.fields or {}).get("_sources") or {}).get("material_names") == "structural"
+                                for name in intake._normalise_names((doc.fields or {}).get("material_names"))}
+        materials = []
+        for mn in agg.get("materials", []):
+            nk = _norm_material(mn)
+            if mn and nk and nk not in have_m:
+                try:
+                    enum = screening.extract_e_number(mn)
+                    sc = screening.screen_merged(mn, enum, None, None, False, True, "")
+                    # 집계 후 스크리너가 실패해도 문서 후보를 잃거나 임의 등록하지 않는다.
+                    if not intake._material_screening_valid(sc):
+                        raise ValueError("Invalid material screening response")
+                    # 구조 파서는 정상 위험 판정도 저장해 기존 심의 차단을 유지한다.
+                    if documents and nk not in structural_materials and not intake._material_screening_safe(sc):
+                        raise ValueError("AI material screening requires review")
+                    sc_result, sc_status, sc_severity = (sc[key] for key in ("result", "status", "severity"))
+                except Exception:
+                    if not documents:
+                        raise
+                    log.warning("Material registration screening unavailable; candidate kept pending", exc_info=True)
+                    applied["pending"] += 1
+                    agg.setdefault("pending", []).append({"kind": "material_names", "value": mn,
+                                                          "source": "llm", "reason": "screening_review"})
+                    continue
+                materials.append(models.Material(case_id=c.case_id, name=mn, e_number=enum, screen_result=sc_result,
+                                       screen_status=sc_status, screen_severity=sc_severity,
+                                       matched_uid=sc.get("matched_uid"), v1_risk=sc.get("v1_risk"),
+                                       cert=sc.get("v1_cert")))
+                have_m.add(nk)
+        # 스크리닝을 모두 끝낸 뒤 짧게 쓰기 트랜잭션을 잡는다(SQLite 동시 업로드 대기 제한).
+        created_material_ids = []
+        for material in materials:
+            try:
+                saved_material, created = _upsert_material(db, material)
+            except HTTPException as exc:
+                if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
+                    raise
+                return _apply_agg_to_case(db, c, agg, documents=documents, material_sources=material_sources, base_case=base_case)
+            applied["materials"] += int(created)
+            if created:
+                created_material_ids.append(saved_material.material_id)
+        if created_material_ids:
+            if material_sources is None:
+                material_sources = {}
+                # 한 문서만 재분석해도 다른 저장 문서의 불명·보류 출처를 잃지 않는다.
+                # 개별 업로드는 스크리닝까지 저장을 미룬 문서도 여기서 케이스 검사에 포함한다.
+                db.add_all(documents)
+                db.flush()  # autoflush=False 세션에서도 이번 재분석 필드·원문을 먼저 반영한다.
+                source_docs = db.query(models.DocumentAsset.fields, models.DocumentAsset.text_full).filter_by(
+                    case_id=c.case_id) if documents else ()
+                for fields, text in source_docs:
+                    fields = fields or {}
+                    source_products = intake._source_product_names(fields, text)
+                    for name in _material_source_names(fields):
+                        key = _norm_material(name)
+                        material_sources.setdefault(key, []).append(source_products)
+            applied["links"] = _auto_link_pm(db, c.case_id, single_product=True,
+                material_ids=created_material_ids, material_sources=material_sources)
+        return applied
+    else:
+        """목록 집계만 직접 반영한다. 업체·공장은 원문 문서별 소유권 게이트를 통과해야 한다."""
+        applied = {"company_set": False, "nib_set": False, "products": 0, "materials": 0,
+                   "profile": [], "pending": len(agg.get("pending") or [])}
+        if any(d.doc_type in intake._APPLICANT_DOCS for d in documents):
+            _lock_autofill_cases(db, c.case_id)
+        rejected_products = sm.rejected_product_autofill_names(db, c.case_id) if documents else set()
+        if (agg.get("products") or agg.get("product_aliases") or rejected_products or
+                any(d.doc_type == "product_photo" for d in documents) or
+                any(x["kind"] == "product_names" for x in agg.get("pending", []))):
+            # 분석 대기 중 끝난 합치기·프로필 저장을 제품 판정 전에 읽는다.
+            # 제품 작업이 없는 원료 전용 업로드는 기존처럼 스크리닝 이후에 잠근다.
+            database.lock_cases(db, [c.case_id])
+            db.flush()  # 같은 트랜잭션의 수동 확인·문서 갱신을 refresh로 잃지 않는다.
+            c = _lock_case(db, c.case_id)
+            rejected_products = sm.rejected_product_autofill_names(db, c.case_id) if documents else set()
+        _assert_case_open(c)
+        if rejected_products:
+            # 별칭으로 승격된 집계 결과를 사후 필터하면 남은 이름도 쌍의 자격을 물려받는다.
+            # 원문 후보에서 거부 이름을 먼저 빼고 단독 제품의 등록 요건을 다시 판정한다.
+            product_agg = intake.aggregate_fields([{
+                "doc_type": doc.doc_type, "text_full": doc.text_full,
+                "fields": {k: v for k, v in (doc.fields or {}).items()
+                           if k in ("product_names", "product_name_ko", "product_name_en", "_sources", "_rule_omissions")}
+            } for doc in documents], rejected_product_names=rejected_products)
+            # HTTP 응답의 집계·대기 건수도 실제 저장에 사용한 후보와 일치시킨다.
+            agg.update(products=product_agg["products"], product_aliases=product_agg["product_aliases"],
+                       pending=[x for x in agg.get("pending", []) if x["kind"] != "product_names"] +
+                               [x for x in product_agg["pending"] if x["kind"] == "product_names"])
+            applied["pending"] = len(agg["pending"])
         try:
-            saved_material, created = _upsert_material(db, material)
+            _assert_scope_open(c, lock=False)
         except HTTPException as exc:
             if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
                 raise
-            return _apply_agg_to_case(db, c, agg, documents=documents, material_sources=material_sources, base_case=base_case)
-        applied["materials"] += int(created)
-        if created:
-            created_material_ids.append(saved_material.material_id)
-    if created_material_ids:
-        if material_sources is None:
-            material_sources = {}
-            # 한 문서만 재분석해도 다른 저장 문서의 불명·보류 출처를 잃지 않는다.
-            # 개별 업로드는 스크리닝까지 저장을 미룬 문서도 여기서 케이스 검사에 포함한다.
-            db.add_all(documents)
-            db.flush()  # autoflush=False 세션에서도 이번 재분석 필드·원문을 먼저 반영한다.
-            source_docs = db.query(models.DocumentAsset.fields, models.DocumentAsset.text_full).filter_by(
-                case_id=c.case_id) if documents else ()
-            for fields, text in source_docs:
-                fields = fields or {}
-                source_products = intake._source_product_names(fields, text)
-                for name in _material_source_names(fields):
-                    key = _norm_material(name)
-                    material_sources.setdefault(key, []).append(source_products)
-        applied["links"] = _auto_link_pm(db, c.case_id, single_product=True,
-            material_ids=created_material_ids, material_sources=material_sources)
-    return applied
+            for doc in documents:
+                fields = dict(doc.fields or {})
+                # 동결 보류에는 목록만 필요하다. 잠금 안에서 주소 조회를 다시 하지 않는다.
+                list_fields = {k: v for k, v in fields.items() if k in (
+                    "product_names", "product_name_ko", "product_name_en", "material_names",
+                    "_sources", "_rule_omissions", "_material_pending")}
+                extracted = intake.aggregate_fields([{"doc_type": doc.doc_type, "fields": list_fields,
+                                                      "text_full": doc.text_full}],
+                                                     rejected_product_names=rejected_products)
+                deferred = list(fields.get("_scope_pending") or []) + list(extracted.get("pending") or [])
+                for bucket, kind in (("products", "product_names"), ("materials", "material_names")):
+                    deferred += [{"kind": kind, "value": value, "reason": "scope_frozen"}
+                                 for value in extracted.get(bucket, [])]
+                fields["_scope_pending"] = list({(x["kind"], x["value"]): x for x in deferred
+                    if x["kind"] != "product_names" or _norm_material(x["value"]) not in rejected_products}.values())
+                write_document_fields(db, doc, base_fields=document_snapshot(doc), new_fields=fields, source="defer_scope",
+                                      decision_keys=("_scope_pending",))
+            applied.update(scope_frozen=True, requires_scope_unlock=True,
+                           pending=sum(len((d.fields or {}).get("_scope_pending") or []) for d in documents))
+            return applied
+        if not documents and agg.get("nib") and c.nib and _autofill_key(agg["nib"], "nib") != _autofill_key(c.nib, "nib"):
+            applied["nib_conflict"] = True   # 구 집계 호출도 충돌은 알리되 원문 없이 값을 쓰지 않는다
+        for doc in documents:
+            own = _apply_owned_autofill(db, c, doc, base_case=base_case)
+            applied["company_set"] |= "company_name" in own
+            applied["nib_set"] |= "nib" in own
+            applied["profile"] += [k for k in own if k not in ("company_name", "nib", "conflicts", "skipped", "facility")]
+            if own.get("conflicts"):
+                applied.setdefault("conflicts", []).extend(own["conflicts"])
+            if own.get("skipped") == "nib_conflict":
+                applied["nib_conflict"] = True
+            if own.get("facility"):
+                applied["facility"] = own["facility"]
+        if documents:
+            # 사람이 이름을 수정하거나 제외한 원래 추출값은 재처리로 되살리지 않는다.
+            handled = {"product_names": rejected_products,
+                       "material_names": sm.rejected_material_autofill_names(db, c.case_id)}
+            agg = {**agg, **{bucket: [n for n in agg.get(bucket, []) if _norm_material(n) not in handled[kind]]
+                           for bucket, kind in (("products", "product_names"), ("materials", "material_names"))}}
+        if agg.get("products"):
+            try:
+                _assert_scope_open(c)
+            except HTTPException as exc:
+                if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
+                    raise
+                return _apply_agg_to_case(db, c, agg, documents=documents, material_sources=material_sources, base_case=base_case)
+        applied["products"], deferred = _autofill_products(db, c, agg, documents, rejected_products)
+        if agg.get("products") or any(d.doc_type == "product_photo" for d in documents):
+            _link_product_photos(db, c)
+        applied["pending"] += deferred
+        have_m = {_norm_material(m.name) for m in db.query(models.Material).filter_by(case_id=c.case_id)}
+        structural_materials = {_norm_material(name) for doc in documents
+                                if ((doc.fields or {}).get("_sources") or {}).get("material_names") == "structural"
+                                for name in intake._normalise_names((doc.fields or {}).get("material_names"))}
+        materials = []
+        for mn in agg.get("materials", []):
+            nk = _norm_material(mn)
+            if mn and nk and nk not in have_m:
+                try:
+                    enum = screening.extract_e_number(mn)
+                    sc = screening.screen_merged(mn, enum, None, None, False, True, "")
+                    # 집계 후 스크리너가 실패해도 문서 후보를 잃거나 임의 등록하지 않는다.
+                    if not intake._material_screening_valid(sc):
+                        raise ValueError("Invalid material screening response")
+                    # 구조 파서는 정상 위험 판정도 저장해 기존 심의 차단을 유지한다.
+                    if documents and nk not in structural_materials and not intake._material_screening_safe(sc):
+                        raise ValueError("AI material screening requires review")
+                    sc_result, sc_status, sc_severity = (sc[key] for key in ("result", "status", "severity"))
+                except Exception:
+                    if not documents:
+                        raise
+                    log.warning("Material registration screening unavailable; candidate kept pending", exc_info=True)
+                    applied["pending"] += 1
+                    agg.setdefault("pending", []).append({"kind": "material_names", "value": mn,
+                                                          "source": "llm", "reason": "screening_review"})
+                    continue
+                materials.append(models.Material(case_id=c.case_id, name=mn, e_number=enum, screen_result=sc_result,
+                                       screen_status=sc_status, screen_severity=sc_severity,
+                                       matched_uid=sc.get("matched_uid"), v1_risk=sc.get("v1_risk"),
+                                       cert=sc.get("v1_cert")))
+                have_m.add(nk)
+        # 스크리닝을 모두 끝낸 뒤 짧게 쓰기 트랜잭션을 잡는다(SQLite 동시 업로드 대기 제한).
+        created_material_ids = []
+        for material in materials:
+            try:
+                saved_material, created = _upsert_material(db, material)
+            except HTTPException as exc:
+                if exc.detail.get("code") != "SCOPE_FROZEN" or not documents:
+                    raise
+                return _apply_agg_to_case(db, c, agg, documents=documents, material_sources=material_sources, base_case=base_case)
+            applied["materials"] += int(created)
+            if created:
+                created_material_ids.append(saved_material.material_id)
+        if created_material_ids:
+            if material_sources is None:
+                material_sources = {}
+                # 한 문서만 재분석해도 다른 저장 문서의 불명·보류 출처를 잃지 않는다.
+                # 개별 업로드는 스크리닝까지 저장을 미룬 문서도 여기서 케이스 검사에 포함한다.
+                db.add_all(documents)
+                db.flush()  # autoflush=False 세션에서도 이번 재분석 필드·원문을 먼저 반영한다.
+                source_docs = db.query(models.DocumentAsset.fields, models.DocumentAsset.text_full).filter_by(
+                    case_id=c.case_id) if documents else ()
+                for fields, text in source_docs:
+                    fields = fields or {}
+                    source_products = intake._source_product_names(fields, text)
+                    for name in _material_source_names(fields):
+                        key = _norm_material(name)
+                        material_sources.setdefault(key, []).append(source_products)
+            applied["links"] = _auto_link_pm(db, c.case_id, single_product=True,
+                material_ids=created_material_ids, material_sources=material_sources)
+        return applied
 
 
 # ── 업로드 후 자동 파싱 큐 ──────────────────────────────────────────────
@@ -8216,52 +9555,121 @@ _autoparse_lock = threading.Lock()
 def _autoparse_worker():
     while True:
         item = _autoparse_q.get()
-        doc_id, keep_dt = item if isinstance(item, tuple) else (item, False)
+        edition = os.environ.get("GLHAC_EDITION") == "preassess"
+        doc_id, keep_dt = item[:2] if isinstance(item, tuple) else (item, False)
+        actor = item[2] if isinstance(item, tuple) and len(item) > 2 else {}
         _autoparse_state["running"] = doc_id
         db = SessionLocal()
+        case_id = None
         try:
             d = db.get(models.DocumentAsset, doc_id)
             if d is not None and d.content_b64:
+                case_id = d.case_id
                 c = db.get(models.CaseApplication, d.case_id)
                 if c is not None:
-                    _reprocess_doc(db, d, c, keep_doc_type=keep_dt)
+                    if edition:
+                        _reprocess_doc(db, d, c, keep_doc_type=keep_dt, **actor)
+                    else:
+                        _reprocess_doc(db, d, c, keep_doc_type=keep_dt)
                     _autoparse_state["done"] += 1
         except Exception as e:  # noqa: BLE001
             # 자동 파싱이 실패해도 업로드는 유효하다 — 사람이 재처리를 누르면 된다.
             _autoparse_state["failed"] += 1
             log.warning("자동 파싱 실패 %s: %s", doc_id, e)
+            if edition:
+                db.rollback()
+                try:
+                    _autoparse_mark_failed(db, doc_id, case_id)
+                except Exception:
+                    db.rollback()
+                    log.exception("자동 파싱 실패 표시 저장 실패 %s", doc_id)
         finally:
             db.close()
             _autoparse_state["running"] = None
             with _autoparse_lock:
                 _autoparse_inflight.discard(doc_id)   # 성공·실패 모두 투입 목록에서 뺀다
+            if edition and case_id:
+                from .routers.preassess_edition import resume_requested_submissions
+                resume_requested_submissions(case_id)
             _autoparse_q.task_done()
 
 
-def autoparse_enqueue(document_id, keep_doc_type=False):
+def _autoparse_mark_failed(db, document_id, case_id):
+    """The worker has no retry loop; persist its exhausted exception as a terminal result."""
+    if not case_id:
+        return
+    c = _lock_case(db, case_id)
+    if c is None or sm.is_terminal(c.status):
+        return
+    d = db.get(models.DocumentAsset, document_id, populate_existing=True, with_for_update=True)
+    # A concurrent/manual successful parse, or a post-commit notification error,
+    # must not be overwritten by this worker's failure.
+    if d is None or d.confidence is not None:
+        return
+    write_document_fields(db, d, base_fields=document_snapshot(d),
+                          new_fields={**(d.fields or {}), "_parse_error": "AUTOPARSE_FAILED"},
+                          source="autoparse_failed")
+    d.confidence = 0.0
+    db.commit()
+
+
+def autoparse_enqueue(document_id, keep_doc_type=False, *, actor_role=None, actor_id=None):
     """업로드 직후 호출 — 큐가 없으면(비활성) 조용히 넘어간다.
 
     put_nowait: 큐가 가득 차도 업로드 요청을 붙잡지 않는다. 못 넣은 문서는 confidence 를 NULL 로
     두어(reprocess-pending 대상) 사람이 나중에 다시 돌릴 수 있게 하고 로그를 남긴다.
     이미 큐에 있거나 처리 중인 문서는 다시 넣지 않는다(False)."""
-    import queue
-    if not _AUTOPARSE or _autoparse_q is None:
-        return False
-    with _autoparse_lock:
-        if document_id in _autoparse_inflight:
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """업로드 직후 호출 — 큐가 없으면(비활성) 조용히 넘어간다.
+
+        put_nowait: 큐가 가득 차도 업로드 요청을 붙잡지 않는다. 못 넣은 문서는 confidence 를 NULL 로
+        두어(reprocess-pending 대상) 사람이 나중에 다시 돌릴 수 있게 하고 로그를 남긴다.
+        이미 큐에 있거나 처리 중인 문서는 다시 넣지 않는다(False)."""
+        import queue
+        if not _AUTOPARSE or _autoparse_q is None:
             return False
-        _autoparse_inflight.add(document_id)
-    try:
-        _autoparse_q.put_nowait((document_id, keep_doc_type))
-    except queue.Full:
         with _autoparse_lock:
-            _autoparse_inflight.discard(document_id)
-        _autoparse_state["dropped"] += 1
-        log.warning("자동 파싱 큐 가득 참 — 문서 %s 를 대기 상태로 둠(reprocess-pending 으로 재투입)", document_id)
-        _autoparse_mark_pending(document_id)
-        return False
-    _autoparse_state["queued"] += 1
-    return True
+            if document_id in _autoparse_inflight:
+                return False
+            _autoparse_inflight.add(document_id)
+        try:
+            _autoparse_q.put_nowait((document_id, keep_doc_type))
+        except queue.Full:
+            with _autoparse_lock:
+                _autoparse_inflight.discard(document_id)
+            _autoparse_state["dropped"] += 1
+            log.warning("자동 파싱 큐 가득 참 — 문서 %s 를 대기 상태로 둠(reprocess-pending 으로 재투입)", document_id)
+            _autoparse_mark_pending(document_id)
+            return False
+        _autoparse_state["queued"] += 1
+        return True
+    else:
+        """업로드 직후 호출 — 큐가 없으면(비활성) 조용히 넘어간다.
+
+        put_nowait: 큐가 가득 차도 업로드 요청을 붙잡지 않는다. 못 넣은 문서는 confidence 를 NULL 로
+        두어(reprocess-pending 대상) 사람이 나중에 다시 돌릴 수 있게 하고 로그를 남긴다.
+        이미 큐에 있거나 처리 중인 문서는 다시 넣지 않는다(False)."""
+        import queue
+        if not _AUTOPARSE or _autoparse_q is None:
+            return False
+        with _autoparse_lock:
+            if document_id in _autoparse_inflight:
+                return False
+            _autoparse_inflight.add(document_id)
+        try:
+            item = (document_id, keep_doc_type)
+            if actor_role:
+                item += ({"actor_role": actor_role, "actor_id": actor_id},)
+            _autoparse_q.put_nowait(item)
+        except queue.Full:
+            with _autoparse_lock:
+                _autoparse_inflight.discard(document_id)
+            _autoparse_state["dropped"] += 1
+            log.warning("자동 파싱 큐 가득 참 — 문서 %s 를 대기 상태로 둠(reprocess-pending 으로 재투입)", document_id)
+            _autoparse_mark_pending(document_id)
+            return False
+        _autoparse_state["queued"] += 1
+        return True
 
 
 def _autoparse_mark_pending(document_id):
@@ -8289,6 +9697,35 @@ def _autoparse_start():
     threading.Thread(target=_autoparse_worker, daemon=True).start()
 
 
+def _autoparse_recover_pending():
+    """재시작으로 사라진 메모리 큐를 DB의 미분석 원본으로 복구한다(한 번에 최대 500건)."""
+    if not _AUTOPARSE or _autoparse_q is None:
+        return 0
+    from .routers.preassess_edition import attachment_status
+    pending = []
+    with SessionLocal() as db:
+        candidates = (
+            db.query(models.DocumentAsset.document_id, models.DocumentAsset.doc_type,
+                     models.DocumentAsset.filename, models.DocumentAsset.fields)
+            .join(models.CaseApplication, models.CaseApplication.case_id == models.DocumentAsset.case_id)
+            .filter(~models.CaseApplication.status.in_(sm.TERMINAL_STATES),
+                    models.DocumentAsset.confidence.is_(None),
+                    models.DocumentAsset.content_b64.isnot(None), models.DocumentAsset.content_b64 != "")
+            .order_by(models.DocumentAsset.created_at, models.DocumentAsset.document_id).yield_per(100))
+        for doc in candidates:
+            fields = doc.fields or {}
+            if attachment_status(doc.filename) or any(fields.get(k) for k in ("_ocr_error", "_empty", "_llm_error", "_parse_error")):
+                continue
+            pending.append((doc.document_id, doc.doc_type))
+            if len(pending) == 500:
+                break
+    # 미분류 업로드는 다시 분류하고, 이미 지정된 문서 유형은 보존한다.
+    queued = sum(1 for doc_id, doc_type in pending
+                 if autoparse_enqueue(doc_id, keep_doc_type=doc_type not in (None, "other")))
+    log.info("자동 파싱 기동 복구: 대상 %d건, 투입 %d건 (최대 500건)", len(pending), queued)
+    return queued
+
+
 @app.get("/system/autoparse")
 def autoparse_status(user=Depends(auth.get_current_user)):
     """자동 파싱 큐 상태 — 서류를 올렸는데 값이 안 채워질 때 여기부터 본다."""
@@ -8308,74 +9745,147 @@ _verify_lock = threading.Lock()
 
 def _verify_doc(db, d, c):
     """비동기 판정을 저장하고 실패한 문서의 미확인 자동 반영만 되돌린다."""
-    from .routers import preassess_edition as edition
-    if edition.enabled() and edition.attachment_status(d.filename):
-        return  # ZIP intake already stored these attachments; no later text verification writes.
-    doc_id, doc_type, filename = d.document_id, d.doc_type, d.filename
-    case_id = c.case_id
-    text, fields, company = d.text_full or "", deepcopy(d.fields or {}), c.company_name
-    base_fields = document_snapshot(d)
-    inputs = verification_inputs(doc_type, filename, text, fields, company)
-    # 읽기 트랜잭션을 끝내고 모델을 기다린다. 300자 발췌는 전문 대신 쓸 수 없다.
-    db.rollback()
-    try:
-        res = intake.normalise_verification(
-            intake.verify_extraction(doc_type, filename, text, fields, company), internal=True)
-    except Exception:  # 응답 정규화 예외도 로그에만 남기지 않는다.
-        log.exception("문서 검증 응답 처리 실패 %s", doc_id)
-        res = intake.normalise_verification(None)
-    # LLM 대기 중 사람의 저장·확인이 끝났을 수 있다. 최신 값과 출처를 다시 읽는다.
-    _lock_autofill_cases(db, case_id)
-    c = _lock_case(db, case_id)
-    if c is None or sm.is_terminal(c.status):
-        # 검증 결과/자동 반영 이력도 종결 기록이다. LLM 대기 중 종결되면 모두 보존.
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """비동기 판정을 저장하고 실패한 문서의 미확인 자동 반영만 되돌린다."""
+        from .routers import preassess_edition as edition
+        if edition.enabled() and edition.attachment_status(d.filename):
+            return  # ZIP intake already stored these attachments; no later text verification writes.
+        doc_id, doc_type, filename = d.document_id, d.doc_type, d.filename
+        case_id = c.case_id
+        text, fields, company = d.text_full or "", deepcopy(d.fields or {}), c.company_name
+        base_fields = document_snapshot(d)
+        inputs = verification_inputs(doc_type, filename, text, fields, company)
+        # 읽기 트랜잭션을 끝내고 모델을 기다린다. 300자 발췌는 전문 대신 쓸 수 없다.
         db.rollback()
-        return
-    _guard_case_mutation(db, case_id)
-    d = db.get(models.DocumentAsset, doc_id, populate_existing=True, with_for_update=True)
-    if d is None:
+        try:
+            res = intake.normalise_verification(
+                intake.verify_extraction(doc_type, filename, text, fields, company), internal=True)
+        except Exception:  # 응답 정규화 예외도 로그에만 남기지 않는다.
+            log.exception("문서 검증 응답 처리 실패 %s", doc_id)
+            res = intake.normalise_verification(None)
+        # LLM 대기 중 사람의 저장·확인이 끝났을 수 있다. 최신 값과 출처를 다시 읽는다.
+        _lock_autofill_cases(db, case_id)
+        c = _lock_case(db, case_id)
+        if c is None or sm.is_terminal(c.status):
+            # 검증 결과/자동 반영 이력도 종결 기록이다. LLM 대기 중 종결되면 모두 보존.
+            db.rollback()
+            return
+        _guard_case_mutation(db, case_id)
+        d = db.get(models.DocumentAsset, doc_id, populate_existing=True, with_for_update=True)
+        if d is None:
+            db.rollback()
+            return
+        fl = dict(d.fields or {})
+        if verification_inputs(d.doc_type, d.filename, d.text_full, fl, c.company_name) != inputs:
+            # 새 추출본의 검증으로 이전 입력의 판정을 저장하지 않는다. 진단도 함께 폐기.
+            db.rollback()
+            return
+        # 실제 상호 불일치는 보존하되, 법인 형태 차이로 생긴 이전 오경고는 제거한다.
+        previous = intake.normalise_verification(fl.get("_verify"), internal=True)
+        current_name = _autofill_company_key(fl.get("company_name"))
+        same_company = bool(current_name and current_name == _autofill_company_key(c.company_name))
+        name_issues = [issue for issue in previous["field_issues"]
+                       if isinstance(issue, dict) and issue.get("code") == "company_name_mismatch" and not same_company]
+        if name_issues:
+            issues = list(res.get("field_issues") or [])
+            issues.extend(issue for issue in name_issues if issue not in issues)
+            res = {**res, "field_issues": issues,
+                   "verdict": "warn" if res.get("verdict") in ("ok", "unknown") else res.get("verdict")}
+        fl["_verify"] = {**res, "at": datetime.utcnow().isoformat(timespec="seconds")}
+        if res.get("_ai_budget"):
+            fl["_ai_budget"] = res["_ai_budget"]
+        intake._clear_truncation(fl, "verify_input")
+        for marker in res.get("_truncations", [res.get("_truncated")]):
+            if isinstance(marker, dict) and marker.get("kind") == "verify_input":
+                intake._record_truncation(fl, **marker)
+        fl = write_document_fields(db, d, base_fields=base_fields, new_fields=fl, source="verify",
+                                   decision_keys=("_verify",))
+        unchanged = (d.doc_type == doc_type and (d.text_full or "") == text and
+                     {k: v for k, v in fl.items() if not k.startswith("_")} ==
+                     {k: v for k, v in fields.items() if not k.startswith("_")})
+        if c is not None and unchanged and (fl.get("_verify") or {}).get("verdict") == "fail":
+            _revert_failed_autofill(db, c, d)
+        db.commit()
+    else:
+        """비동기 판정을 저장하고 실패한 문서의 미확인 자동 반영만 되돌린다."""
+        from .routers import preassess_edition as edition
+        if d.doc_type == "product_photo":
+            return  # A photograph has no textual extraction to verify.
+        if edition.enabled() and edition.attachment_status(d.filename):
+            return  # ZIP intake already stored these attachments; no later text verification writes.
+        doc_id, doc_type, filename = d.document_id, d.doc_type, d.filename
+        case_id = c.case_id
+        text, fields, company = d.text_full or "", deepcopy(d.fields or {}), c.company_name
+        base_fields = document_snapshot(d)
+        inputs = verification_inputs(doc_type, filename, text, fields, company)
+        # 읽기 트랜잭션을 끝내고 모델을 기다린다. 300자 발췌는 전문 대신 쓸 수 없다.
         db.rollback()
-        return
-    fl = dict(d.fields or {})
-    if verification_inputs(d.doc_type, d.filename, d.text_full, fl, c.company_name) != inputs:
-        # 새 추출본의 검증으로 이전 입력의 판정을 저장하지 않는다. 진단도 함께 폐기.
-        db.rollback()
-        return
-    # 실제 상호 불일치는 보존하되, 법인 형태 차이로 생긴 이전 오경고는 제거한다.
-    previous = intake.normalise_verification(fl.get("_verify"), internal=True)
-    current_name = _autofill_company_key(fl.get("company_name"))
-    same_company = bool(current_name and current_name == _autofill_company_key(c.company_name))
-    name_issues = [issue for issue in previous["field_issues"]
-                   if isinstance(issue, dict) and issue.get("code") == "company_name_mismatch" and not same_company]
-    if name_issues:
-        issues = list(res.get("field_issues") or [])
-        issues.extend(issue for issue in name_issues if issue not in issues)
-        res = {**res, "field_issues": issues,
-               "verdict": "warn" if res.get("verdict") in ("ok", "unknown") else res.get("verdict")}
-    fl["_verify"] = {**res, "at": datetime.utcnow().isoformat(timespec="seconds")}
-    if res.get("_ai_budget"):
-        fl["_ai_budget"] = res["_ai_budget"]
-    intake._clear_truncation(fl, "verify_input")
-    for marker in res.get("_truncations", [res.get("_truncated")]):
-        if isinstance(marker, dict) and marker.get("kind") == "verify_input":
-            intake._record_truncation(fl, **marker)
-    fl = write_document_fields(db, d, base_fields=base_fields, new_fields=fl, source="verify",
-                               decision_keys=("_verify",))
-    unchanged = (d.doc_type == doc_type and (d.text_full or "") == text and
-                 {k: v for k, v in fl.items() if not k.startswith("_")} ==
-                 {k: v for k, v in fields.items() if not k.startswith("_")})
-    if c is not None and unchanged and (fl.get("_verify") or {}).get("verdict") == "fail":
-        _revert_failed_autofill(db, c, d)
-    db.commit()
+        try:
+            res = intake.normalise_verification(
+                intake.verify_extraction(doc_type, filename, text, fields, company), internal=True)
+        except Exception:  # 응답 정규화 예외도 로그에만 남기지 않는다.
+            log.exception("문서 검증 응답 처리 실패 %s", doc_id)
+            res = intake.normalise_verification(None)
+        # LLM 대기 중 사람의 저장·확인이 끝났을 수 있다. 최신 값과 출처를 다시 읽는다.
+        _lock_autofill_cases(db, case_id)
+        c = _lock_case(db, case_id)
+        if c is None or sm.is_terminal(c.status) or edition._latest(db, case_id, "pe.finalized"):
+            # 검증 결과/자동 반영 이력도 종결 기록이다. LLM 대기 중 종결되면 모두 보존.
+            db.rollback()
+            return
+        _guard_case_mutation(db, case_id)
+        d = db.get(models.DocumentAsset, doc_id, populate_existing=True, with_for_update=True)
+        if d is None:
+            db.rollback()
+            return
+        fl = dict(d.fields or {})
+        if verification_inputs(d.doc_type, d.filename, d.text_full, fl, c.company_name) != inputs:
+            # 새 추출본의 검증으로 이전 입력의 판정을 저장하지 않는다. 진단도 함께 폐기.
+            db.rollback()
+            return
+        # 실제 상호 불일치는 보존하되, 법인 형태 차이로 생긴 이전 오경고는 제거한다.
+        previous = intake.normalise_verification(fl.get("_verify"), internal=True)
+        current_name = _autofill_company_key(fl.get("company_name"))
+        same_company = bool(current_name and current_name == _autofill_company_key(c.company_name)) or (
+            edition.enabled() and edition.company_name_pending(c.company_name))
+        name_issues = [issue for issue in previous["field_issues"]
+                       if isinstance(issue, dict) and issue.get("code") == "company_name_mismatch" and not same_company]
+        if name_issues:
+            issues = list(res.get("field_issues") or [])
+            issues.extend(issue for issue in name_issues if issue not in issues)
+            res = {**res, "field_issues": issues,
+                   "verdict": "warn" if res.get("verdict") in ("ok", "unknown") else res.get("verdict")}
+        fl["_verify"] = {**res, "at": datetime.utcnow().isoformat(timespec="seconds")}
+        if res.get("_ai_budget"):
+            fl["_ai_budget"] = res["_ai_budget"]
+        intake._clear_truncation(fl, "verify_input")
+        for marker in res.get("_truncations", [res.get("_truncated")]):
+            if isinstance(marker, dict) and marker.get("kind") == "verify_input":
+                intake._record_truncation(fl, **marker)
+        fl = write_document_fields(db, d, base_fields=base_fields, new_fields=fl, source="verify",
+                                   decision_keys=("_verify",))
+        unchanged = (d.doc_type == doc_type and (d.text_full or "") == text and
+                     {k: v for k, v in fl.items() if not k.startswith("_")} ==
+                     {k: v for k, v in fields.items() if not k.startswith("_")})
+        if c is not None and unchanged and (fl.get("_verify") or {}).get("verdict") == "fail":
+            _revert_failed_autofill(db, c, d)
+        elif (edition.enabled() and unchanged and d.doc_type in intake._APPLICANT_DOCS
+              and (fl.get("_verify") or {}).get("verdict") in ("ok", "warn")):
+            # Late extraction / old skipped candidates use the same locked ownership gate.
+            _apply_owned_autofill(db, c, d)
+        db.commit()
 
 
 def _verify_worker():
     while True:
         doc_id = _verify_q.get()
+        edition = os.environ.get("GLHAC_EDITION") == "preassess"
         db = SessionLocal()
+        case_id = None
         try:
             d = db.get(models.DocumentAsset, doc_id)
             if d is not None:
+                case_id = d.case_id
                 c = db.get(models.CaseApplication, d.case_id)
                 if c is not None:
                     _verify_doc(db, d, c)
@@ -8388,6 +9898,9 @@ def _verify_worker():
             db.close()
             with _verify_lock:
                 _verify_inflight.discard(doc_id)
+            if edition and case_id:
+                from .routers.preassess_edition import resume_requested_submissions
+                resume_requested_submissions(case_id)
             _verify_q.task_done()
 
 
@@ -8489,6 +10002,11 @@ def _reprocess_doc(db, d, c, dpi=None, apply=True, actor_role="system", actor_id
     if d is None:
         db.rollback()
         return {"document_id": doc_id, "skipped": "document_missing"}
+    from .routers import preassess_edition as edition
+    from . import preassess_cases
+    if edition.enabled():
+        edition.guard_submission(db, case_id, locked=True)
+    before_content = preassess_cases.content_revision(d) if edition.enabled() and actor_role == "applicant" else None
     prev = d.doc_type
     d.filename, d.doc_type = filename, doc_type
     d.confidence = float(r.get("confidence") or 0)
@@ -8499,6 +10017,12 @@ def _reprocess_doc(db, d, c, dpi=None, apply=True, actor_role="system", actor_id
     d.text_excerpt = (text or "")[:300]
     d.text_full = text or ""
     d.translations = None  # 원문 재추출 → 기존 번역 캐시 무효화
+    # Capture the applicant's extraction change before automatic application
+    # adds decision/deferral metadata to the document below.
+    content_change = {}
+    if before_content is not None:
+        after_content = preassess_cases.content_revision(d)
+        content_change = {"content_changed": before_content != after_content, "content_revision": after_content}
     # 병합에서 삭제·교체된 후보를 되살리지 않는다. 잠금 중 재집계는 외부 조회 없이 한다.
     agg = aggregate_document_fields([d], lookup_result=agg,
         lang=_problem_documents_language(db, c, "applicant")) if apply else None
@@ -8513,7 +10037,7 @@ def _reprocess_doc(db, d, c, dpi=None, apply=True, actor_role="system", actor_id
             applied["measurements"] = count
     sm.record_event(db, c, c.status, c.status, "documents.reprocess", actor_role, actor_id,
                     {"document_id": d.document_id, "from": prev, "to": d.doc_type,
-                     "text_len": len(text or ""), "applied": applied})
+                     "text_len": len(text or ""), "applied": applied, **content_change})
     db.flush()
     # 업로드 후 자동 추출·수동 재처리 모두 여기를 지난다 — 판독 결과가 나온 뒤에 패키지 점검.
     # 같은 케이스에 아직 판독 전 서류가 남아 있으면(일괄 재처리 중) 마지막 건에서 한 번만 한다.
@@ -8666,16 +10190,36 @@ def _failed_analyses(db, case_id):
 
     실패를 목록으로 내주지 않으면 화면에서는 '유형 기타·추출 0건'으로 보여, 분석이
     끝난 평범한 서류와 똑같다. 다시 돌려야 하는 서류를 사람이 골라낼 수 있어야 한다."""
-    out = []
-    for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
-        fields = d.fields or {}
-        err = fields.get("_ocr_error") or fields.get("_llm_error")
-        if err:
-            out.append({"document_id": d.document_id, "filename": d.filename,
-                        "doc_type": d.doc_type, "error": err,
-                        "stage": "ocr" if fields.get("_ocr_error") else "llm",
-                        "note": "서류 판독·분석 실패 — 재처리 또는 원본 교체가 필요합니다."})
-    return out
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """AI 호출이 실패해 분석이 비어 있는 서류 — 재처리가 필요하다는 표시.
+
+        실패를 목록으로 내주지 않으면 화면에서는 '유형 기타·추출 0건'으로 보여, 분석이
+        끝난 평범한 서류와 똑같다. 다시 돌려야 하는 서류를 사람이 골라낼 수 있어야 한다."""
+        out = []
+        for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
+            fields = d.fields or {}
+            err = fields.get("_ocr_error") or fields.get("_llm_error")
+            if err:
+                out.append({"document_id": d.document_id, "filename": d.filename,
+                            "doc_type": d.doc_type, "error": err,
+                            "stage": "ocr" if fields.get("_ocr_error") else "llm",
+                            "note": "서류 판독·분석 실패 — 재처리 또는 원본 교체가 필요합니다."})
+        return out
+    else:
+        """AI 호출이 실패해 분석이 비어 있는 서류 — 재처리가 필요하다는 표시.
+
+        실패를 목록으로 내주지 않으면 화면에서는 '유형 기타·추출 0건'으로 보여, 분석이
+        끝난 평범한 서류와 똑같다. 다시 돌려야 하는 서류를 사람이 골라낼 수 있어야 한다."""
+        out = []
+        for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
+            fields = d.fields or {}
+            err = fields.get("_parse_error") or fields.get("_ocr_error") or fields.get("_llm_error")
+            if err:
+                out.append({"document_id": d.document_id, "filename": d.filename,
+                            "doc_type": d.doc_type, "error": err,
+                            "stage": "parse" if fields.get("_parse_error") else "ocr" if fields.get("_ocr_error") else "llm",
+                            "note": "서류 판독·분석 실패 — 재처리 또는 원본 교체가 필요합니다."})
+        return out
 
 
 @app.get("/cases/{case_id}/intake-view")
@@ -8696,14 +10240,32 @@ def list_pending_extractions(case_id: str, user=Depends(auth.get_current_user),
 
     LLM 출력은 공급자마다, 같은 모델에서도 실행마다 다르다. 그대로 넣으면 배포에 따라
     심사 대상이 달라져, 사람이 한 번 보고 넣기로 했다."""
-    _get_case(db, case_id, user)
-    items = _pending_extractions(db, case_id)
-    conflicts = _pending_autofill(db, case_id)
-    failed = _failed_analyses(db, case_id)
-    return {"count": len(items), "items": items,
-            "conflict_count": len(conflicts), "conflicts": conflicts,
-            "failed_count": len(failed), "failed": failed,
-            "note": "AI 추출값입니다 — 원본 서류와 대조한 뒤 반영하세요."}
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """확인 대기 목록 — AI 가 뽑았지만 자동 반영하지 않은 제품·원재료.
+
+        LLM 출력은 공급자마다, 같은 모델에서도 실행마다 다르다. 그대로 넣으면 배포에 따라
+        심사 대상이 달라져, 사람이 한 번 보고 넣기로 했다."""
+        _get_case(db, case_id, user)
+        items = _pending_extractions(db, case_id)
+        conflicts = _pending_autofill(db, case_id)
+        failed = _failed_analyses(db, case_id)
+        return {"count": len(items), "items": items,
+                "conflict_count": len(conflicts), "conflicts": conflicts,
+                "failed_count": len(failed), "failed": failed,
+                "note": "AI 추출값입니다 — 원본 서류와 대조한 뒤 반영하세요."}
+    else:
+        """확인 대기 목록 — AI 가 뽑았지만 자동 반영하지 않은 제품·원재료.
+
+        LLM 출력은 공급자마다, 같은 모델에서도 실행마다 다르다. 그대로 넣으면 배포에 따라
+        심사 대상이 달라져, 사람이 한 번 보고 넣기로 했다."""
+        _get_case(db, case_id, user)
+        items = _pending_extractions(db, case_id)
+        conflicts = _pending_autofill(db, case_id)
+        failed = _failed_analyses(db, case_id)
+        return _document_visible_fields({"count": len(items), "items": items,
+                "conflict_count": len(conflicts), "conflicts": conflicts,
+                "failed_count": len(failed), "failed": failed,
+                "note": "AI 추출값입니다 — 원본 서류와 대조한 뒤 반영하세요."}, user["role"])
 
 
 def _extraction_review_reason(user, body):
@@ -8925,15 +10487,24 @@ def translate_document(document_id: str, lang: str = "id",
 
 @app.get("/cases/{case_id}/matrix")
 def get_matrix(case_id: str, user=Depends(auth.get_current_user), db: Session = Depends(get_db)):
-    _get_case(db, case_id, user)
-    prods = db.query(models.Product).filter_by(case_id=case_id).all()
-    mats = db.query(models.Material).filter_by(case_id=case_id).all()
-    tiers = material_tiers.evidence_tiers(db, mats)
-    links = db.query(models.ProductMaterial).filter_by(case_id=case_id).all()
-    return {"products": [{"product_id": p.product_id, "name": p.name} for p in prods],
-            "materials": [{"material_id": m.material_id, "name": m.name, "result": m.screen_result,
-                           "evidence_tier": tiers[m.material_id]} for m in mats],
-            "links": [[lk.product_id, lk.material_id] for lk in links]}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        _get_case(db, case_id, user)
+        prods = db.query(models.Product).filter_by(case_id=case_id).all()
+        mats = db.query(models.Material).filter_by(case_id=case_id).all()
+        links = db.query(models.ProductMaterial).filter_by(case_id=case_id).all()
+        return {"products": [{"product_id": p.product_id, "name": p.name} for p in prods],
+                "materials": [{"material_id": m.material_id, "name": m.name, "result": m.screen_result} for m in mats],
+                "links": [[lk.product_id, lk.material_id] for lk in links]}
+    else:
+        _get_case(db, case_id, user)
+        prods = db.query(models.Product).filter_by(case_id=case_id).all()
+        mats = db.query(models.Material).filter_by(case_id=case_id).all()
+        tiers = material_tiers.evidence_tiers(db, mats)
+        links = db.query(models.ProductMaterial).filter_by(case_id=case_id).all()
+        return {"products": [{"product_id": p.product_id, "name": p.name} for p in prods],
+                "materials": [{"material_id": m.material_id, "name": m.name, "result": m.screen_result,
+                               "evidence_tier": tiers[m.material_id]} for m in mats],
+                "links": [[lk.product_id, lk.material_id] for lk in links]}
 
 
 @app.post("/cases/{case_id}/matrix/link")
@@ -9282,32 +10853,65 @@ def intake_zip_ep(case_id: str, body: schemas.ZipIntakeReq,
                   user=Depends(auth.require_roles("applicant", "consultant")),
                   db: Session = Depends(get_db)):
     """압축파일 업로드 → 파일 전수 파싱 → AI 분류 → 필수서류 라우팅 (Document Intake AI)."""
-    deadline = intake.archive_deadline()
-    c = _get_case(db, case_id, user)
-    base_case = case_snapshot(c) if db is not None else None
-    # ZIP 크기 검증 — 업로드 상한과 동일하게 적용
-    b64_str = body.zip_b64.split(",")[-1]
-    if len(b64_str) > _UPLOAD_MAX_BYTES * 4 // 3 + 4:  # base64는 raw보다 ~33% 큼(패딩 포함)
-        raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
-                                  "message": "파일이 너무 큽니다 (최대 20MB)"})
-    raw = base64.b64decode(b64_str)
-    # ZIP 파일 검증
-    from .intake import intake_zip, ArchiveError
-    base_fields_by_id = (document_snapshots(db, case_id) if db is not None else {})
-    try:
-        files = _validate_archive_upload(raw, deadline=deadline)
-        res = intake_zip(raw, files=files)
-    except ArchiveError as e:
-        raise HTTPException(400, {"code": "BAD_ARCHIVE",
-                                  "message": str(e)})
-    applied = _apply_intake_autofill(db, c, res, base_fields_by_id, base_case)
-    sm.record_event(db, c, c.status, c.status, "documents.intake", "ai", user["uid"],
-                    {"file_count": res["file_count"], "missing": res["missing"], "applied": applied})
-    _notify_package_gaps(db, c)   # 업체·제품·성분·공장 묶음 점검 → 빠졌거나 판독 불가면 오디터 통보
-    db.commit()
-    for document_id in res.pop("_verify_ids", []):
-        verify_enqueue(document_id)
-    return _document_visible_fields(res, user["role"])
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """압축파일 업로드 → 파일 전수 파싱 → AI 분류 → 필수서류 라우팅 (Document Intake AI)."""
+        deadline = intake.archive_deadline()
+        c = _get_case(db, case_id, user)
+        base_case = case_snapshot(c) if db is not None else None
+        # ZIP 크기 검증 — 업로드 상한과 동일하게 적용
+        b64_str = body.zip_b64.split(",")[-1]
+        if len(b64_str) > _upload_limit() * 4 // 3 + 4:  # base64는 raw보다 ~33% 큼(패딩 포함)
+            raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
+                                      "message": "파일이 너무 큽니다 (최대 20MB)"})
+        raw = base64.b64decode(b64_str)
+        # ZIP 파일 검증
+        from .intake import intake_zip, ArchiveError
+        base_fields_by_id = (document_snapshots(db, case_id) if db is not None else {})
+        try:
+            files = _validate_archive_upload(raw, deadline=deadline)
+            res = intake_zip(raw, files=files)
+        except ArchiveError as e:
+            raise HTTPException(400, {"code": "BAD_ARCHIVE",
+                                      "message": str(e)})
+        applied = _apply_intake_autofill(db, c, res, base_fields_by_id, base_case)
+        sm.record_event(db, c, c.status, c.status, "documents.intake", "ai", user["uid"],
+                        {"file_count": res["file_count"], "missing": res["missing"], "applied": applied})
+        _notify_package_gaps(db, c)   # 업체·제품·성분·공장 묶음 점검 → 빠졌거나 판독 불가면 오디터 통보
+        db.commit()
+        for document_id in res.pop("_verify_ids", []):
+            verify_enqueue(document_id)
+        return _document_visible_fields(res, user["role"])
+    else:
+        """압축파일 업로드 → 파일 전수 파싱 → AI 분류 → 필수서류 라우팅 (Document Intake AI)."""
+        deadline = intake.archive_deadline()
+        c = _get_case(db, case_id, user)
+        base_case = case_snapshot(c) if db is not None else None
+        # ZIP 크기 검증 — 업로드 상한과 동일하게 적용
+        b64_str = body.zip_b64.split(",")[-1]
+        if len(b64_str) > _upload_limit() * 4 // 3 + 4:  # base64는 raw보다 ~33% 큼(패딩 포함)
+            raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _upload_limit(),
+                                      "message": f"파일이 너무 큽니다 (최대 {_upload_limit() // (1024 * 1024)}MB)"})
+        raw = base64.b64decode(b64_str)
+        if len(raw) > _upload_limit():
+            raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _upload_limit(),
+                                      "message": f"파일이 너무 큽니다 (최대 {_upload_limit() // (1024 * 1024)}MB)"})
+        # ZIP 파일 검증
+        from .intake import intake_zip, ArchiveError
+        base_fields_by_id = (document_snapshots(db, case_id) if db is not None else {})
+        try:
+            files = _validate_archive_upload(raw, deadline=deadline)
+            res = intake_zip(raw, files=files)
+        except ArchiveError as e:
+            raise HTTPException(400, {"code": "BAD_ARCHIVE",
+                                      "message": str(e)})
+        applied = _apply_intake_autofill(db, c, res, base_fields_by_id, base_case)
+        sm.record_event(db, c, c.status, c.status, "documents.intake", "ai", user["uid"],
+                        {"file_count": res["file_count"], "missing": res["missing"], "applied": applied})
+        _notify_package_gaps(db, c)   # 업체·제품·성분·공장 묶음 점검 → 빠졌거나 판독 불가면 오디터 통보
+        db.commit()
+        for document_id in res.pop("_verify_ids", []):
+            verify_enqueue(document_id)
+        return _document_visible_fields(res, user["role"])
 
 
 _INTAKE_HEARTBEAT_SECONDS = 10
@@ -9382,133 +10986,267 @@ def intake_zip_stream_ep(case_id: str, body: schemas.ZipIntakeReq,
                          user=Depends(auth.require_roles("applicant", "consultant")),
                          db: Session = Depends(get_db)):
     """스트리밍 인테이크 — 파일별 진행률(NDJSON) + 마지막에 자동채움/임시저장 결과."""
-    started = time.monotonic()
-    import json as _json
-    from collections import Counter
-    from fastapi.responses import StreamingResponse
-    deadline = intake.archive_deadline()
-    stopped = threading.Event()
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """스트리밍 인테이크 — 파일별 진행률(NDJSON) + 마지막에 자동채움/임시저장 결과."""
+        started = time.monotonic()
+        import json as _json
+        from collections import Counter
+        from fastapi.responses import StreamingResponse
+        deadline = intake.archive_deadline()
+        stopped = threading.Event()
 
-    class IntakeResponse(StreamingResponse):
-        async def listen_for_disconnect(self, receive):
-            try:
-                await super().listen_for_disconnect(receive)
-            finally:
-                stopped.set()
+        class IntakeResponse(StreamingResponse):
+            async def listen_for_disconnect(self, receive):
+                try:
+                    await super().listen_for_disconnect(receive)
+                finally:
+                    stopped.set()
 
-        async def __call__(self, scope, receive, send):
-            try:
-                await super().__call__(scope, receive, send)
-            finally:
-                # ASGI 2.4의 send 실패 및 서버 취소에서도 반드시 전파한다.
-                stopped.set()
-    c = _get_case(db, case_id, user)
-    _b64 = body.zip_b64.split(",")[-1]
-    base_case = case_snapshot(c) if db is not None else None
-    if len(_b64) > _UPLOAD_MAX_BYTES * 4 // 3 + 4:   # base64 는 원본보다 ~33% 크다
-        raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
-                                  "message": "파일이 너무 큽니다 (최대 20MB)"})
-    raw = base64.b64decode(_b64)
-    # 압축을 못 여는 건 서버 잘못이 아니라 입력 문제다 — 스트림 시작 전에 422로 돌려준다.
-    # 예전에는 생성기 안에서 BadZipFile 이 터져 500이 났고, 화면은 그걸 '완료'로 표시했다.
-    from .intake import ArchiveError, archive_kind
-    if archive_kind(raw) is None:
-        raise HTTPException(422, {"code": "NOT_AN_ARCHIVE",
-                                  "message": "압축 파일이 아닙니다 (ZIP·RAR·7z 만 지원합니다)"})
-    files, archive_error = None, None
-    try:
-        # 순수 ZIP의 기존 415 응답 계약은 유지한다. RAR/7z가 나오면 여기서는
-        # libarchive/7-Zip을 실행하지 않고 생성기의 감시 스레드로 전체 해제를 넘긴다.
-        files = _validate_archive_upload(raw, deadline=deadline, defer_native=True)
-    except intake.DeferredArchiveExtraction:
-        pass
-    except ArchiveError as exc:
-        # 압축 자체 오류는 아래 생성기의 기존 error 이벤트 계약을 유지한다.
-        # 파일 시그니처 오류(HTTPException)는 여기서 415로 반환한다.
-        archive_error = str(exc)
-
-    base_fields_by_id = (document_snapshots(db, case_id) if db is not None else {})
-
-    def gen():
-        """진행상황은 파일이 끝나는 즉시 흘려보낸다.
-
-        list(...)로 감싸면 안 된다 — 16건이면 10분 넘게 한 글자도 나가지 않아 화면은 멈춘
-        것처럼 보이고, ngrok 같은 프록시는 유휴 연결로 보고 503으로 끊는다.
-        실측: 파일 3건에 첫 줄이 155.9초 만에 도착(총 156.0초)했다.
-        압축 오류는 첫 next() 에서 나므로 반복문을 감싸면 지연 없이 잡을 수 있다."""
-        def ev(obj):
-            # SSE 프레이밍 — 프록시는 application/x-ndjson 을 통째로 모았다가 내보내지만
-            # text/event-stream 은 실시간으로 통과시킨다(실측: 터널 ndjson 5줄이 5.6초에
-            # 몰려 도착 / SSE 는 0.1·1.2·2.3·3.4·4.5초로 정상). 본문 형식은 그대로 JSON.
-            return "data: " + _json.dumps(obj, ensure_ascii=False) + "\n\n"
-
-        def archive_log_message(message):
-            # intake의 고정 오류 문구 뒤에는 파일명·외부 라이브러리 상세가 붙을 수 있다.
-            return message.split(":", 1)[0].split(" (", 1)[0]
-
+            async def __call__(self, scope, receive, send):
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    # ASGI 2.4의 send 실패 및 서버 취소에서도 반드시 전파한다.
+                    stopped.set()
+        c = _get_case(db, case_id, user)
+        _b64 = body.zip_b64.split(",")[-1]
+        base_case = case_snapshot(c) if db is not None else None
+        if len(_b64) > _upload_limit() * 4 // 3 + 4:   # base64 는 원본보다 ~33% 크다
+            raise HTTPException(413, {"code": "ZIP_TOO_LARGE",
+                                      "message": "파일이 너무 큽니다 (최대 20MB)"})
+        raw = base64.b64decode(_b64)
+        # 압축을 못 여는 건 서버 잘못이 아니라 입력 문제다 — 스트림 시작 전에 422로 돌려준다.
+        # 예전에는 생성기 안에서 BadZipFile 이 터져 500이 났고, 화면은 그걸 '완료'로 표시했다.
+        from .intake import ArchiveError, archive_kind
+        if archive_kind(raw) is None:
+            raise HTTPException(422, {"code": "NOT_AN_ARCHIVE",
+                                      "message": "압축 파일이 아닙니다 (ZIP·RAR·7z 만 지원합니다)"})
+        files, archive_error = None, None
         try:
-            if archive_error:
-                log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=archive_error message=%s elapsed=%.1fs",
-                            case_id, user["role"], archive_log_message(archive_error), time.monotonic() - started)
-                yield ev({"type": "error", "message": archive_error})
-                return
-            res = None
-            try:
-                for kind, payload in _intake_zip_events(raw, files, stopped, deadline=deadline):
-                    if kind in ("start", "progress", "heartbeat"):
-                        yield ev({"type": kind, **payload})
-                    elif kind == "result":
-                        res = payload
-            except ArchiveError as e:
-                log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=archive message=%s elapsed=%.1fs",
-                            case_id, user["role"], archive_log_message(str(e)), time.monotonic() - started)
-                yield ev({"type": "error", "message": str(e)})
-                return
-            except HTTPException as e:
-                log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=bad_inner_file message=%s elapsed=%.1fs",
-                            case_id, user["role"], "압축 내부 파일 형식이 올바르지 않습니다", time.monotonic() - started)
-                yield ev({"type": "error", "status": e.status_code,
-                          "message": "압축 내부 파일 형식이 올바르지 않습니다", "detail": e.detail})
-                return
-            if stopped.is_set():
-                log.warning("ZIP 인테이크 중단(연결 끊김) case_id=%s role=%s elapsed=%.1fs",
-                            case_id, user["role"], time.monotonic() - started)
-                return
-            if res is None:
-                log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=no_result message=%s elapsed=%.1fs",
-                            case_id, user["role"], "인테이크 결과가 없습니다", time.monotonic() - started)
-                yield ev({"type": "error", "message": "인테이크 결과가 없습니다"})
-                return
-            applied = _apply_intake_autofill(db, c, res, base_fields_by_id, base_case)
-            sm.record_event(db, c, c.status, c.status, "documents.intake", "ai", user["uid"],
-                            {"file_count": res["file_count"], "missing": res["missing"], "applied": applied})
-            _notify_package_gaps(db, c)   # 업체·제품·성분·공장 묶음 점검 → 빠졌거나 판독 불가면 오디터 통보
-            db.commit()
-            # _apply_intake_autofill이 실제 저장·갱신한 중복 없는 문서 ID들이다.
-            saved_count = len(res.get("_verify_ids", []))
-            for document_id in res.pop("_verify_ids", []):
-                verify_enqueue(document_id)
-            skipped_reasons = Counter(item["reason"] for item in res.get("skipped_files", []))
-            ocr_errors = sum(bool((d.get("fields") or {}).get("_ocr_error")) for d in res["classified"])
-            llm_errors = sum(bool((d.get("fields") or {}).get("_llm_error")) for d in res["classified"])
-            level = logging.WARNING if skipped_reasons.get("TIME_LIMIT") or ocr_errors or llm_errors else logging.INFO
-            log.log(level, "ZIP 인테이크 완료 case_id=%s role=%s file_count=%d saved_documents=%d "
-                    "skipped=%d skipped_reasons=%s _ocr_error=%d _llm_error=%d elapsed=%.1fs",
-                    case_id, user["role"], res["file_count"], saved_count, res.get("skipped_entries", 0),
-                    ", ".join(f"{reason} {count}" for reason, count in sorted(skipped_reasons.items())) or "-",
-                    ocr_errors, llm_errors, time.monotonic() - started)
-            yield ev(_document_visible_fields({"type": "result", **res}, user["role"]))
-        except Exception as exc:
-            # 예외 문자열·연쇄 예외의 SQL/문서 내용은 숨기고 타입과 traceback만 기록한다.
-            safe_exc = RuntimeError(f"{type(exc).__name__} (상세 생략)")
-            log.exception("ZIP 인테이크 예외 case_id=%s role=%s elapsed=%.1fs",
-                          case_id, user["role"], time.monotonic() - started,
-                          exc_info=(type(safe_exc), safe_exc, exc.__traceback__))
-            raise
+            # 순수 ZIP의 기존 415 응답 계약은 유지한다. RAR/7z가 나오면 여기서는
+            # libarchive/7-Zip을 실행하지 않고 생성기의 감시 스레드로 전체 해제를 넘긴다.
+            files = _validate_archive_upload(raw, deadline=deadline, defer_native=True)
+        except intake.DeferredArchiveExtraction:
+            pass
+        except ArchiveError as exc:
+            # 압축 자체 오류는 아래 생성기의 기존 error 이벤트 계약을 유지한다.
+            # 파일 시그니처 오류(HTTPException)는 여기서 415로 반환한다.
+            archive_error = str(exc)
 
-    return IntakeResponse(gen(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache",
-                                      "X-Accel-Buffering": "no"})
+        base_fields_by_id = (document_snapshots(db, case_id) if db is not None else {})
+
+        def gen():
+            """진행상황은 파일이 끝나는 즉시 흘려보낸다.
+
+            list(...)로 감싸면 안 된다 — 16건이면 10분 넘게 한 글자도 나가지 않아 화면은 멈춘
+            것처럼 보이고, ngrok 같은 프록시는 유휴 연결로 보고 503으로 끊는다.
+            실측: 파일 3건에 첫 줄이 155.9초 만에 도착(총 156.0초)했다.
+            압축 오류는 첫 next() 에서 나므로 반복문을 감싸면 지연 없이 잡을 수 있다."""
+            def ev(obj):
+                # SSE 프레이밍 — 프록시는 application/x-ndjson 을 통째로 모았다가 내보내지만
+                # text/event-stream 은 실시간으로 통과시킨다(실측: 터널 ndjson 5줄이 5.6초에
+                # 몰려 도착 / SSE 는 0.1·1.2·2.3·3.4·4.5초로 정상). 본문 형식은 그대로 JSON.
+                return "data: " + _json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+            def archive_log_message(message):
+                # intake의 고정 오류 문구 뒤에는 파일명·외부 라이브러리 상세가 붙을 수 있다.
+                return message.split(":", 1)[0].split(" (", 1)[0]
+
+            try:
+                if archive_error:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=archive_error message=%s elapsed=%.1fs",
+                                case_id, user["role"], archive_log_message(archive_error), time.monotonic() - started)
+                    yield ev({"type": "error", "message": archive_error})
+                    return
+                res = None
+                try:
+                    for kind, payload in _intake_zip_events(raw, files, stopped, deadline=deadline):
+                        if kind in ("start", "progress", "heartbeat"):
+                            yield ev({"type": kind, **payload})
+                        elif kind == "result":
+                            res = payload
+                except ArchiveError as e:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=archive message=%s elapsed=%.1fs",
+                                case_id, user["role"], archive_log_message(str(e)), time.monotonic() - started)
+                    yield ev({"type": "error", "message": str(e)})
+                    return
+                except HTTPException as e:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=bad_inner_file message=%s elapsed=%.1fs",
+                                case_id, user["role"], "압축 내부 파일 형식이 올바르지 않습니다", time.monotonic() - started)
+                    yield ev({"type": "error", "status": e.status_code,
+                              "message": "압축 내부 파일 형식이 올바르지 않습니다", "detail": e.detail})
+                    return
+                if stopped.is_set():
+                    log.warning("ZIP 인테이크 중단(연결 끊김) case_id=%s role=%s elapsed=%.1fs",
+                                case_id, user["role"], time.monotonic() - started)
+                    return
+                if res is None:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=no_result message=%s elapsed=%.1fs",
+                                case_id, user["role"], "인테이크 결과가 없습니다", time.monotonic() - started)
+                    yield ev({"type": "error", "message": "인테이크 결과가 없습니다"})
+                    return
+                applied = _apply_intake_autofill(db, c, res, base_fields_by_id, base_case)
+                sm.record_event(db, c, c.status, c.status, "documents.intake", "ai", user["uid"],
+                                {"file_count": res["file_count"], "missing": res["missing"], "applied": applied})
+                _notify_package_gaps(db, c)   # 업체·제품·성분·공장 묶음 점검 → 빠졌거나 판독 불가면 오디터 통보
+                db.commit()
+                # _apply_intake_autofill이 실제 저장·갱신한 중복 없는 문서 ID들이다.
+                saved_count = len(res.get("_verify_ids", []))
+                for document_id in res.pop("_verify_ids", []):
+                    verify_enqueue(document_id)
+                skipped_reasons = Counter(item["reason"] for item in res.get("skipped_files", []))
+                ocr_errors = sum(bool((d.get("fields") or {}).get("_ocr_error")) for d in res["classified"])
+                llm_errors = sum(bool((d.get("fields") or {}).get("_llm_error")) for d in res["classified"])
+                level = logging.WARNING if skipped_reasons.get("TIME_LIMIT") or ocr_errors or llm_errors else logging.INFO
+                log.log(level, "ZIP 인테이크 완료 case_id=%s role=%s file_count=%d saved_documents=%d "
+                        "skipped=%d skipped_reasons=%s _ocr_error=%d _llm_error=%d elapsed=%.1fs",
+                        case_id, user["role"], res["file_count"], saved_count, res.get("skipped_entries", 0),
+                        ", ".join(f"{reason} {count}" for reason, count in sorted(skipped_reasons.items())) or "-",
+                        ocr_errors, llm_errors, time.monotonic() - started)
+                yield ev(_document_visible_fields({"type": "result", **res}, user["role"]))
+            except Exception as exc:
+                # 예외 문자열·연쇄 예외의 SQL/문서 내용은 숨기고 타입과 traceback만 기록한다.
+                safe_exc = RuntimeError(f"{type(exc).__name__} (상세 생략)")
+                log.exception("ZIP 인테이크 예외 case_id=%s role=%s elapsed=%.1fs",
+                              case_id, user["role"], time.monotonic() - started,
+                              exc_info=(type(safe_exc), safe_exc, exc.__traceback__))
+                raise
+
+        return IntakeResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
+    else:
+        """스트리밍 인테이크 — 파일별 진행률(NDJSON) + 마지막에 자동채움/임시저장 결과."""
+        started = time.monotonic()
+        import json as _json
+        from collections import Counter
+        from fastapi.responses import StreamingResponse
+        deadline = intake.archive_deadline()
+        stopped = threading.Event()
+
+        class IntakeResponse(StreamingResponse):
+            async def listen_for_disconnect(self, receive):
+                try:
+                    await super().listen_for_disconnect(receive)
+                finally:
+                    stopped.set()
+
+            async def __call__(self, scope, receive, send):
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    # ASGI 2.4의 send 실패 및 서버 취소에서도 반드시 전파한다.
+                    stopped.set()
+        c = _get_case(db, case_id, user)
+        _b64 = body.zip_b64.split(",")[-1]
+        base_case = case_snapshot(c) if db is not None else None
+        if len(_b64) > _upload_limit() * 4 // 3 + 4:   # base64 는 원본보다 ~33% 크다
+            raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _upload_limit(),
+                                      "message": f"파일이 너무 큽니다 (최대 {_upload_limit() // (1024 * 1024)}MB)"})
+        raw = base64.b64decode(_b64)
+        if len(raw) > _upload_limit():
+            raise HTTPException(413, {"code": "ZIP_TOO_LARGE", "max_bytes": _upload_limit(),
+                                      "message": f"파일이 너무 큽니다 (최대 {_upload_limit() // (1024 * 1024)}MB)"})
+        # 압축을 못 여는 건 서버 잘못이 아니라 입력 문제다 — 스트림 시작 전에 422로 돌려준다.
+        # 예전에는 생성기 안에서 BadZipFile 이 터져 500이 났고, 화면은 그걸 '완료'로 표시했다.
+        from .intake import ArchiveError, archive_kind
+        if archive_kind(raw) is None:
+            raise HTTPException(422, {"code": "NOT_AN_ARCHIVE",
+                                      "message": "압축 파일이 아닙니다 (ZIP·RAR·7z 만 지원합니다)"})
+        files, archive_error = None, None
+        try:
+            # 순수 ZIP의 기존 415 응답 계약은 유지한다. RAR/7z가 나오면 여기서는
+            # libarchive/7-Zip을 실행하지 않고 생성기의 감시 스레드로 전체 해제를 넘긴다.
+            files = _validate_archive_upload(raw, deadline=deadline, defer_native=True)
+        except intake.DeferredArchiveExtraction:
+            pass
+        except ArchiveError as exc:
+            # 압축 자체 오류는 아래 생성기의 기존 error 이벤트 계약을 유지한다.
+            # 파일 시그니처 오류(HTTPException)는 여기서 415로 반환한다.
+            archive_error = str(exc)
+
+        base_fields_by_id = (document_snapshots(db, case_id) if db is not None else {})
+
+        def gen():
+            """진행상황은 파일이 끝나는 즉시 흘려보낸다.
+
+            list(...)로 감싸면 안 된다 — 16건이면 10분 넘게 한 글자도 나가지 않아 화면은 멈춘
+            것처럼 보이고, ngrok 같은 프록시는 유휴 연결로 보고 503으로 끊는다.
+            실측: 파일 3건에 첫 줄이 155.9초 만에 도착(총 156.0초)했다.
+            압축 오류는 첫 next() 에서 나므로 반복문을 감싸면 지연 없이 잡을 수 있다."""
+            def ev(obj):
+                # SSE 프레이밍 — 프록시는 application/x-ndjson 을 통째로 모았다가 내보내지만
+                # text/event-stream 은 실시간으로 통과시킨다(실측: 터널 ndjson 5줄이 5.6초에
+                # 몰려 도착 / SSE 는 0.1·1.2·2.3·3.4·4.5초로 정상). 본문 형식은 그대로 JSON.
+                return "data: " + _json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+            def archive_log_message(message):
+                # intake의 고정 오류 문구 뒤에는 파일명·외부 라이브러리 상세가 붙을 수 있다.
+                return message.split(":", 1)[0].split(" (", 1)[0]
+
+            try:
+                if archive_error:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=archive_error message=%s elapsed=%.1fs",
+                                case_id, user["role"], archive_log_message(archive_error), time.monotonic() - started)
+                    yield ev({"type": "error", "message": archive_error})
+                    return
+                res = None
+                try:
+                    for kind, payload in _intake_zip_events(raw, files, stopped, deadline=deadline):
+                        if kind in ("start", "progress", "heartbeat"):
+                            yield ev({"type": kind, **payload})
+                        elif kind == "result":
+                            res = payload
+                except ArchiveError as e:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=archive message=%s elapsed=%.1fs",
+                                case_id, user["role"], archive_log_message(str(e)), time.monotonic() - started)
+                    yield ev({"type": "error", "message": str(e)})
+                    return
+                except HTTPException as e:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=bad_inner_file message=%s elapsed=%.1fs",
+                                case_id, user["role"], "압축 내부 파일 형식이 올바르지 않습니다", time.monotonic() - started)
+                    yield ev({"type": "error", "status": e.status_code,
+                              "message": "압축 내부 파일 형식이 올바르지 않습니다", "detail": e.detail})
+                    return
+                if stopped.is_set():
+                    log.warning("ZIP 인테이크 중단(연결 끊김) case_id=%s role=%s elapsed=%.1fs",
+                                case_id, user["role"], time.monotonic() - started)
+                    return
+                if res is None:
+                    log.warning("ZIP 인테이크 실패 case_id=%s role=%s reason=no_result message=%s elapsed=%.1fs",
+                                case_id, user["role"], "인테이크 결과가 없습니다", time.monotonic() - started)
+                    yield ev({"type": "error", "message": "인테이크 결과가 없습니다"})
+                    return
+                applied = _apply_intake_autofill(db, c, res, base_fields_by_id, base_case)
+                sm.record_event(db, c, c.status, c.status, "documents.intake", "ai", user["uid"],
+                                {"file_count": res["file_count"], "missing": res["missing"], "applied": applied})
+                _notify_package_gaps(db, c)   # 업체·제품·성분·공장 묶음 점검 → 빠졌거나 판독 불가면 오디터 통보
+                db.commit()
+                # _apply_intake_autofill이 실제 저장·갱신한 중복 없는 문서 ID들이다.
+                saved_count = len(res.get("_verify_ids", []))
+                for document_id in res.pop("_verify_ids", []):
+                    verify_enqueue(document_id)
+                skipped_reasons = Counter(item["reason"] for item in res.get("skipped_files", []))
+                ocr_errors = sum(bool((d.get("fields") or {}).get("_ocr_error")) for d in res["classified"])
+                llm_errors = sum(bool((d.get("fields") or {}).get("_llm_error")) for d in res["classified"])
+                level = logging.WARNING if skipped_reasons.get("TIME_LIMIT") or ocr_errors or llm_errors else logging.INFO
+                log.log(level, "ZIP 인테이크 완료 case_id=%s role=%s file_count=%d saved_documents=%d "
+                        "skipped=%d skipped_reasons=%s _ocr_error=%d _llm_error=%d elapsed=%.1fs",
+                        case_id, user["role"], res["file_count"], saved_count, res.get("skipped_entries", 0),
+                        ", ".join(f"{reason} {count}" for reason, count in sorted(skipped_reasons.items())) or "-",
+                        ocr_errors, llm_errors, time.monotonic() - started)
+                yield ev(_document_visible_fields({"type": "result", **res}, user["role"]))
+            except Exception as exc:
+                # 예외 문자열·연쇄 예외의 SQL/문서 내용은 숨기고 타입과 traceback만 기록한다.
+                safe_exc = RuntimeError(f"{type(exc).__name__} (상세 생략)")
+                log.exception("ZIP 인테이크 예외 case_id=%s role=%s elapsed=%.1fs",
+                              case_id, user["role"], time.monotonic() - started,
+                              exc_info=(type(safe_exc), safe_exc, exc.__traceback__))
+                raise
+
+        return IntakeResponse(gen(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache",
+                                          "X-Accel-Buffering": "no"})
 
 
 @app.get("/cases/{case_id}/package-check")
@@ -9547,18 +11285,35 @@ def package_check_request(case_id: str, body: dict = None,
 def reprocess_pending(case_id: str, user=Depends(auth.require_roles("consultant", "operator", "auditor")),
                       db: Session = Depends(get_db)):
     """판독 전·AI 분석 실패 서류를 자동 파싱 큐에 넣는다 — 끝나면 패키지 점검이 한 번 돈다."""
-    c = _get_case(db, case_id, user)
-    ids = [d.document_id for d in db.query(models.DocumentAsset).with_entities(
-        models.DocumentAsset.document_id).filter(
-            models.DocumentAsset.case_id == c.case_id,
-            models.DocumentAsset.content_b64.isnot(None), models.DocumentAsset.content_b64 != "",
-            or_(models.DocumentAsset.confidence.is_(None),
-                models.DocumentAsset.fields["_ocr_error"].as_string() != "",
-                models.DocumentAsset.fields["_llm_error"].as_string() != "")).all()]
-    queued = sum(1 for i in ids if autoparse_enqueue(i, keep_doc_type=True))
-    _audit(db, user, "documents.reprocess_pending", "case", c.case_id, c.case_id, {"queued": queued, "found": len(ids)})
-    db.commit()
-    return {"found": len(ids), "queued": queued, "autoparse": _AUTOPARSE}
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        """판독 전·AI 분석 실패 서류를 자동 파싱 큐에 넣는다 — 끝나면 패키지 점검이 한 번 돈다."""
+        c = _get_case(db, case_id, user)
+        ids = [d.document_id for d in db.query(models.DocumentAsset).with_entities(
+            models.DocumentAsset.document_id).filter(
+                models.DocumentAsset.case_id == c.case_id,
+                models.DocumentAsset.content_b64.isnot(None), models.DocumentAsset.content_b64 != "",
+                or_(models.DocumentAsset.confidence.is_(None),
+                    models.DocumentAsset.fields["_ocr_error"].as_string() != "",
+                    models.DocumentAsset.fields["_llm_error"].as_string() != "")).all()]
+        queued = sum(1 for i in ids if autoparse_enqueue(i, keep_doc_type=True))
+        _audit(db, user, "documents.reprocess_pending", "case", c.case_id, c.case_id, {"queued": queued, "found": len(ids)})
+        db.commit()
+        return {"found": len(ids), "queued": queued, "autoparse": _AUTOPARSE}
+    else:
+        """판독 전·AI 분석 실패 서류를 자동 파싱 큐에 넣는다 — 끝나면 패키지 점검이 한 번 돈다."""
+        c = _get_case(db, case_id, user)
+        ids = [d.document_id for d in db.query(models.DocumentAsset).with_entities(
+            models.DocumentAsset.document_id).filter(
+                models.DocumentAsset.case_id == c.case_id,
+                models.DocumentAsset.content_b64.isnot(None), models.DocumentAsset.content_b64 != "",
+                or_(models.DocumentAsset.confidence.is_(None),
+                    models.DocumentAsset.fields["_ocr_error"].as_string() != "",
+                    models.DocumentAsset.fields["_parse_error"].as_string() != "",
+                    models.DocumentAsset.fields["_llm_error"].as_string() != "")).all()]
+        queued = sum(1 for i in ids if autoparse_enqueue(i, keep_doc_type=True))
+        _audit(db, user, "documents.reprocess_pending", "case", c.case_id, c.case_id, {"queued": queued, "found": len(ids)})
+        db.commit()
+        return {"found": len(ids), "queued": queued, "autoparse": _AUTOPARSE}
 
 
 @app.post("/cases/{case_id}/documents/verify")
@@ -9709,22 +11464,49 @@ def assign_consultant(case_id: str, body: dict = None,
 
     지금까지 컨설턴트 배정 개념이 없어서, 자기 조직이 아닌 신규 업체는 컨설턴트가
     아예 볼 수 없었다(가입 → 자체 org). 배정 기록이 있어야 접근이 열린다."""
-    c = _get_case(db, case_id, user)
-    b = body or {}
-    uid = (b.get("consultant_id") or "").strip()
-    if not uid:
-        raise HTTPException(422, {"code": "CONSULTANT_REQUIRED"})
-    u = db.get(models.User, uid) or auth.find_user_by_username(db, uid)
-    if not u or u.role != "consultant":
-        raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "given": uid})
-    sm.record_event(db, c, c.status, c.status, CONSULTANT_ASSIGN_ACTION,
-                    user["role"], user["uid"],
-                    {"consultant_id": u.user_id, "consultant_name": u.username,
-                     "reason": (b.get("reason") or "").strip() or None})
-    _audit(db, user, "case.assign_consultant", "case", case_id, case_id=case_id,
-           meta={"consultant_id": u.user_id, "consultant_name": u.username}, commit=False)
-    db.commit()
-    return {"ok": True, "consultant_id": u.user_id, "consultant_name": u.username}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """컨설턴트 배정 — 신규 가입 업체를 담당자에게 넘기는 유일한 경로.
+
+        지금까지 컨설턴트 배정 개념이 없어서, 자기 조직이 아닌 신규 업체는 컨설턴트가
+        아예 볼 수 없었다(가입 → 자체 org). 배정 기록이 있어야 접근이 열린다."""
+        c = _get_case(db, case_id, user)
+        b = body or {}
+        uid = (b.get("consultant_id") or "").strip()
+        if not uid:
+            raise HTTPException(422, {"code": "CONSULTANT_REQUIRED"})
+        u = db.query(models.User).filter(
+            or_(models.User.user_id == uid, models.User.username == uid)).first()
+        if not u or u.role != "consultant":
+            raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "given": uid})
+        sm.record_event(db, c, c.status, c.status, CONSULTANT_ASSIGN_ACTION,
+                        user["role"], user["uid"],
+                        {"consultant_id": u.user_id, "consultant_name": u.username,
+                         "reason": (b.get("reason") or "").strip() or None})
+        _audit(db, user, "case.assign_consultant", "case", case_id, case_id=case_id,
+               meta={"consultant_id": u.user_id, "consultant_name": u.username}, commit=False)
+        db.commit()
+        return {"ok": True, "consultant_id": u.user_id, "consultant_name": u.username}
+    else:
+        """컨설턴트 배정 — 신규 가입 업체를 담당자에게 넘기는 유일한 경로.
+
+        지금까지 컨설턴트 배정 개념이 없어서, 자기 조직이 아닌 신규 업체는 컨설턴트가
+        아예 볼 수 없었다(가입 → 자체 org). 배정 기록이 있어야 접근이 열린다."""
+        c = _get_case(db, case_id, user)
+        b = body or {}
+        uid = (b.get("consultant_id") or "").strip()
+        if not uid:
+            raise HTTPException(422, {"code": "CONSULTANT_REQUIRED"})
+        u = db.get(models.User, uid) or auth.find_user_by_username(db, uid)
+        if not u or u.role != "consultant":
+            raise HTTPException(404, {"code": "CONSULTANT_NOT_FOUND", "given": uid})
+        sm.record_event(db, c, c.status, c.status, CONSULTANT_ASSIGN_ACTION,
+                        user["role"], user["uid"],
+                        {"consultant_id": u.user_id, "consultant_name": u.username,
+                         "reason": (b.get("reason") or "").strip() or None})
+        _audit(db, user, "case.assign_consultant", "case", case_id, case_id=case_id,
+               meta={"consultant_id": u.user_id, "consultant_name": u.username}, commit=False)
+        db.commit()
+        return {"ok": True, "consultant_id": u.user_id, "consultant_name": u.username}
 
 
 @app.get("/cases/{case_id}/company-check")
@@ -10045,7 +11827,7 @@ def parse_file_ep(case_id: str, body: schemas.ParseFileReq,
                                 and r.get("doc_type") == "other"))):
         mismatch = {"selected": body.doc_type, "detected": det, "reason": why}
         eff_type = det
-        r = parse_typed_text(det, body.filename, text)
+        r = parse_typed_text(det, body.filename, text, fields=r.get("fields"))
         text = r.pop("text", "")
     f = dict(r.get("fields") or {})
     # 재처리와 동일한 출처를 문서에 보관해야 LLM 목록이 확인 대기에 나타난다.
@@ -10106,15 +11888,79 @@ def _document_file_size(d):
     return len(value) * 3 // 4 - (len(value) - len(value.rstrip("=")))
 
 
+# Measurement metadata emitted by 1c99df6. Keep this allowlist independent of
+# new staff-only evidence/state keys added to stored observations.
+_APPLICANT_MEASUREMENT_META = frozenset({
+    "unit", "source_unit", "qualifier", "lod", "lower", "upper", "raw", "reason", "column", "line",
+})
+
+
+def _applicant_measurement_meta(meta, *, observation=False):
+    if not isinstance(meta, dict):
+        return {}
+    allowed = _APPLICANT_MEASUREMENT_META | ({"value"} if observation else set())
+    visible = {k: v for k, v in meta.items() if k in allowed and not isinstance(v, (dict, list, tuple))}
+    if isinstance(meta.get("observations"), (list, tuple)):
+        visible["observations"] = [_applicant_measurement_meta(v, observation=True)
+                                   for v in meta["observations"] if isinstance(v, dict)]
+    return visible
+
+
+def _measurement_visible_note(note, role):
+    import json
+    if role in STAFF_ROLES or not note:
+        return note
+    try:
+        parsed = json.loads(note)
+    except (TypeError, ValueError):
+        return note
+    visible = _document_visible_fields(parsed, role)
+    return note if visible == parsed else json.dumps(visible, ensure_ascii=False)
+
+
 def _document_visible_fields(fields, role):
     """문서 응답 전체에 공통 적용한다. 중첩 verify·이력·추출 결과도 같은 역할 정책."""
-    if isinstance(fields, dict):
-        return {k: _document_visible_fields(v, role) for k, v in fields.items()
-                if k != "_upload_id" and (role in STAFF_ROLES or k not in (
-                    "advisory", "superseded", "_reconcile_shadow", "_analysis", "_measurement_excluded", "measurement_excluded"))}
-    if isinstance(fields, (list, tuple)):
-        return [_document_visible_fields(v, role) for v in fields]
-    return fields
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """문서 응답 전체에 공통 적용한다. 중첩 verify·이력·추출 결과도 같은 역할 정책."""
+        if isinstance(fields, dict):
+            if role not in STAFF_ROLES and fields.get("code") == "NIB_ALREADY_USED":
+                return {**{k: fields[k] for k in ("code", "field", "scope", "current", "proposed", "reason", "status",
+                                                "conflict_id", "document_id", "filename") if k in fields},
+                        "message": "사업자번호 확인이 필요합니다"}
+            visible = {}
+            for k, v in fields.items():
+                if k == "_upload_id":
+                    continue
+                if role not in STAFF_ROLES:
+                    if isinstance(k, str) and k.startswith("_tables") or k in (
+                            "advisory", "superseded", "_reconcile_shadow", "_analysis", "_measurement_excluded", "measurement_excluded",
+                            "_measurement_context_exclusions", "_preassess_pdf_context", "_sds_sections", "_ocr_rotations"):
+                        continue
+                    if k == "measurements_meta":
+                        visible[k] = {key: _applicant_measurement_meta(meta) for key, meta in v.items()
+                                      if not isinstance(key, str) or not key.startswith("_tables")} if isinstance(v, dict) else {}
+                        continue
+                    if k == "measurement_meta":
+                        visible[k] = _applicant_measurement_meta(v)
+                        continue
+                    if k == "observations" and isinstance(v, (list, tuple)):
+                        visible[k] = [_applicant_measurement_meta(item, observation=True)
+                                      for item in v if isinstance(item, dict)]
+                        continue
+                visible[k] = _document_visible_fields(v, role)
+            return visible
+        if isinstance(fields, (list, tuple)):
+            return [_document_visible_fields(v, role) for v in fields]
+        return fields
+    else:
+        """문서 응답 전체에 공통 적용한다. 중첩 verify·이력·추출 결과도 같은 역할 정책."""
+        if isinstance(fields, dict):
+            return {k: _document_visible_fields(v, role) for k, v in fields.items()
+                    if k != "_upload_id" and (role in STAFF_ROLES or k not in (
+                        "advisory", "superseded", "_reconcile_shadow", "_analysis", "_measurement_excluded", "measurement_excluded"))}
+        if isinstance(fields, (list, tuple)):
+            return [_document_visible_fields(v, role) for v in fields]
+        return fields
 
 
 @app.get("/cases/{case_id}/documents")
@@ -11718,24 +13564,46 @@ def add_co_auditor(case_id: str, body: dict = None,
                    user=Depends(auth.require_roles("operator", "admin")),
                    db: Session = Depends(get_db)):
     """N6 동반 오디터 추가 — 운영자/관리자."""
-    _get_case(db, case_id, user)
-    b = body or {}
-    uid = (b.get("user_id") or "").strip()
-    uname = (b.get("username") or "").strip()
-    u = (db.get(models.User, uid) if uid
-         else auth.find_user_by_username(db, uname) if uname else None)
-    if not u:
-        raise HTTPException(400, {"code": "USER_NOT_FOUND"})
-    if u.role != "auditor":
-        raise HTTPException(422, {"code": "NOT_AUDITOR"})
-    uid = u.user_id
-    if db.query(models.CaseAuditor).filter_by(case_id=case_id, user_id=uid, role="co").first():
-        return {"ok": True, "already": True}
-    row = models.CaseAuditor(case_id=case_id, user_id=uid, role="co", assigned_by=user["uid"])
-    db.add(row)
-    _audit(db, user, "case.co_auditor.add", "case", case_id, None, {"user_id": uid})
-    db.commit()
-    return {"ok": True, "id": row.id}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """N6 동반 오디터 추가 — 운영자/관리자."""
+        _get_case(db, case_id, user)
+        b = body or {}
+        uid = (b.get("user_id") or "").strip()
+        uname = (b.get("username") or "").strip()
+        u = (db.get(models.User, uid) if uid
+             else db.query(models.User).filter_by(username=uname).first() if uname else None)
+        if not u:
+            raise HTTPException(400, {"code": "USER_NOT_FOUND"})
+        if u.role != "auditor":
+            raise HTTPException(422, {"code": "NOT_AUDITOR"})
+        uid = u.user_id
+        if db.query(models.CaseAuditor).filter_by(case_id=case_id, user_id=uid, role="co").first():
+            return {"ok": True, "already": True}
+        row = models.CaseAuditor(case_id=case_id, user_id=uid, role="co", assigned_by=user["uid"])
+        db.add(row)
+        _audit(db, user, "case.co_auditor.add", "case", case_id, None, {"user_id": uid})
+        db.commit()
+        return {"ok": True, "id": row.id}
+    else:
+        """N6 동반 오디터 추가 — 운영자/관리자."""
+        _get_case(db, case_id, user)
+        b = body or {}
+        uid = (b.get("user_id") or "").strip()
+        uname = (b.get("username") or "").strip()
+        u = (db.get(models.User, uid) if uid
+             else auth.find_user_by_username(db, uname) if uname else None)
+        if not u:
+            raise HTTPException(400, {"code": "USER_NOT_FOUND"})
+        if u.role != "auditor":
+            raise HTTPException(422, {"code": "NOT_AUDITOR"})
+        uid = u.user_id
+        if db.query(models.CaseAuditor).filter_by(case_id=case_id, user_id=uid, role="co").first():
+            return {"ok": True, "already": True}
+        row = models.CaseAuditor(case_id=case_id, user_id=uid, role="co", assigned_by=user["uid"])
+        db.add(row)
+        _audit(db, user, "case.co_auditor.add", "case", case_id, None, {"user_id": uid})
+        db.commit()
+        return {"ok": True, "id": row.id}
 
 
 @app.delete("/cases/{case_id}/auditors/{uid}")
@@ -11793,12 +13661,13 @@ def upload_case_document(case_id: str, body: dict = None,
                 return {"document_id": stored.document_id, "upload_id": upload_id,
                         "filename": stored.filename, "doc_type": stored.doc_type,
                         "autoparse_queued": stored.document_id in _autoparse_inflight}
-    doc_type = b.get("doc_type") or "other"
+    from .routers import preassess_edition as edition
+    supplement_item = edition.supplement_upload_hint(db, c, b) if edition.enabled() else None
+    doc_type = supplement_item["doc_type"] if supplement_item else b.get("doc_type") or "other"
     d = models.DocumentAsset(case_id=case_id, filename=fn, filename_en=_fn_en(fn), doc_type=doc_type,
                              content_b64=b64, content_type=_ctype(fn),
                              file_hash=_sha256_b64(b64), uploaded_by=user["uid"], uploader_role=user["role"],
                              fields={"_upload_id": upload_id} if upload_id else {})
-    from .routers import preassess_edition as edition
     attachment = edition.attachment_status(fn) if edition.enabled() else None
     if attachment:
         d.confidence = 0.0
@@ -11823,6 +13692,8 @@ def upload_case_document(case_id: str, body: dict = None,
     if not c.scheme_frozen:
         c.scheme_frozen = True
     db.flush()
+    if edition.enabled():
+        edition.record_supplement_upload(db, c, d, supplement_item, user)
     _audit(db, user, "document.upload", "document", d.document_id)
     # 증빙 항목에 제자리가 있으면 바로 편철 — 올려두고 어디에도 안 걸리는 문서를 없앤다
     filed = _autofile_evidence(db, case_id, d, user, allow_parse=False)
@@ -11833,7 +13704,7 @@ def upload_case_document(case_id: str, body: dict = None,
     # 사람이 유형을 정해 올렸으면 자동 파싱이 그걸 덮지 않는다 — 무엇을 낸 서류인지는
     # 올린 사람이 안다(모의심사 증거·입금증처럼 본문으로는 알 수 없는 것도 있다).
     # 본문 추출(회사명·원재료)은 그대로 하고, 유형만 보존한다.
-    queued = False if attachment else autoparse_enqueue(d.document_id, keep_doc_type=bool(b.get("doc_type")))
+    queued = False if attachment else autoparse_enqueue(d.document_id, keep_doc_type=bool(b.get("doc_type") or supplement_item))
     return {"document_id": d.document_id, "upload_id": upload_id, "filename": fn, "doc_type": d.doc_type,
             "sjph_evidence": filed, "autoparse_queued": queued}
 
@@ -13282,42 +15153,82 @@ def set_fatwa_committee(body: dict = None,
                         user=Depends(auth.require_roles("operator", "fatwa_liaison")),
                         db: Session = Depends(get_db)):
     """F05: 위원 명단 저장(전체 교체·latest-wins). 위원장 1인 필수, 총 1~7인."""
-    members = (body or {}).get("members") or []
-    _lo, _hi = (FATWA_QUORUM, FATWA_QUORUM) if _fatwa_srs(db) else (1, 7)
-    if not isinstance(members, list) or not (_lo <= len(members) <= _hi):
-        raise HTTPException(422, {"code": "BAD_MEMBERS", "hint": ("정족수 3인 고정 — 위원장 1 + 위원 2" if _lo == _hi else "1~7인 목록 필요")})
-    clean = []
-    for m in members:
-        role = str((m or {}).get("role") or "").strip()
-        name = str((m or {}).get("name") or "").strip()
-        if role not in FATWA_MEMBER_ROLES or not name:
-            raise HTTPException(422, {"code": "BAD_MEMBER_ENTRY", "allowed_roles": list(FATWA_MEMBER_ROLES)})
-        clean.append({"role": role, "name": name[:80], "title": str((m or {}).get("title") or "")[:80],
-                      "user_id": m.get("user_id"), "user": m.get("user")})
-    if sum(1 for m in clean if m["role"] == "chair") != 1:
-        raise HTTPException(422, {"code": "CHAIR_REQUIRED", "hint": "위원장(chair) 정확히 1인"})
-    keys = [("chairman" if m["role"] == "chair" else m["role"] + ":" + m["name"]) for m in clean]
-    if len(set(keys)) != len(keys):
-        raise HTTPException(422, {"code": "DUPLICATE_SEAT"})
-    seen_users = set()
-    for member in clean:
-        account = (db.get(models.User, member["user_id"]) if member.get("user_id") else
-                   auth.find_user_by_username(db, member["user"]) if member.get("user") else None)
-        if _fatwa_srs(db) or member.get("user_id") or member.get("user"):
-            if not account or account.role not in {"fatwa_liaison", "admin"}:
-                raise HTTPException(422, {"code": "COMMITTEE_ACCOUNT_REQUIRED"})
-            if account.user_id in seen_users:
-                raise HTTPException(422, {"code": "DUPLICATE_COMMITTEE_USER"})
-            seen_users.add(account.user_id)
-            member.update(user_id=account.user_id, user=account.username)
-        else:
-            member.pop("user_id")
-            member.pop("user")
-    shim = _committee_shim(user.get("org_id"))
-    sm.record_event(db, shim, "committee", "committee", FATWA_COMMITTEE_ACTION,
-                    user["role"], user["uid"], {"members": clean})
-    db.commit()
-    return {"members": clean}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """F05: 위원 명단 저장(전체 교체·latest-wins). 위원장 1인 필수, 총 1~7인."""
+        members = (body or {}).get("members") or []
+        _lo, _hi = (FATWA_QUORUM, FATWA_QUORUM) if _fatwa_srs(db) else (1, 7)
+        if not isinstance(members, list) or not (_lo <= len(members) <= _hi):
+            raise HTTPException(422, {"code": "BAD_MEMBERS", "hint": ("정족수 3인 고정 — 위원장 1 + 위원 2" if _lo == _hi else "1~7인 목록 필요")})
+        clean = []
+        for m in members:
+            role = str((m or {}).get("role") or "").strip()
+            name = str((m or {}).get("name") or "").strip()
+            if role not in FATWA_MEMBER_ROLES or not name:
+                raise HTTPException(422, {"code": "BAD_MEMBER_ENTRY", "allowed_roles": list(FATWA_MEMBER_ROLES)})
+            clean.append({"role": role, "name": name[:80], "title": str((m or {}).get("title") or "")[:80],
+                          "user_id": m.get("user_id"), "user": m.get("user")})
+        if sum(1 for m in clean if m["role"] == "chair") != 1:
+            raise HTTPException(422, {"code": "CHAIR_REQUIRED", "hint": "위원장(chair) 정확히 1인"})
+        keys = [("chairman" if m["role"] == "chair" else m["role"] + ":" + m["name"]) for m in clean]
+        if len(set(keys)) != len(keys):
+            raise HTTPException(422, {"code": "DUPLICATE_SEAT"})
+        seen_users = set()
+        for member in clean:
+            account = (db.get(models.User, member["user_id"]) if member.get("user_id") else
+                       db.query(models.User).filter_by(username=member["user"]).first() if member.get("user") else None)
+            if _fatwa_srs(db) or member.get("user_id") or member.get("user"):
+                if not account or account.role not in {"fatwa_liaison", "admin"}:
+                    raise HTTPException(422, {"code": "COMMITTEE_ACCOUNT_REQUIRED"})
+                if account.user_id in seen_users:
+                    raise HTTPException(422, {"code": "DUPLICATE_COMMITTEE_USER"})
+                seen_users.add(account.user_id)
+                member.update(user_id=account.user_id, user=account.username)
+            else:
+                member.pop("user_id")
+                member.pop("user")
+        shim = _committee_shim(user.get("org_id"))
+        sm.record_event(db, shim, "committee", "committee", FATWA_COMMITTEE_ACTION,
+                        user["role"], user["uid"], {"members": clean})
+        db.commit()
+        return {"members": clean}
+    else:
+        """F05: 위원 명단 저장(전체 교체·latest-wins). 위원장 1인 필수, 총 1~7인."""
+        members = (body or {}).get("members") or []
+        _lo, _hi = (FATWA_QUORUM, FATWA_QUORUM) if _fatwa_srs(db) else (1, 7)
+        if not isinstance(members, list) or not (_lo <= len(members) <= _hi):
+            raise HTTPException(422, {"code": "BAD_MEMBERS", "hint": ("정족수 3인 고정 — 위원장 1 + 위원 2" if _lo == _hi else "1~7인 목록 필요")})
+        clean = []
+        for m in members:
+            role = str((m or {}).get("role") or "").strip()
+            name = str((m or {}).get("name") or "").strip()
+            if role not in FATWA_MEMBER_ROLES or not name:
+                raise HTTPException(422, {"code": "BAD_MEMBER_ENTRY", "allowed_roles": list(FATWA_MEMBER_ROLES)})
+            clean.append({"role": role, "name": name[:80], "title": str((m or {}).get("title") or "")[:80],
+                          "user_id": m.get("user_id"), "user": m.get("user")})
+        if sum(1 for m in clean if m["role"] == "chair") != 1:
+            raise HTTPException(422, {"code": "CHAIR_REQUIRED", "hint": "위원장(chair) 정확히 1인"})
+        keys = [("chairman" if m["role"] == "chair" else m["role"] + ":" + m["name"]) for m in clean]
+        if len(set(keys)) != len(keys):
+            raise HTTPException(422, {"code": "DUPLICATE_SEAT"})
+        seen_users = set()
+        for member in clean:
+            account = (db.get(models.User, member["user_id"]) if member.get("user_id") else
+                       auth.find_user_by_username(db, member["user"]) if member.get("user") else None)
+            if _fatwa_srs(db) or member.get("user_id") or member.get("user"):
+                if not account or account.role not in {"fatwa_liaison", "admin"}:
+                    raise HTTPException(422, {"code": "COMMITTEE_ACCOUNT_REQUIRED"})
+                if account.user_id in seen_users:
+                    raise HTTPException(422, {"code": "DUPLICATE_COMMITTEE_USER"})
+                seen_users.add(account.user_id)
+                member.update(user_id=account.user_id, user=account.username)
+            else:
+                member.pop("user_id")
+                member.pop("user")
+        shim = _committee_shim(user.get("org_id"))
+        sm.record_event(db, shim, "committee", "committee", FATWA_COMMITTEE_ACTION,
+                        user["role"], user["uid"], {"members": clean})
+        db.commit()
+        return {"members": clean}
 
 
 @app.get("/cases/{case_id}/fatwa/sign")
@@ -14792,37 +16703,74 @@ def _build_selfdeclare_submission(db, case):
     """SEHATI self-declare 제출 패키지 조립(스키마 무변경 조인) — SIHALAL 제출 payload.
     사업자/NIB · 제품 · 원재료(positive-list 상태 포함) · 자기선언서 참조(self_declaration) ·
     pendamping 검증 · KFPH ketetapan(할랄 판정) 참조. dict 반환."""
-    rep = case.responsible_person or (case.profile_ext or {}).get("pic_name") or ""
-    prods = db.query(models.Product).filter_by(case_id=case.case_id).all()
-    mats = db.query(models.Material).filter_by(case_id=case.case_id).all()
-    sd_doc = (db.query(models.GeneratedDocument)
-              .filter_by(case_id=case.case_id, doc_type="self_declaration")
-              .order_by(models.GeneratedDocument.version.desc()).first())
-    pa = (db.query(models.PendampingAssignment).filter_by(case_id=case.case_id)
-          .order_by(models.PendampingAssignment.assigned_at.desc(), models.PendampingAssignment.assignment_id.desc()).first())
-    kfph_ev = _kfph_approve_event(db, case.case_id)
-    tiers = material_tiers.evidence_tiers(db, mats)
-    return {
-        "scheme": "self_declare",
-        "business": {"company_name": case.company_name, "nib": case.nib,
-                     "address": case.address, "responsible_person": rep},
-        "products": [{"product_id": p.product_id, "name": p.name, "category": p.category}
-                     for p in prods],
-        "materials": [{"name": m.name, "screen_status": m.screen_status,
-                       "evidence_tier": tiers[m.material_id],
-                       "matched_uid": m.matched_uid,
-                       "positive_listed": sm.positive_listed(m)} for m in mats],
-        "self_declaration": ({"gen_doc_id": sd_doc.gen_doc_id, "version": sd_doc.version,
-                              "status": sd_doc.status} if sd_doc else None),
-        "pendamping": ({"name": _pendamping_name(db, case), "decision": pa.decision,
-                        "note": pa.note,
-                        "verified_at": pa.verified_at.isoformat() if pa.verified_at else None}
-                       if pa else None),
-        "kfph_ketetapan": {"ref_no": _kfph_ref_no(case.case_id), "approved": bool(kfph_ev),
-                           "decided_by": (kfph_ev.actor_id if kfph_ev else None),
-                           "decided_at": (kfph_ev.created_at.isoformat()
-                                          if kfph_ev and kfph_ev.created_at else None)},
-    }
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """SEHATI self-declare 제출 패키지 조립(스키마 무변경 조인) — SIHALAL 제출 payload.
+        사업자/NIB · 제품 · 원재료(positive-list 상태 포함) · 자기선언서 참조(self_declaration) ·
+        pendamping 검증 · KFPH ketetapan(할랄 판정) 참조. dict 반환."""
+        rep = case.responsible_person or (case.profile_ext or {}).get("pic_name") or ""
+        prods = db.query(models.Product).filter_by(case_id=case.case_id).all()
+        mats = db.query(models.Material).filter_by(case_id=case.case_id).all()
+        sd_doc = (db.query(models.GeneratedDocument)
+                  .filter_by(case_id=case.case_id, doc_type="self_declaration")
+                  .order_by(models.GeneratedDocument.version.desc()).first())
+        pa = (db.query(models.PendampingAssignment).filter_by(case_id=case.case_id)
+              .order_by(models.PendampingAssignment.assigned_at.desc(), models.PendampingAssignment.assignment_id.desc()).first())
+        kfph_ev = _kfph_approve_event(db, case.case_id)
+        return {
+            "scheme": "self_declare",
+            "business": {"company_name": case.company_name, "nib": case.nib,
+                         "address": case.address, "responsible_person": rep},
+            "products": [{"product_id": p.product_id, "name": p.name, "category": p.category}
+                         for p in prods],
+            "materials": [{"name": m.name, "screen_status": m.screen_status,
+                           "matched_uid": m.matched_uid,
+                           "positive_listed": sm.positive_listed(m)} for m in mats],
+            "self_declaration": ({"gen_doc_id": sd_doc.gen_doc_id, "version": sd_doc.version,
+                                  "status": sd_doc.status} if sd_doc else None),
+            "pendamping": ({"name": _pendamping_name(db, case), "decision": pa.decision,
+                            "note": pa.note,
+                            "verified_at": pa.verified_at.isoformat() if pa.verified_at else None}
+                           if pa else None),
+            "kfph_ketetapan": {"ref_no": _kfph_ref_no(case.case_id), "approved": bool(kfph_ev),
+                               "decided_by": (kfph_ev.actor_id if kfph_ev else None),
+                               "decided_at": (kfph_ev.created_at.isoformat()
+                                              if kfph_ev and kfph_ev.created_at else None)},
+        }
+    else:
+        """SEHATI self-declare 제출 패키지 조립(스키마 무변경 조인) — SIHALAL 제출 payload.
+        사업자/NIB · 제품 · 원재료(positive-list 상태 포함) · 자기선언서 참조(self_declaration) ·
+        pendamping 검증 · KFPH ketetapan(할랄 판정) 참조. dict 반환."""
+        rep = case.responsible_person or (case.profile_ext or {}).get("pic_name") or ""
+        prods = db.query(models.Product).filter_by(case_id=case.case_id).all()
+        mats = db.query(models.Material).filter_by(case_id=case.case_id).all()
+        sd_doc = (db.query(models.GeneratedDocument)
+                  .filter_by(case_id=case.case_id, doc_type="self_declaration")
+                  .order_by(models.GeneratedDocument.version.desc()).first())
+        pa = (db.query(models.PendampingAssignment).filter_by(case_id=case.case_id)
+              .order_by(models.PendampingAssignment.assigned_at.desc(), models.PendampingAssignment.assignment_id.desc()).first())
+        kfph_ev = _kfph_approve_event(db, case.case_id)
+        tiers = material_tiers.evidence_tiers(db, mats)
+        return {
+            "scheme": "self_declare",
+            "business": {"company_name": case.company_name, "nib": case.nib,
+                         "address": case.address, "responsible_person": rep},
+            "products": [{"product_id": p.product_id, "name": p.name, "category": p.category}
+                         for p in prods],
+            "materials": [{"name": m.name, "screen_status": m.screen_status,
+                           "evidence_tier": tiers[m.material_id],
+                           "matched_uid": m.matched_uid,
+                           "positive_listed": sm.positive_listed(m)} for m in mats],
+            "self_declaration": ({"gen_doc_id": sd_doc.gen_doc_id, "version": sd_doc.version,
+                                  "status": sd_doc.status} if sd_doc else None),
+            "pendamping": ({"name": _pendamping_name(db, case), "decision": pa.decision,
+                            "note": pa.note,
+                            "verified_at": pa.verified_at.isoformat() if pa.verified_at else None}
+                           if pa else None),
+            "kfph_ketetapan": {"ref_no": _kfph_ref_no(case.case_id), "approved": bool(kfph_ev),
+                               "decided_by": (kfph_ev.actor_id if kfph_ev else None),
+                               "decided_at": (kfph_ev.created_at.isoformat()
+                                              if kfph_ev and kfph_ev.created_at else None)},
+        }
 
 
 @app.post("/cases/{case_id}/sihalal/submit")
@@ -15601,41 +17549,78 @@ def pathway_assess(case_id: str, user=Depends(auth.get_current_user), db: Sessio
 @app.post("/cases/{case_id}/pathway/confirm")
 def pathway_confirm(case_id: str, body: schemas.PathwayConfirm,
                     user=Depends(auth.require_roles("consultant")), db: Session = Depends(get_db)):
-    c = _get_case(db, case_id, user)
-    # 구제 경로(G1 수정 이전 제출분): consultant_review에 pathway 미확정으로 걸린 케이스는
-    # 상태 전이 없이 pathway 라벨만 확정 허용(reguler 한정 — 자기선언 전환은 반려→재제출 경유).
-    if c.status == "consultant_review" and c.pathway in ("undetermined", None, ""):
-        if body.pathway == "self_declare":
-            raise HTTPException(409, {"code": "PATHWAY_LOCKED_USE_RETURN",
-                                      "hint": "자기선언 전환은 신청 반려(return-application) 후 재제출로 경로판정을 거치세요."})
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        c = _get_case(db, case_id, user)
+        # 구제 경로(G1 수정 이전 제출분): consultant_review에 pathway 미확정으로 걸린 케이스는
+        # 상태 전이 없이 pathway 라벨만 확정 허용(reguler 한정 — 자기선언 전환은 반려→재제출 경유).
+        if c.status == "consultant_review" and c.pathway in ("undetermined", None, ""):
+            if body.pathway == "self_declare":
+                raise HTTPException(409, {"code": "PATHWAY_LOCKED_USE_RETURN",
+                                          "hint": "자기선언 전환은 신청 반려(return-application) 후 재제출로 경로판정을 거치세요."})
+            a = sm.assess_pathway(db, c)
+            c.risk_category = a["risk_category"]
+            c.pathway = "reguler"
+            sm.record_event(db, c, c.status, c.status, "pathway.confirm", user["role"], user["uid"],
+                            {"pathway": "reguler", "repair": True, "override_reason": body.override_reason})
+            db.commit()
+            return {"pathway": c.pathway, "next_state": c.status, "assessment": a}
+        if c.status != "pathway_determination":
+            raise HTTPException(409, {"code": "WRONG_STATE", "need": "pathway_determination", "have": c.status})
         a = sm.assess_pathway(db, c)
         c.risk_category = a["risk_category"]
-        c.pathway = "reguler"
-        sm.record_event(db, c, c.status, c.status, "pathway.confirm", user["role"], user["uid"],
-                        {"pathway": "reguler", "repair": True, "override_reason": body.override_reason})
+        if body.pathway == "self_declare":
+            target = "self_declare_eligible"
+        else:
+            target = ("supplementation_required"
+                      if a["critical_ingredient_count"] > 0 or not a["evidence_complete"]
+                      else "consultant_review")
+        ok, blockers = sm.can_transition(db, c, target)
+        if not ok:
+            raise HTTPException(409, {"code": "TRANSITION_BLOCKED", "blockers": blockers})
+        frm = c.status
+        sm.apply_side_effects(c, target)
+        c.status = target
+        sm.record_event(db, c, frm, target, "pathway.confirm", user["role"], user["uid"],
+                        {"pathway": body.pathway, "override_reason": body.override_reason})
+        warnings = _selfdeclare_entry_warn(db, c, user) if target == "self_declare_eligible" else []
         db.commit()
-        return {"pathway": c.pathway, "next_state": c.status, "assessment": a}
-    if c.status != "pathway_determination":
-        raise HTTPException(409, {"code": "WRONG_STATE", "need": "pathway_determination", "have": c.status})
-    a = sm.assess_pathway(db, c)
-    c.risk_category = a["risk_category"]
-    if body.pathway == "self_declare":
-        target = "self_declare_eligible"
+        return {"pathway": c.pathway, "next_state": target, "assessment": a, "warnings": warnings}
     else:
-        target = ("supplementation_required"
-                  if a["preassessment_blockers"]
-                  else "consultant_review")
-    ok, blockers = sm.can_transition(db, c, target)
-    if not ok:
-        raise HTTPException(409, {"code": "TRANSITION_BLOCKED", "blockers": blockers})
-    frm = c.status
-    sm.apply_side_effects(c, target)
-    c.status = target
-    sm.record_event(db, c, frm, target, "pathway.confirm", user["role"], user["uid"],
-                    {"pathway": body.pathway, "override_reason": body.override_reason})
-    warnings = _selfdeclare_entry_warn(db, c, user) if target == "self_declare_eligible" else []
-    db.commit()
-    return {"pathway": c.pathway, "next_state": target, "assessment": a, "warnings": warnings}
+        c = _get_case(db, case_id, user)
+        # 구제 경로(G1 수정 이전 제출분): consultant_review에 pathway 미확정으로 걸린 케이스는
+        # 상태 전이 없이 pathway 라벨만 확정 허용(reguler 한정 — 자기선언 전환은 반려→재제출 경유).
+        if c.status == "consultant_review" and c.pathway in ("undetermined", None, ""):
+            if body.pathway == "self_declare":
+                raise HTTPException(409, {"code": "PATHWAY_LOCKED_USE_RETURN",
+                                          "hint": "자기선언 전환은 신청 반려(return-application) 후 재제출로 경로판정을 거치세요."})
+            a = sm.assess_pathway(db, c)
+            c.risk_category = a["risk_category"]
+            c.pathway = "reguler"
+            sm.record_event(db, c, c.status, c.status, "pathway.confirm", user["role"], user["uid"],
+                            {"pathway": "reguler", "repair": True, "override_reason": body.override_reason})
+            db.commit()
+            return {"pathway": c.pathway, "next_state": c.status, "assessment": a}
+        if c.status != "pathway_determination":
+            raise HTTPException(409, {"code": "WRONG_STATE", "need": "pathway_determination", "have": c.status})
+        a = sm.assess_pathway(db, c)
+        c.risk_category = a["risk_category"]
+        if body.pathway == "self_declare":
+            target = "self_declare_eligible"
+        else:
+            target = ("supplementation_required"
+                      if a["preassessment_blockers"]
+                      else "consultant_review")
+        ok, blockers = sm.can_transition(db, c, target)
+        if not ok:
+            raise HTTPException(409, {"code": "TRANSITION_BLOCKED", "blockers": blockers})
+        frm = c.status
+        sm.apply_side_effects(c, target)
+        c.status = target
+        sm.record_event(db, c, frm, target, "pathway.confirm", user["role"], user["uid"],
+                        {"pathway": body.pathway, "override_reason": body.override_reason})
+        warnings = _selfdeclare_entry_warn(db, c, user) if target == "self_declare_eligible" else []
+        db.commit()
+        return {"pathway": c.pathway, "next_state": target, "assessment": a, "warnings": warnings}
 
 
 # ── P0-3: 사전심사 오디터 회신 루프 — 스키마 무변경, WorkflowEvent(latest-wins)로 저장 ──
@@ -15713,7 +17698,7 @@ def preassess_doc_request(case_id: str, body: schemas.PreassessDocRequestReq,
     return _do_preassess_doc_request(db, c, user, body)
 
 
-def _do_preassess_doc_request(db, c, user, body, *, commit=True):
+def _do_preassess_doc_request(db, c, user, body, *, commit=True, request_context=None):
     """기존 요청과 전용판 확정이 같은 회차·알림 로직을 사용한다."""
     case_id = c.case_id
     items = body.items or []
@@ -15726,7 +17711,7 @@ def _do_preassess_doc_request(db, c, user, body, *, commit=True):
     rnd = prior + 1
     msg = (body.message or "").strip()
     sm.record_event(db, c, c.status, c.status, "preassess.doc_request", user["role"], user["uid"],
-                    {"items": items, "message": msg, "round": rnd})
+                    {"items": items, "message": msg, "round": rnd, **(request_context or {})})
     _notify(db, c, "preassess.doc_request", body=msg, role="applicant",
             msg=("preassess.doc_request", {}))
     if commit:
@@ -16193,18 +18178,43 @@ def assign_pendamping(case_id: str, body: schemas.PendampingAssign,
     배정 대상이 실제로 있는 사람인지, 역할이 맞는지 확인한다. 종전에는 아무 문자열이나
     받아 저장했다 — 오타난 id 로 배정하면 '배정은 됐는데 아무도 못 보는' 상태가 되고,
     자기선언 경로의 검증 단계에서야 드러난다(오디터 배정 경로는 이미 확인하고 있었다)."""
-    _get_case(db, case_id, user)
-    c = _guard_case_mutation(db, case_id)
-    uid = (body.pendamping_id or "").strip()
-    pu = db.get(models.User, uid) or auth.find_user_by_username(db, uid)
-    if not pu or pu.role != "pendamping_pph":
-        raise HTTPException(404, {"code": "PENDAMPING_NOT_FOUND", "given": uid})
-    if c.pathway == "self_declare" and c.fatwa_status == "approved":
-        _invalidate_case_review(db, c, "Pendamping assignment replaced", user)
-    pa = models.PendampingAssignment(case_id=case_id, pendamping_id=pu.user_id)
-    db.add(pa)
-    db.commit()
-    return {"assignment_id": pa.assignment_id}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """동반자(pendamping) 배정.
+
+        배정 대상이 실제로 있는 사람인지, 역할이 맞는지 확인한다. 종전에는 아무 문자열이나
+        받아 저장했다 — 오타난 id 로 배정하면 '배정은 됐는데 아무도 못 보는' 상태가 되고,
+        자기선언 경로의 검증 단계에서야 드러난다(오디터 배정 경로는 이미 확인하고 있었다)."""
+        _get_case(db, case_id, user)
+        c = _guard_case_mutation(db, case_id)
+        uid = (body.pendamping_id or "").strip()
+        pu = db.query(models.User).filter(
+            or_(models.User.user_id == uid, models.User.username == uid)).first()
+        if not pu or pu.role != "pendamping_pph":
+            raise HTTPException(404, {"code": "PENDAMPING_NOT_FOUND", "given": uid})
+        if c.pathway == "self_declare" and c.fatwa_status == "approved":
+            _invalidate_case_review(db, c, "Pendamping assignment replaced", user)
+        pa = models.PendampingAssignment(case_id=case_id, pendamping_id=pu.user_id)
+        db.add(pa)
+        db.commit()
+        return {"assignment_id": pa.assignment_id}
+    else:
+        """동반자(pendamping) 배정.
+
+        배정 대상이 실제로 있는 사람인지, 역할이 맞는지 확인한다. 종전에는 아무 문자열이나
+        받아 저장했다 — 오타난 id 로 배정하면 '배정은 됐는데 아무도 못 보는' 상태가 되고,
+        자기선언 경로의 검증 단계에서야 드러난다(오디터 배정 경로는 이미 확인하고 있었다)."""
+        _get_case(db, case_id, user)
+        c = _guard_case_mutation(db, case_id)
+        uid = (body.pendamping_id or "").strip()
+        pu = db.get(models.User, uid) or auth.find_user_by_username(db, uid)
+        if not pu or pu.role != "pendamping_pph":
+            raise HTTPException(404, {"code": "PENDAMPING_NOT_FOUND", "given": uid})
+        if c.pathway == "self_declare" and c.fatwa_status == "approved":
+            _invalidate_case_review(db, c, "Pendamping assignment replaced", user)
+        pa = models.PendampingAssignment(case_id=case_id, pendamping_id=pu.user_id)
+        db.add(pa)
+        db.commit()
+        return {"assignment_id": pa.assignment_id}
 
 
 @app.post("/cases/{case_id}/pendamping/verify")
@@ -16475,45 +18485,86 @@ def ingredient_suggest(q: str = "", user=Depends(auth.get_current_user),
 def export_case_json(case_id: str, user=Depends(auth.get_current_user),
                      db: Session = Depends(get_db)):
     """케이스 전체 데이터 JSON 번들 — S4-3 SIHALAL/외부 연동 + 검수용."""
-    c = _get_case(db, case_id, user)
-    prods = db.query(models.Product).filter_by(case_id=case_id).all()
-    mats = db.query(models.Material).filter_by(case_id=case_id).all()
-    tiers = material_tiers.evidence_tiers(db, mats)
-    findings = db.query(models.AuditFinding).filter_by(case_id=case_id).all()
-    fw = db.query(models.FatwaDecision).filter_by(case_id=case_id).first()
-    cert = _own_cert(db, case_id)
-    cl_items = db.query(models.OnsiteChecklist).filter_by(case_id=case_id).all()
-    pool = db.query(models.AuditorPool).filter_by(case_id=case_id).all()
-    invs = db.query(models.Invoice).filter_by(case_id=case_id).all()
-    return {
-        "export_version": "1.0",
-        "case": {"case_id": c.case_id, "org_id": c.org_id, "company_name": c.company_name,
-                 "nib": c.nib, "status": c.status, "pathway": c.pathway,
-                 "is_msme": c.is_msme, "fatwa_status": c.fatwa_status,
-                 "scope_frozen": c.scope_frozen, "created_at": str(c.created_at)},
-        "products": [{"product_id": p.product_id, "name": p.name, "category": p.category}
-                     for p in prods],
-        "materials": [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
-                       "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
-                       "cert_no": m.cert_no, "screen_result": m.screen_result,
-                       "evidence_tier": tiers[m.material_id],
-                       "screen_status": m.screen_status, "evidence_provided": m.evidence_provided}
-                      for m in mats],
-        "audit_findings": [{"finding_id": f.finding_id, "area": f.area, "finding": f.finding,
-                            "severity": f.severity, "status": f.status, "due_date": f.due_date}
-                           for f in findings],
-        "fatwa": {"decision": fw.decision if fw else None,
-                  "committee_head": fw.committee_head if fw else None,
-                  "product_scope": fw.product_scope if fw else None} if fw else None,
-        "certificate": {"certificate_no": cert.certificate_no, "issue_date": cert.issue_date,
-                        "expiry_date": cert.expiry_date, "scope": cert.scope} if cert else None,
-        "onsite_checklist": [{"item_key": x.item_key, "result": x.result, "note": x.note}
-                             for x in cl_items],
-        "auditor_pool": [{"name": x.name, "cert_no": x.cert_no, "role_in_team": x.role_in_team}
-                         for x in pool],
-        "invoices": [{"invoice_no": i.invoice_no, "service_type": i.service_type,
-                      "total": i.total, "status": i.status} for i in invs],
-    }
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """케이스 전체 데이터 JSON 번들 — S4-3 SIHALAL/외부 연동 + 검수용."""
+        c = _get_case(db, case_id, user)
+        prods = db.query(models.Product).filter_by(case_id=case_id).all()
+        mats = db.query(models.Material).filter_by(case_id=case_id).all()
+        findings = db.query(models.AuditFinding).filter_by(case_id=case_id).all()
+        fw = db.query(models.FatwaDecision).filter_by(case_id=case_id).first()
+        cert = _own_cert(db, case_id)
+        cl_items = db.query(models.OnsiteChecklist).filter_by(case_id=case_id).all()
+        pool = db.query(models.AuditorPool).filter_by(case_id=case_id).all()
+        invs = db.query(models.Invoice).filter_by(case_id=case_id).all()
+        return {
+            "export_version": "1.0",
+            "case": {"case_id": c.case_id, "org_id": c.org_id, "company_name": c.company_name,
+                     "nib": c.nib, "status": c.status, "pathway": c.pathway,
+                     "is_msme": c.is_msme, "fatwa_status": c.fatwa_status,
+                     "scope_frozen": c.scope_frozen, "created_at": str(c.created_at)},
+            "products": [{"product_id": p.product_id, "name": p.name, "category": p.category}
+                         for p in prods],
+            "materials": [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
+                           "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
+                           "cert_no": m.cert_no, "screen_result": m.screen_result,
+                           "screen_status": m.screen_status, "evidence_provided": m.evidence_provided}
+                          for m in mats],
+            "audit_findings": [{"finding_id": f.finding_id, "area": f.area, "finding": f.finding,
+                                "severity": f.severity, "status": f.status, "due_date": f.due_date}
+                               for f in findings],
+            "fatwa": {"decision": fw.decision if fw else None,
+                      "committee_head": fw.committee_head if fw else None,
+                      "product_scope": fw.product_scope if fw else None} if fw else None,
+            "certificate": {"certificate_no": cert.certificate_no, "issue_date": cert.issue_date,
+                            "expiry_date": cert.expiry_date, "scope": cert.scope} if cert else None,
+            "onsite_checklist": [{"item_key": x.item_key, "result": x.result, "note": x.note}
+                                 for x in cl_items],
+            "auditor_pool": [{"name": x.name, "cert_no": x.cert_no, "role_in_team": x.role_in_team}
+                             for x in pool],
+            "invoices": [{"invoice_no": i.invoice_no, "service_type": i.service_type,
+                          "total": i.total, "status": i.status} for i in invs],
+        }
+    else:
+        """케이스 전체 데이터 JSON 번들 — S4-3 SIHALAL/외부 연동 + 검수용."""
+        c = _get_case(db, case_id, user)
+        prods = db.query(models.Product).filter_by(case_id=case_id).all()
+        mats = db.query(models.Material).filter_by(case_id=case_id).all()
+        tiers = material_tiers.evidence_tiers(db, mats)
+        findings = db.query(models.AuditFinding).filter_by(case_id=case_id).all()
+        fw = db.query(models.FatwaDecision).filter_by(case_id=case_id).first()
+        cert = _own_cert(db, case_id)
+        cl_items = db.query(models.OnsiteChecklist).filter_by(case_id=case_id).all()
+        pool = db.query(models.AuditorPool).filter_by(case_id=case_id).all()
+        invs = db.query(models.Invoice).filter_by(case_id=case_id).all()
+        return {
+            "export_version": "1.0",
+            "case": {"case_id": c.case_id, "org_id": c.org_id, "company_name": c.company_name,
+                     "nib": c.nib, "status": c.status, "pathway": c.pathway,
+                     "is_msme": c.is_msme, "fatwa_status": c.fatwa_status,
+                     "scope_frozen": c.scope_frozen, "created_at": str(c.created_at)},
+            "products": [{"product_id": p.product_id, "name": p.name, "category": p.category}
+                         for p in prods],
+            "materials": [{"material_id": m.material_id, "name": m.name, "e_number": m.e_number,
+                           "mat_type": m.mat_type, "source": m.source, "supplier": m.supplier,
+                           "cert_no": m.cert_no, "screen_result": m.screen_result,
+                           "evidence_tier": tiers[m.material_id],
+                           "screen_status": m.screen_status, "evidence_provided": m.evidence_provided}
+                          for m in mats],
+            "audit_findings": [{"finding_id": f.finding_id, "area": f.area, "finding": f.finding,
+                                "severity": f.severity, "status": f.status, "due_date": f.due_date}
+                               for f in findings],
+            "fatwa": {"decision": fw.decision if fw else None,
+                      "committee_head": fw.committee_head if fw else None,
+                      "product_scope": fw.product_scope if fw else None} if fw else None,
+            "certificate": {"certificate_no": cert.certificate_no, "issue_date": cert.issue_date,
+                            "expiry_date": cert.expiry_date, "scope": cert.scope} if cert else None,
+            "onsite_checklist": [{"item_key": x.item_key, "result": x.result, "note": x.note}
+                                 for x in cl_items],
+            "auditor_pool": [{"name": x.name, "cert_no": x.cert_no, "role_in_team": x.role_in_team}
+                             for x in pool],
+            "invoices": [{"invoice_no": i.invoice_no, "service_type": i.service_type,
+                          "total": i.total, "status": i.status} for i in invs],
+        }
 
 
 # ---------- 솔루션 개선 피드백 게시판(전역) ----------

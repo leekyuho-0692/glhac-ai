@@ -1,4 +1,6 @@
 """Domain router extracted from app/main.py (dynamic_menu)."""
+
+import os
 from fastapi import APIRouter
 
 from .. import main as _m
@@ -295,48 +297,92 @@ def _ensure_admin_preassess_menu(db):
 
 def seed_menus(db):
     """현행 메뉴 구조(menu_seed.json)를 DB에 시드 — idempotent. 설계서 §10 마이그레이션."""
-    import json as _json
-    if db.query(models.SysMenu).first():
-        _m._ensure_menu_assign(db)   # 이미 시드됨 — 관리 메뉴만 보강(사이드바 노출)
-        _m._ensure_my_menu(db)       # '내 메뉴 설정'(개인화) 보강
-        _m._ensure_approvals_menu(db)  # '승인함'(2인 승인) 보강
-        _m._fix_report_route(db)     # '보고서' 메뉴가 파트와로 가던 라우팅 교정
-        _m._ensure_consultant_menus(db)   # 영업(유치)·컨설턴트 관리 화면
-        _m._ensure_inquiry_menu(db)       # '홈페이지 문의함'(익명 게시판)
-        _m._ensure_apply_menus(db)        # 제품/로지스틱 신청 분리
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """현행 메뉴 구조(menu_seed.json)를 DB에 시드 — idempotent. 설계서 §10 마이그레이션."""
+        import json as _json
+        if db.query(models.SysMenu).first():
+            _m._ensure_menu_assign(db)   # 이미 시드됨 — 관리 메뉴만 보강(사이드바 노출)
+            _m._ensure_my_menu(db)       # '내 메뉴 설정'(개인화) 보강
+            _m._ensure_approvals_menu(db)  # '승인함'(2인 승인) 보강
+            _m._fix_report_route(db)     # '보고서' 메뉴가 파트와로 가던 라우팅 교정
+            _m._ensure_consultant_menus(db)   # 영업(유치)·컨설턴트 관리 화면
+            _m._ensure_inquiry_menu(db)       # '홈페이지 문의함'(익명 게시판)
+            _m._ensure_apply_menus(db)        # 제품/로지스틱 신청 분리
+            return
+        path = os.path.join(os.path.dirname(_m.__file__), "menu_seed.json")
+        if not os.path.exists(path):
+            return
+        data = _json.load(open(path, encoding="utf-8"))
+        code2id = {}
+        for m in data["menus"]:
+            mid = models.uid()
+            code2id[m["menu_code"]] = mid
+            db.add(models.SysMenu(menu_id=mid, menu_code=m["menu_code"], menu_depth=m["depth"],
+                                  menu_type=m["type"], route_path=m.get("route"), icon_name=m.get("icon"),
+                                  default_sort_order=m["sort"]))
+            for lang, name in (m.get("i18n") or {}).items():
+                db.add(models.SysMenuI18n(menu_id=mid, language_code=lang, menu_name=name))
+        db.flush()
+        for m in data["menus"]:
+            if m.get("parent"):
+                row = db.get(models.SysMenu, code2id[m["menu_code"]])
+                row.parent_menu_id = code2id.get(m["parent"])
+        for rm in data["role_menu"]:
+            mid = code2id.get(rm["menu_code"])
+            if mid:
+                db.add(models.SysRoleMenu(role_id=rm["role"], menu_id=mid, sort_order=rm["sort"]))
+        db.commit()
+        _m._ensure_menu_assign(db)   # 신규 시드에도 '메뉴 배정 관리' 사이드바 노출
+        _m._ensure_my_menu(db)       # '내 메뉴 설정'(개인화) 사이드바 노출
+        _m._ensure_approvals_menu(db)  # '승인함'(2인 승인) 사이드바 노출
+        _m._fix_report_route(db)
+        _m._ensure_consultant_menus(db)
+        _m._ensure_inquiry_menu(db)
+        _m._ensure_apply_menus(db)
+    else:
+        """현행 메뉴 구조(menu_seed.json)를 DB에 시드 — idempotent. 설계서 §10 마이그레이션."""
+        import json as _json
+        if db.query(models.SysMenu).first():
+            _m._ensure_menu_assign(db)   # 이미 시드됨 — 관리 메뉴만 보강(사이드바 노출)
+            _m._ensure_my_menu(db)       # '내 메뉴 설정'(개인화) 보강
+            _m._ensure_approvals_menu(db)  # '승인함'(2인 승인) 보강
+            _m._fix_report_route(db)     # '보고서' 메뉴가 파트와로 가던 라우팅 교정
+            _m._ensure_consultant_menus(db)   # 영업(유치)·컨설턴트 관리 화면
+            _m._ensure_inquiry_menu(db)       # '홈페이지 문의함'(익명 게시판)
+            _m._ensure_apply_menus(db)        # 제품/로지스틱 신청 분리
+            _m._ensure_admin_preassess_menu(db)
+            return
+        path = os.path.join(os.path.dirname(_m.__file__), "menu_seed.json")
+        if not os.path.exists(path):
+            return
+        data = _json.load(open(path, encoding="utf-8"))
+        code2id = {}
+        for m in data["menus"]:
+            mid = models.uid()
+            code2id[m["menu_code"]] = mid
+            db.add(models.SysMenu(menu_id=mid, menu_code=m["menu_code"], menu_depth=m["depth"],
+                                  menu_type=m["type"], route_path=m.get("route"), icon_name=m.get("icon"),
+                                  default_sort_order=m["sort"]))
+            for lang, name in (m.get("i18n") or {}).items():
+                db.add(models.SysMenuI18n(menu_id=mid, language_code=lang, menu_name=name))
+        db.flush()
+        for m in data["menus"]:
+            if m.get("parent"):
+                row = db.get(models.SysMenu, code2id[m["menu_code"]])
+                row.parent_menu_id = code2id.get(m["parent"])
+        for rm in data["role_menu"]:
+            mid = code2id.get(rm["menu_code"])
+            if mid:
+                db.add(models.SysRoleMenu(role_id=rm["role"], menu_id=mid, sort_order=rm["sort"]))
+        db.commit()
+        _m._ensure_menu_assign(db)   # 신규 시드에도 '메뉴 배정 관리' 사이드바 노출
+        _m._ensure_my_menu(db)       # '내 메뉴 설정'(개인화) 사이드바 노출
+        _m._ensure_approvals_menu(db)  # '승인함'(2인 승인) 사이드바 노출
+        _m._fix_report_route(db)
+        _m._ensure_consultant_menus(db)
+        _m._ensure_inquiry_menu(db)
+        _m._ensure_apply_menus(db)
         _m._ensure_admin_preassess_menu(db)
-        return
-    path = os.path.join(os.path.dirname(_m.__file__), "menu_seed.json")
-    if not os.path.exists(path):
-        return
-    data = _json.load(open(path, encoding="utf-8"))
-    code2id = {}
-    for m in data["menus"]:
-        mid = models.uid()
-        code2id[m["menu_code"]] = mid
-        db.add(models.SysMenu(menu_id=mid, menu_code=m["menu_code"], menu_depth=m["depth"],
-                              menu_type=m["type"], route_path=m.get("route"), icon_name=m.get("icon"),
-                              default_sort_order=m["sort"]))
-        for lang, name in (m.get("i18n") or {}).items():
-            db.add(models.SysMenuI18n(menu_id=mid, language_code=lang, menu_name=name))
-    db.flush()
-    for m in data["menus"]:
-        if m.get("parent"):
-            row = db.get(models.SysMenu, code2id[m["menu_code"]])
-            row.parent_menu_id = code2id.get(m["parent"])
-    for rm in data["role_menu"]:
-        mid = code2id.get(rm["menu_code"])
-        if mid:
-            db.add(models.SysRoleMenu(role_id=rm["role"], menu_id=mid, sort_order=rm["sort"]))
-    db.commit()
-    _m._ensure_menu_assign(db)   # 신규 시드에도 '메뉴 배정 관리' 사이드바 노출
-    _m._ensure_my_menu(db)       # '내 메뉴 설정'(개인화) 사이드바 노출
-    _m._ensure_approvals_menu(db)  # '승인함'(2인 승인) 사이드바 노출
-    _m._fix_report_route(db)
-    _m._ensure_consultant_menus(db)
-    _m._ensure_inquiry_menu(db)
-    _m._ensure_apply_menus(db)
-    _m._ensure_admin_preassess_menu(db)
 
 
 _BR2ROLE_MENU = {"applicant": "client", "consultant": "consultant", "auditor": "auditor",

@@ -1,4 +1,6 @@
 """Domain router extracted from app/main.py (auditor_ops)."""
+
+import os
 from fastapi import APIRouter
 
 from .. import main as _m
@@ -986,50 +988,96 @@ def _preassess_dossier(db, c, lang="ko"):
     · materials: 원재료별 판정·근거·필요증빙·대체재·소스문서(원문 링크) — BLOCK→NEEDS_EVIDENCE→CLEARED 순
     · documents: 문서별 분류·신뢰도·추출필드·검수상태 — rejected→rework→pending→approved 순
     """
-    case_id = c.case_id
-    rep = _m._material_report(db, c, lang=lang)
-    from .. import doc_request, material_tiers
-    certificates = material_tiers.case_certificates(db, case_id)
-    ontology_index = material_tiers.ontology_index(db)
-    materials = {m.material_id: m for m in db.query(models.Material).filter_by(case_id=case_id)}
-    labels, _ = doc_request._labels(lang)
-    for row in rep["materials"]:
-        tier, codes = doc_request.material_requirements(db, materials[row["material_id"]],
-            certificates_by_material=certificates, ontology_index=ontology_index)
-        row.update(evidence_tier=tier, required_evidence_codes=codes,
-                   required_evidence=[labels.get(code, code) for code in codes])
-    mats = sorted(rep["materials"],
-                  key=lambda m: (_m._NEG_RANK.get(m.get("verdict"), 9), -(1 if m.get("najis") else 0),
-                                 (m.get("name") or "")))
-    from ..intake import DOC_KO
-    docs = []
-    for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
-        docs.append({"document_id": d.document_id, "filename": d.filename,
-                     "filename_en": d.filename_en,
-                     "doc_type": d.doc_type, "doc_type_ko": DOC_KO.get(d.doc_type, d.doc_type),
-                     "confidence": d.confidence, "fields": d.fields or {},
-                     "excerpt": (d.text_excerpt or "")[:1200],
-                     "review_status": d.review_status, "review_note": d.review_note, "has_file": bool(d.content_b64),
-                     "material_id": d.material_id, "file_hash": d.file_hash,
-                     "uploaded_by": d.uploaded_by, "uploader_role": d.uploader_role,
-                     "captured_at": d.captured_at,
-                     "created_at": d.created_at.isoformat() if d.created_at else None})
-    docs.sort(key=lambda x: (_m._DOC_NEG_RANK.get(x["review_status"], 2),
-                             (x["confidence"] or 0), x["filename"] or ""))
-    return {"case_id": case_id, "company": _m._preassess_company(db, c),
-            "factories": _m._preassess_factories(db, c),
-            "materials": mats, "summary": rep["summary"],
-            "quantitative": rep.get("quantitative") or [],
-            "quant_fail": rep.get("quant_fail", 0),
-            "quant_review": rep.get("quant_review", 0),
-            "quant_verdict": rep.get("quant_verdict", "unknown"),
-            "documents": docs,
-            "doc_counts": {"total": len(docs),
-                           "negative": sum(1 for d in docs if d["review_status"] in ("rejected", "rework")),
-                           "pending": sum(1 for d in docs if not d["review_status"] or d["review_status"] == "pending"),
-                           "approved": sum(1 for d in docs if d["review_status"] == "approved")},
-            "review": _m._preassess_review_latest(db, case_id),
-            "doc_requests": _m._preassess_doc_requests(db, case_id)}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """사전심사 심사자 뷰 종합 데이터 — 기업/공장 상세 + 문서·재료 분석(부정 우선 정렬).
+
+        · materials: 원재료별 판정·근거·필요증빙·대체재·소스문서(원문 링크) — BLOCK→NEEDS_EVIDENCE→CLEARED 순
+        · documents: 문서별 분류·신뢰도·추출필드·검수상태 — rejected→rework→pending→approved 순
+        """
+        case_id = c.case_id
+        rep = _m._material_report(db, c, lang=lang)
+        mats = sorted(rep["materials"],
+                      key=lambda m: (_m._NEG_RANK.get(m.get("verdict"), 9), -(1 if m.get("najis") else 0),
+                                     (m.get("name") or "")))
+        from ..intake import DOC_KO
+        docs = []
+        for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
+            docs.append({"document_id": d.document_id, "filename": d.filename,
+                         "filename_en": d.filename_en,
+                         "doc_type": d.doc_type, "doc_type_ko": DOC_KO.get(d.doc_type, d.doc_type),
+                         "confidence": d.confidence, "fields": d.fields or {},
+                         "excerpt": (d.text_excerpt or "")[:1200],
+                         "review_status": d.review_status, "review_note": d.review_note, "has_file": bool(d.content_b64),
+                         "material_id": d.material_id, "file_hash": d.file_hash,
+                         "uploaded_by": d.uploaded_by, "uploader_role": d.uploader_role,
+                         "captured_at": d.captured_at,
+                         "created_at": d.created_at.isoformat() if d.created_at else None})
+        docs.sort(key=lambda x: (_m._DOC_NEG_RANK.get(x["review_status"], 2),
+                                 (x["confidence"] or 0), x["filename"] or ""))
+        return {"case_id": case_id, "company": _m._preassess_company(db, c),
+                "factories": _m._preassess_factories(db, c),
+                "materials": mats, "summary": rep["summary"],
+                "quantitative": rep.get("quantitative") or [],
+                "quant_fail": rep.get("quant_fail", 0),
+                "quant_review": rep.get("quant_review", 0),
+                "quant_verdict": rep.get("quant_verdict", "unknown"),
+                "documents": docs,
+                "doc_counts": {"total": len(docs),
+                               "negative": sum(1 for d in docs if d["review_status"] in ("rejected", "rework")),
+                               "pending": sum(1 for d in docs if not d["review_status"] or d["review_status"] == "pending"),
+                               "approved": sum(1 for d in docs if d["review_status"] == "approved")},
+                "review": _m._preassess_review_latest(db, case_id),
+                "doc_requests": _m._preassess_doc_requests(db, case_id)}
+    else:
+        """사전심사 심사자 뷰 종합 데이터 — 기업/공장 상세 + 문서·재료 분석(부정 우선 정렬).
+
+        · materials: 원재료별 판정·근거·필요증빙·대체재·소스문서(원문 링크) — BLOCK→NEEDS_EVIDENCE→CLEARED 순
+        · documents: 문서별 분류·신뢰도·추출필드·검수상태 — rejected→rework→pending→approved 순
+        """
+        case_id = c.case_id
+        rep = _m._material_report(db, c, lang=lang)
+        from .. import doc_request, material_tiers
+        certificates = material_tiers.case_certificates(db, case_id)
+        ontology_index = material_tiers.ontology_index(db)
+        materials = {m.material_id: m for m in db.query(models.Material).filter_by(case_id=case_id)}
+        labels, _ = doc_request._labels(lang)
+        for row in rep["materials"]:
+            tier, codes = doc_request.material_requirements(db, materials[row["material_id"]],
+                certificates_by_material=certificates, ontology_index=ontology_index)
+            row.update(evidence_tier=tier, required_evidence_codes=codes,
+                       required_evidence=[labels.get(code, code) for code in codes])
+        mats = sorted(rep["materials"],
+                      key=lambda m: (_m._NEG_RANK.get(m.get("verdict"), 9), -(1 if m.get("najis") else 0),
+                                     (m.get("name") or "")))
+        from ..intake import DOC_KO
+        docs = []
+        for d in db.query(models.DocumentAsset).filter_by(case_id=case_id).all():
+            docs.append({"document_id": d.document_id, "filename": d.filename,
+                         "filename_en": d.filename_en,
+                         "doc_type": d.doc_type, "doc_type_ko": DOC_KO.get(d.doc_type, d.doc_type),
+                         "confidence": d.confidence, "fields": d.fields or {},
+                         "excerpt": (d.text_excerpt or "")[:1200],
+                         "review_status": d.review_status, "review_note": d.review_note, "has_file": bool(d.content_b64),
+                         "material_id": d.material_id, "file_hash": d.file_hash,
+                         "uploaded_by": d.uploaded_by, "uploader_role": d.uploader_role,
+                         "captured_at": d.captured_at,
+                         "created_at": d.created_at.isoformat() if d.created_at else None})
+        docs.sort(key=lambda x: (_m._DOC_NEG_RANK.get(x["review_status"], 2),
+                                 (x["confidence"] or 0), x["filename"] or ""))
+        return {"case_id": case_id, "company": _m._preassess_company(db, c),
+                "factories": _m._preassess_factories(db, c),
+                "materials": mats, "summary": rep["summary"],
+                "quantitative": rep.get("quantitative") or [],
+                "quant_fail": rep.get("quant_fail", 0),
+                "quant_review": rep.get("quant_review", 0),
+                "quant_verdict": rep.get("quant_verdict", "unknown"),
+                "documents": docs,
+                "doc_counts": {"total": len(docs),
+                               "negative": sum(1 for d in docs if d["review_status"] in ("rejected", "rework")),
+                               "pending": sum(1 for d in docs if not d["review_status"] or d["review_status"] == "pending"),
+                               "approved": sum(1 for d in docs if d["review_status"] == "approved")},
+                "review": _m._preassess_review_latest(db, case_id),
+                "doc_requests": _m._preassess_doc_requests(db, case_id)}
 
 
 @router.get("/cases/{case_id}/preassess/dossier")

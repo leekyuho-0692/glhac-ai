@@ -3,6 +3,13 @@
 감사 boundary6_cases.json 입력/기대값을 복사해 외부 감사 폴더 없이 실행한다.
 LLM/외부 연결만 대체하며 저장, 판정, 발급 가드는 실제 구현을 사용한다.
 """
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import base64
 import io
 import json

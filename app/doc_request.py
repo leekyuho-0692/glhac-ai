@@ -1,6 +1,8 @@
 """부족 서류 요청서 생성(P33). 요구 증빙 전체를 나열하지 않고 실제로 미충족인 것만,
 무엇을 보내면 되는지와 왜 필요한지를 고정 문구로 만든다."""
 
+import os
+
 _REASON_ORDER = (
     "NOT_SUBMITTED",
     "SUBMITTED_CONTENT_MISSING",
@@ -241,69 +243,131 @@ def material_requirements(db, material, *, certificates_by_material=None, ontolo
 def build_case_sheet(db, case_id, lang="ko", content_check="strict", unresolved_only=True):
     """케이스 하나의 부족 서류 요청서. ORM 세션을 받아 원료·문서·ontology 를 모아
     build_request_sheet 에 넘긴다."""
-    from .models import (Material, DocumentAsset, IngredientOntology,
-                         MaterialEvidenceLink)
-    from . import material_tiers
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """케이스 하나의 부족 서류 요청서. ORM 세션을 받아 원료·문서·ontology 를 모아
+        build_request_sheet 에 넘긴다."""
+        from .models import (Material, DocumentAsset, IngredientOntology,
+                             MaterialEvidenceLink)
 
-    # 링크 테이블이 없는 DB 에서도 요청서는 나와야 한다.
-    links_by_doc = {}   # document_id -> {material_id: link_type}
-    try:
-        for link in db.query(MaterialEvidenceLink).filter_by(case_id=case_id).all():
-            did = (link.document_id or "").strip()
-            mid = (link.material_id or "").strip()
-            if did and mid:
-                links_by_doc.setdefault(did, {})[mid] = (link.link_type or "DIRECT").upper()
-    except Exception:
-        links_by_doc = {}
+        # 링크 테이블이 없는 DB 에서도 요청서는 나와야 한다.
+        links_by_doc = {}   # document_id -> {material_id: link_type}
+        try:
+            for link in db.query(MaterialEvidenceLink).filter_by(case_id=case_id).all():
+                did = (link.document_id or "").strip()
+                mid = (link.material_id or "").strip()
+                if did and mid:
+                    links_by_doc.setdefault(did, {})[mid] = (link.link_type or "DIRECT").upper()
+        except Exception:
+            links_by_doc = {}
 
-    onto = {o.ingredient_uid: o for o in db.query(IngredientOntology).all()}
-    ontology_index = material_tiers.ontology_index(db, ontology=onto.values())
+        onto = {o.ingredient_uid: o for o in db.query(IngredientOntology).all()}
 
-    docs = []
-    from .state_machine import document_review_events
-    review_events = document_review_events(db, case_id)
-    for d in db.query(DocumentAsset).filter_by(case_id=case_id).all():
-        if d.doc_type == "halal_certificate" and not material_tiers.certificate_facts(d, review_events=review_events):
-            continue
-        docs.append({
-            "doc_type": d.doc_type,
-            "fields": d.fields or {},
-            "text": (d.filename or "") + " " + (d.filename_en or "") + " " + (d.text_excerpt or ""),
-            "text_full": d.text_full or "",
-            "material_id": (d.material_id or "").strip(),
-            "linked": links_by_doc.get(d.document_id, {}),
-        })
+        docs = []
+        for d in db.query(DocumentAsset).filter_by(case_id=case_id).all():
+            docs.append({
+                "doc_type": d.doc_type,
+                "fields": d.fields or {},
+                "text": (d.filename or "") + " " + (d.filename_en or "") + " " + (d.text_excerpt or ""),
+                "text_full": d.text_full or "",
+                "material_id": (d.material_id or "").strip(),
+                "linked": links_by_doc.get(d.document_id, {}),
+            })
 
-    q = db.query(Material).filter_by(case_id=case_id)
-    certificates = material_tiers.case_certificates(db, case_id, links_by_doc=links_by_doc,
-                                                   review_events=review_events)
-    skipped = 0
-    exempt = 0
-    items = []
-    for m in q.all():
-        tier, required = material_requirements(db, m, certificates_by_material=certificates,
-                                               ontology_index=ontology_index)
-        matches = material_tiers.material_ontology(db, m, ontology_index=ontology_index)
-        o = onto.get((m.matched_uid or "").strip()) or next(iter(matches), None)
-        if tier == "none":
-            exempt += 1
-            continue
-        if unresolved_only and m.screen_result == "CLEARED":
-            continue
-        items.append({
-            "key": m.material_id,
-            "name": m.name or "",
-            "required_codes": required,
-            "docs": docs,
-            "subject": {
-                "id": m.material_id,
-                "names": subject_names(m.name, o.canonical_name if o else None,
-                                       o.aliases if o else None),
-            },
-        })
+        q = db.query(Material).filter_by(case_id=case_id)
+        if unresolved_only:
+            q = q.filter(Material.screen_result == "NEEDS_EVIDENCE")
 
-    sheet = build_request_sheet(items, lang=lang, content_check=content_check)
-    sheet["case_id"] = case_id
-    sheet["skipped"] = skipped
-    sheet["exempt"] = exempt
-    return sheet
+        skipped = 0
+        items = []
+        for m in q.all():
+            uid = (m.matched_uid or "").strip()
+            o = onto.get(uid)
+            required = list(o.required_evidence or []) if o else []
+            if not required:
+                skipped += 1
+                continue
+            items.append({
+                "key": m.material_id,
+                "name": m.name or "",
+                "required_codes": required,
+                "docs": docs,
+                "subject": {
+                    "id": m.material_id,
+                    "names": subject_names(m.name, o.canonical_name if o else None,
+                                           o.aliases if o else None),
+                },
+            })
+
+        sheet = build_request_sheet(items, lang=lang, content_check=content_check)
+        sheet["case_id"] = case_id
+        sheet["skipped"] = skipped
+        return sheet
+    else:
+        """케이스 하나의 부족 서류 요청서. ORM 세션을 받아 원료·문서·ontology 를 모아
+        build_request_sheet 에 넘긴다."""
+        from .models import (Material, DocumentAsset, IngredientOntology,
+                             MaterialEvidenceLink)
+        from . import material_tiers
+
+        # 링크 테이블이 없는 DB 에서도 요청서는 나와야 한다.
+        links_by_doc = {}   # document_id -> {material_id: link_type}
+        try:
+            for link in db.query(MaterialEvidenceLink).filter_by(case_id=case_id).all():
+                did = (link.document_id or "").strip()
+                mid = (link.material_id or "").strip()
+                if did and mid:
+                    links_by_doc.setdefault(did, {})[mid] = (link.link_type or "DIRECT").upper()
+        except Exception:
+            links_by_doc = {}
+
+        onto = {o.ingredient_uid: o for o in db.query(IngredientOntology).all()}
+        ontology_index = material_tiers.ontology_index(db, ontology=onto.values())
+
+        docs = []
+        from .state_machine import document_review_events
+        review_events = document_review_events(db, case_id)
+        for d in db.query(DocumentAsset).filter_by(case_id=case_id).all():
+            if d.doc_type == "halal_certificate" and not material_tiers.certificate_facts(d, review_events=review_events):
+                continue
+            docs.append({
+                "doc_type": d.doc_type,
+                "fields": d.fields or {},
+                "text": (d.filename or "") + " " + (d.filename_en or "") + " " + (d.text_excerpt or ""),
+                "text_full": d.text_full or "",
+                "material_id": (d.material_id or "").strip(),
+                "linked": links_by_doc.get(d.document_id, {}),
+            })
+
+        q = db.query(Material).filter_by(case_id=case_id)
+        certificates = material_tiers.case_certificates(db, case_id, links_by_doc=links_by_doc,
+                                                       review_events=review_events)
+        skipped = 0
+        exempt = 0
+        items = []
+        for m in q.all():
+            tier, required = material_requirements(db, m, certificates_by_material=certificates,
+                                                   ontology_index=ontology_index)
+            matches = material_tiers.material_ontology(db, m, ontology_index=ontology_index)
+            o = onto.get((m.matched_uid or "").strip()) or next(iter(matches), None)
+            if tier == "none":
+                exempt += 1
+                continue
+            if unresolved_only and m.screen_result == "CLEARED":
+                continue
+            items.append({
+                "key": m.material_id,
+                "name": m.name or "",
+                "required_codes": required,
+                "docs": docs,
+                "subject": {
+                    "id": m.material_id,
+                    "names": subject_names(m.name, o.canonical_name if o else None,
+                                           o.aliases if o else None),
+                },
+            })
+
+        sheet = build_request_sheet(items, lang=lang, content_check=content_check)
+        sheet["case_id"] = case_id
+        sheet["skipped"] = skipped
+        sheet["exempt"] = exempt
+        return sheet

@@ -192,6 +192,7 @@ def test_audit_identity_14(name, left, right, equal):
 
 
 @pytest.mark.parametrize("name,text,expected", CERTS, ids=[c[0] for c in CERTS])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_audit_certificate_6(name, text, expected):
     parsed = intake.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)
     assert parsed["fields"].get("cert_no") == expected
@@ -368,6 +369,7 @@ def test_r404_classification_through_upload(http_case, route, name, filename, te
 
 @pytest.mark.parametrize("label", ["Phone", "Telephone No", "Tel", "Telp", "Fax", "NIB", "Reg. No", "Application No", "Lot No"])
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_r405_number_label_roles(case, label, reverse):
     lines = ["Certificate No:HC123", label + ":021555123"]
     if reverse:
@@ -378,6 +380,7 @@ def test_r405_number_label_roles(case, label, reverse):
 
 
 @pytest.mark.parametrize("label", ["Certificate No", "Certificate number", "Sertifikat No", "Nomor Sertifikat", "No. Sertifikat", "인증번호"])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_r405_explicit_certificate_label_beats_bare_number(label):
     text = "HALAL CERTIFICATE\nNo: OLD999\n" + label + ": HC123\nNo: NEW999"
     assert intake.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)["fields"]["cert_no"] == "HC123"
@@ -392,6 +395,7 @@ def test_r405_phone_shaped_certificate_is_missing(number):
 
 
 @pytest.mark.parametrize("route", ["parse-file", "intake-zip"])
+@pytest.mark.usefixtures("rule_only_intake")
 def test_r405_real_pdf_preserves_canonical_number(http_case, route):
     with fitz.open() as pdf:
         pdf.new_page().insert_text((50, 60), CERTS[1][1])

@@ -3,6 +3,13 @@
 The pre edition's quick-check/mail/PDF tests are adapted to the main app's
 pathway assessor and API. The source's 219 review-2 name cases are unchanged.
 """
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import json
 from pathlib import Path
 import subprocess

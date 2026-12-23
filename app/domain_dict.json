@@ -1207,6 +1207,34 @@
     "status": "approved"
   },
   {
+    "id": "DOC_APPLICATION_FORM",
+    "axis": "DOC",
+    "labels": {
+      "ko": "신청 양식(Form.1·2)",
+      "en": "Application form (Form.1·2)",
+      "id": "Formulir permohonan (Form.1·2)"
+    },
+    "surface": {
+      "ko": ["신청 양식(Form.1·2)"],
+      "en": ["Client Intake Form", "Facility Data Form"],
+      "id": ["Formulir permohonan (Form.1·2)"]
+    },
+    "context": ["DOC"],
+    "actions": {"doc_type": "application_form", "required": false},
+    "source": ["GLHAC Form.1·2"],
+    "status": "approved"
+  },
+  {
+    "id": "DOC_PRODUCT_PHOTO",
+    "axis": "DOC",
+    "labels": {"ko": "제품 사진", "en": "Product photo", "id": "Foto produk"},
+    "surface": {"ko": [], "en": [], "id": []},
+    "context": ["DOC"],
+    "actions": {"doc_type": "product_photo", "required": false},
+    "source": ["field"],
+    "status": "approved"
+  },
+  {
     "id": "DOC_NIB",
     "axis": "DOC",
     "labels": {

@@ -401,3 +401,44 @@ def classify_row(row):
     return status, reasons, "certificate" if certificate else "source_documents"
 
 
+
+
+def build_ontology_index(db):
+    """Read identities and E numbers once for all materials in a case draft."""
+    from .models import IngredientOntology
+
+    index = {"by_uid": {}, "by_e_number": {}, "order": {}}
+    for position, item in enumerate(db.query(IngredientOntology).all()):
+        index["by_uid"][item.ingredient_uid] = item
+        index["order"][item.ingredient_uid] = position
+        for number in screening.extract_e_numbers(item.e_number or ""):
+            index["by_e_number"].setdefault(number, []).append(item)
+    return index
+
+
+
+def _is_preassessment_alcohol(uid, category, status):
+    return category == "alcohol" and (status == "haram" or uid == "ing.ethanol")
+
+
+
+def is_pork(uid):
+    return uid in ("ing.pork", "ing.lard") or str(uid or "").startswith("ing.pork_")
+
+
+
+def split_processing_aid_alcohol(restrictions, processing_aid: bool, *, ontology_index=None):
+    """Only verified alcohol identities may use the separately proven SDS exception."""
+    restrictions = list(restrictions)
+    if not processing_aid or any(is_pork(r.get("uid")) for r in restrictions):
+        return restrictions, []
+    blocking, review = [], []
+    by_uid = (ontology_index or {}).get("by_uid", {})
+    for restriction in restrictions:
+        uid = restriction.get("uid") or ""
+        item = by_uid.get(uid)
+        alcohol = bool(uid and (uid == "ing.ethanol" or item and item.category == "alcohol"))
+        target = review if alcohol else blocking
+        target.append(restriction)
+    return blocking, review
+

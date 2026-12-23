@@ -265,49 +265,106 @@ def document_review_actor(event):
 
 def approved_material_evidence(db, material, today=None):
     """발급 요청/승인 공통: 현 원료·최신 문서로 승인 증빙을 재검증(공급사 만료일 제외)."""
-    from .models import DocumentAsset, MaterialEvidenceLink, CertificateScopeItem, normalize_material_name
-    from .cert_verify import certificate_evidence_issues
-    import re
-    today = today or _date.today()
-    linked = [v.document_id for v in db.query(MaterialEvidenceLink).filter_by(
-        case_id=material.case_id, material_id=material.material_id)]
-    all_docs = db.query(DocumentAsset).filter_by(case_id=material.case_id).all()
-    docs = [d for d in all_docs if d.material_id == material.material_id or d.document_id in linked]
-    if not docs:
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """현 원료·최신 문서·승인 범위로 증빙을 재검증. 공급사 만료일은 참고값."""
+        from .models import DocumentAsset, MaterialEvidenceLink, CertificateScopeItem, normalize_material_name
+        from .cert_verify import certificate_evidence_issues
+        import re
+        today = today or _date.today()
+        linked = [v.document_id for v in db.query(MaterialEvidenceLink).filter_by(
+            case_id=material.case_id, material_id=material.material_id)]
+        all_docs = db.query(DocumentAsset).filter_by(case_id=material.case_id).all()
+        docs = [d for d in all_docs if d.material_id == material.material_id or d.document_id in linked]
+        if not docs:
+            return False
+        events = db.query(WorkflowEvent).filter(
+            WorkflowEvent.case_id == material.case_id,
+            WorkflowEvent.action.in_(("documents.review", "documents.reprocess"))).order_by(
+                WorkflowEvent.created_at.desc(), WorkflowEvent.event_id.desc()).all()
+        latest_reviews, reprocessed = {}, {}
+        for ev in events:
+            did = (ev.payload or {}).get("document_id")
+            target = latest_reviews if ev.action == "documents.review" else reprocessed
+            target.setdefault(did, ev)
+        identity = material_identity(material)
+        for d in docs:
+            fields = d.fields or {}
+            if (d.review_status != "approved" or not d.content_b64 or certificate_evidence_issues({
+                    "doc_type": d.doc_type, "filename": d.filename, "fields": fields,
+                    "text": d.text_full or d.text_excerpt, "review_status": d.review_status}, today=today)):
+                continue
+            if superseding_evidence(db, d, all_docs):
+                continue
+            scope_matches = True
+            for names in (fields.get("material_names"), fields.get("scope")):
+                if isinstance(names, str):
+                    names = re.split(r"[,;|\n]", names)
+                if names and (not isinstance(names, list) or normalize_material_name(material.name) not in
+                              {normalize_material_name(n) for n in names if isinstance(n, str)}):
+                    scope_matches = False
+            if not scope_matches:
+                continue
+            scopes = db.query(CertificateScopeItem).filter_by(case_id=material.case_id, document_id=d.document_id).all()
+            if scopes and not any(s.scope_type == "INGREDIENT" and
+                                  normalize_material_name(s.scope_value) == normalize_material_name(material.name)
+                                  for s in scopes):
+                continue
+            ev = latest_reviews.get(d.document_id)
+            if ev is None:
+                continue
+            changed = reprocessed.get(d.document_id)
+            if changed and changed.created_at >= ev.created_at:
+                continue
+            payload = ev.payload or {}
+            if (ev.actor_type in REVIEWER_ROLES and payload.get("review_status") == "approved"
+                    and identity in payload.get("material_scope", [])):
+                return True
         return False
-    latest = document_review_events(db, material.case_id)
-    identity = material_identity(material)
-    for d in docs:
-        fields = d.fields or {}
-        ev = latest.get(d.document_id)
-        if (d.review_status != "approved" or not d.content_b64 or certificate_evidence_issues({
-                "doc_type": d.doc_type, "filename": d.filename, "fields": fields,
-                "text_full": d.text_full, "text_excerpt": d.text_excerpt,
-                "review_status": d.review_status, "review_actor": document_review_actor(ev)}, today=today)):
-            continue
-        if superseding_evidence(db, d, all_docs):
-            continue
-        scope_matches = True
-        for names in (fields.get("material_names"), fields.get("scope")):
-            if isinstance(names, str):
-                names = re.split(r"[,;|\n]", names)
-            if names and (not isinstance(names, list) or normalize_material_name(material.name) not in
-                          {normalize_material_name(n) for n in names if isinstance(n, str)}):
-                scope_matches = False
-        if not scope_matches:
-            continue
-        scopes = db.query(CertificateScopeItem).filter_by(case_id=material.case_id, document_id=d.document_id).all()
-        if scopes and not any(s.scope_type == "INGREDIENT" and
-                              normalize_material_name(s.scope_value) == normalize_material_name(material.name)
-                              for s in scopes):
-            continue
-        if ev is None or ev.action != "documents.review":
-            continue
-        payload = ev.payload or {}
-        if (ev.actor_type in REVIEWER_ROLES and payload.get("review_status") == "approved"
-                and identity in payload.get("material_scope", [])):
-            return True
-    return False
+    else:
+        """발급 요청/승인 공통: 현 원료·최신 문서로 승인 증빙을 재검증(공급사 만료일 제외)."""
+        from .models import DocumentAsset, MaterialEvidenceLink, CertificateScopeItem, normalize_material_name
+        from .cert_verify import certificate_evidence_issues
+        import re
+        today = today or _date.today()
+        linked = [v.document_id for v in db.query(MaterialEvidenceLink).filter_by(
+            case_id=material.case_id, material_id=material.material_id)]
+        all_docs = db.query(DocumentAsset).filter_by(case_id=material.case_id).all()
+        docs = [d for d in all_docs if d.material_id == material.material_id or d.document_id in linked]
+        if not docs:
+            return False
+        latest = document_review_events(db, material.case_id)
+        identity = material_identity(material)
+        for d in docs:
+            fields = d.fields or {}
+            ev = latest.get(d.document_id)
+            if (d.review_status != "approved" or not d.content_b64 or certificate_evidence_issues({
+                    "doc_type": d.doc_type, "filename": d.filename, "fields": fields,
+                    "text_full": d.text_full, "text_excerpt": d.text_excerpt,
+                    "review_status": d.review_status, "review_actor": document_review_actor(ev)}, today=today)):
+                continue
+            if superseding_evidence(db, d, all_docs):
+                continue
+            scope_matches = True
+            for names in (fields.get("material_names"), fields.get("scope")):
+                if isinstance(names, str):
+                    names = re.split(r"[,;|\n]", names)
+                if names and (not isinstance(names, list) or normalize_material_name(material.name) not in
+                              {normalize_material_name(n) for n in names if isinstance(n, str)}):
+                    scope_matches = False
+            if not scope_matches:
+                continue
+            scopes = db.query(CertificateScopeItem).filter_by(case_id=material.case_id, document_id=d.document_id).all()
+            if scopes and not any(s.scope_type == "INGREDIENT" and
+                                  normalize_material_name(s.scope_value) == normalize_material_name(material.name)
+                                  for s in scopes):
+                continue
+            if ev is None or ev.action != "documents.review":
+                continue
+            payload = ev.payload or {}
+            if (ev.actor_type in REVIEWER_ROLES and payload.get("review_status") == "approved"
+                    and identity in payload.get("material_scope", [])):
+                return True
+        return False
 
 
 def _has_evidence(m):
@@ -826,46 +883,82 @@ def _non_positive_reason(m):
 
 
 def assess_pathway(db, case):
-    from . import material_tiers
-    mats = materials(db, case.case_id)
-    index = material_tiers.ontology_index(db)
-    preassessment_blockers = [{"material_id": m.material_id, "name": m.name, "identities": identities}
-                             for m in mats if (identities := material_tiers.preassessment_restrictions(
-                                 db, m, ontology_index=index))]
-    crit = critical_materials(db, case.case_id)
-    has_haram = any(m.screen_status == "haram" for m in mats)
-    has_mush_high = any(m.screen_status == "mushbooh" and m.screen_severity == "high"
-                        and not _has_evidence(m) for m in mats)
-    has_mush_med = any(m.screen_status == "mushbooh" and m.screen_severity == "medium" for m in mats)
-    risk = "high" if (has_haram or has_mush_high) else ("medium" if has_mush_med else "low")
-    ev = evidence_complete(db, case.case_id)
-    # SEHATI 긍정목록 게이트: self-declare는 전 원재료가 긍정목록(known-halal) 확인돼야 한다.
-    # 미매칭/불명 원재료는 screen_status=None이라 haram이 아니어서 low risk로 통과하므로,
-    # 기존 risk/msme/crit/evidence 로직은 보존하고 positive-list를 '추가 게이트'로 얹는다.
-    non_positive = [m for m in mats if not positive_listed(m)]
-    base_eligible = (risk == "low" and case.is_msme and not crit and ev)
-    suggested = "self_declare" if (base_eligible and not non_positive) else "reguler"
-    blockers = [{"code": "HAS_CRITICAL_MATERIAL", "target": m.name} for m in crit]
-    blockers += [{"code": "NOT_ON_POSITIVE_LIST", "target": m.name, "reason": _non_positive_reason(m)}
-                 for m in non_positive]
-    # 선택 입력이라 막지는 않지만, 확인하지 못한 자격 요건은 드러내 둔다.
-    unverified = []
-    if case.annual_revenue is None:
-        unverified.append({"field": "annual_revenue", "label": "연매출",
-                           "limit": SELF_DECLARE_REVENUE_LIMIT})
-    if case.outlet_count is None:
-        unverified.append({"field": "outlet_count", "label": "매장 수",
-                           "limit": SELF_DECLARE_MAX_OUTLETS})
-    return {"suggested_pathway": suggested, "risk_category": risk, "is_msme": bool(case.is_msme),
-            "unverified": unverified,
-            "preassessment_blockers": preassessment_blockers,
-            "critical_ingredient_count": len(crit), "evidence_complete": ev,
-            "positive_listed_count": sum(1 for m in mats if positive_listed(m)),
-            "non_positive_count": len(non_positive),
-            "materials": [{"name": m.name, "positive_listed": positive_listed(m),
-                           "reason": "ok" if positive_listed(m) else _non_positive_reason(m)}
-                          for m in mats],
-            "blockers": blockers}
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        mats = materials(db, case.case_id)
+        crit = critical_materials(db, case.case_id)
+        has_haram = any(m.screen_status == "haram" for m in mats)
+        has_mush_high = any(m.screen_status == "mushbooh" and m.screen_severity == "high"
+                            and not _has_evidence(m) for m in mats)
+        has_mush_med = any(m.screen_status == "mushbooh" and m.screen_severity == "medium" for m in mats)
+        risk = "high" if (has_haram or has_mush_high) else ("medium" if has_mush_med else "low")
+        ev = evidence_complete(db, case.case_id)
+        # SEHATI 긍정목록 게이트: self-declare는 전 원재료가 긍정목록(known-halal) 확인돼야 한다.
+        # 미매칭/불명 원재료는 screen_status=None이라 haram이 아니어서 low risk로 통과하므로,
+        # 기존 risk/msme/crit/evidence 로직은 보존하고 positive-list를 '추가 게이트'로 얹는다.
+        non_positive = [m for m in mats if not positive_listed(m)]
+        base_eligible = (risk == "low" and case.is_msme and not crit and ev)
+        suggested = "self_declare" if (base_eligible and not non_positive) else "reguler"
+        blockers = [{"code": "HAS_CRITICAL_MATERIAL", "target": m.name} for m in crit]
+        blockers += [{"code": "NOT_ON_POSITIVE_LIST", "target": m.name, "reason": _non_positive_reason(m)}
+                     for m in non_positive]
+        # 선택 입력이라 막지는 않지만, 확인하지 못한 자격 요건은 드러내 둔다.
+        unverified = []
+        if case.annual_revenue is None:
+            unverified.append({"field": "annual_revenue", "label": "연매출",
+                               "limit": SELF_DECLARE_REVENUE_LIMIT})
+        if case.outlet_count is None:
+            unverified.append({"field": "outlet_count", "label": "매장 수",
+                               "limit": SELF_DECLARE_MAX_OUTLETS})
+        return {"suggested_pathway": suggested, "risk_category": risk, "is_msme": bool(case.is_msme),
+                "unverified": unverified,
+                "critical_ingredient_count": len(crit), "evidence_complete": ev,
+                "positive_listed_count": sum(1 for m in mats if positive_listed(m)),
+                "non_positive_count": len(non_positive),
+                "materials": [{"name": m.name, "positive_listed": positive_listed(m),
+                               "reason": "ok" if positive_listed(m) else _non_positive_reason(m)}
+                              for m in mats],
+                "blockers": blockers}
+    else:
+        from . import material_tiers
+        mats = materials(db, case.case_id)
+        index = material_tiers.ontology_index(db)
+        preassessment_blockers = [{"material_id": m.material_id, "name": m.name, "identities": identities}
+                                 for m in mats if (identities := material_tiers.preassessment_restrictions(
+                                     db, m, ontology_index=index))]
+        crit = critical_materials(db, case.case_id)
+        has_haram = any(m.screen_status == "haram" for m in mats)
+        has_mush_high = any(m.screen_status == "mushbooh" and m.screen_severity == "high"
+                            and not _has_evidence(m) for m in mats)
+        has_mush_med = any(m.screen_status == "mushbooh" and m.screen_severity == "medium" for m in mats)
+        risk = "high" if (has_haram or has_mush_high) else ("medium" if has_mush_med else "low")
+        ev = evidence_complete(db, case.case_id)
+        # SEHATI 긍정목록 게이트: self-declare는 전 원재료가 긍정목록(known-halal) 확인돼야 한다.
+        # 미매칭/불명 원재료는 screen_status=None이라 haram이 아니어서 low risk로 통과하므로,
+        # 기존 risk/msme/crit/evidence 로직은 보존하고 positive-list를 '추가 게이트'로 얹는다.
+        non_positive = [m for m in mats if not positive_listed(m)]
+        base_eligible = (risk == "low" and case.is_msme and not crit and ev)
+        suggested = "self_declare" if (base_eligible and not non_positive) else "reguler"
+        blockers = [{"code": "HAS_CRITICAL_MATERIAL", "target": m.name} for m in crit]
+        blockers += [{"code": "NOT_ON_POSITIVE_LIST", "target": m.name, "reason": _non_positive_reason(m)}
+                     for m in non_positive]
+        # 선택 입력이라 막지는 않지만, 확인하지 못한 자격 요건은 드러내 둔다.
+        unverified = []
+        if case.annual_revenue is None:
+            unverified.append({"field": "annual_revenue", "label": "연매출",
+                               "limit": SELF_DECLARE_REVENUE_LIMIT})
+        if case.outlet_count is None:
+            unverified.append({"field": "outlet_count", "label": "매장 수",
+                               "limit": SELF_DECLARE_MAX_OUTLETS})
+        return {"suggested_pathway": suggested, "risk_category": risk, "is_msme": bool(case.is_msme),
+                "unverified": unverified,
+                "preassessment_blockers": preassessment_blockers,
+                "critical_ingredient_count": len(crit), "evidence_complete": ev,
+                "positive_listed_count": sum(1 for m in mats if positive_listed(m)),
+                "non_positive_count": len(non_positive),
+                "materials": [{"name": m.name, "positive_listed": positive_listed(m),
+                               "reason": "ok" if positive_listed(m) else _non_positive_reason(m)}
+                              for m in mats],
+                "blockers": blockers}
 
 
 # ---- 감사 이벤트 (해시 체인, B.5) ----

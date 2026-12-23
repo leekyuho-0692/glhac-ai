@@ -123,14 +123,25 @@ def redeem_temp_password(db, user, password):
 
 def _reset_targets(db, email):
     """아이디가 이 이메일인 계정 + 연락 이메일(contact_email)로 이 주소를 등록한 계정."""
-    low = auth.normalize_username(email)
-    user = auth.find_user_by_username(db, email)
-    found = {user.user_id: user} if user else {}
-    # contact_email 은 암호화 컬럼이라 SQL 로 비교할 수 없다 — 등록된 것만 복호화해 대조
-    for u in db.query(models.User).filter(models.User.contact_email.isnot(None)):
-        if (u.contact_email or "").strip().lower() == low:
-            found.setdefault(u.user_id, u)
-    return list(found.values())[:5]
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """아이디가 이 이메일인 계정 + 연락 이메일(contact_email)로 이 주소를 등록한 계정."""
+        low = email.lower()
+        found = {u.user_id: u for u in db.query(models.User).filter(func.lower(models.User.username) == low)}
+        # contact_email 은 암호화 컬럼이라 SQL 로 비교할 수 없다 — 등록된 것만 복호화해 대조
+        for u in db.query(models.User).filter(models.User.contact_email.isnot(None)):
+            if (u.contact_email or "").strip().lower() == low:
+                found.setdefault(u.user_id, u)
+        return list(found.values())[:5]
+    else:
+        """아이디가 이 이메일인 계정 + 연락 이메일(contact_email)로 이 주소를 등록한 계정."""
+        low = auth.normalize_username(email)
+        user = auth.find_user_by_username(db, email)
+        found = {user.user_id: user} if user else {}
+        # contact_email 은 암호화 컬럼이라 SQL 로 비교할 수 없다 — 등록된 것만 복호화해 대조
+        for u in db.query(models.User).filter(models.User.contact_email.isnot(None)):
+            if (u.contact_email or "").strip().lower() == low:
+                found.setdefault(u.user_id, u)
+        return list(found.values())[:5]
 
 
 def send_logged(db, kind, recipient, subject, text, markup, png=None, log_text=None, **refs):

@@ -276,15 +276,31 @@ def check_org(user, case):
 
 def seed_users(db):
     """데모 계정은 GLHAC_DEV=1 에서만. 프로덕션은 GLHAC_ADMIN_USER/PASSWORD로 admin 1개 부트스트랩."""
-    if db.query(models.User).count() != 0:
-        return
-    if dev_mode():
-        for u, pw, role, org in DEFAULT_USERS:
-            db.add(models.User(username=u.strip(), password_hash=hash_pw(pw), role=role, org_id=org))
-        db.commit()
-        return
-    admin_u = (os.environ.get("GLHAC_ADMIN_USER") or "").strip()
-    admin_p = os.environ.get("GLHAC_ADMIN_PASSWORD")
-    if admin_u and admin_p:
-        db.add(models.User(username=admin_u, password_hash=hash_pw(admin_p), role="admin", org_id="*"))
-        db.commit()
+    if os.environ.get("GLHAC_EDITION") == "preassess":
+        """데모 계정은 GLHAC_DEV=1 에서만. 프로덕션은 GLHAC_ADMIN_USER/PASSWORD로 admin 1개 부트스트랩."""
+        if db.query(models.User).count() != 0:
+            return
+        if dev_mode():
+            for u, pw, role, org in DEFAULT_USERS:
+                db.add(models.User(username=u, password_hash=hash_pw(pw), role=role, org_id=org))
+            db.commit()
+            return
+        admin_u = os.environ.get("GLHAC_ADMIN_USER")
+        admin_p = os.environ.get("GLHAC_ADMIN_PASSWORD")
+        if admin_u and admin_p:
+            db.add(models.User(username=admin_u, password_hash=hash_pw(admin_p), role="admin", org_id="*"))
+            db.commit()
+    else:
+        """데모 계정은 GLHAC_DEV=1 에서만. 프로덕션은 GLHAC_ADMIN_USER/PASSWORD로 admin 1개 부트스트랩."""
+        if db.query(models.User).count() != 0:
+            return
+        if dev_mode():
+            for u, pw, role, org in DEFAULT_USERS:
+                db.add(models.User(username=u.strip(), password_hash=hash_pw(pw), role=role, org_id=org))
+            db.commit()
+            return
+        admin_u = (os.environ.get("GLHAC_ADMIN_USER") or "").strip()
+        admin_p = os.environ.get("GLHAC_ADMIN_PASSWORD")
+        if admin_u and admin_p:
+            db.add(models.User(username=admin_u, password_hash=hash_pw(admin_p), role="admin", org_id="*"))
+            db.commit()

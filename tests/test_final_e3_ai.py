@@ -3,6 +3,13 @@
 The previous 119 boundaries remain in test_ai_r4.py. This file contains the
 original inputs/oracles locally; it never imports or writes to the audit folder.
 """
+
+import pytest as _merge_pytest
+
+@_merge_pytest.fixture(autouse=True)
+def _merge_edition_mode(monkeypatch):
+    monkeypatch.delenv("GLHAC_EDITION", raising=False)
+
 import base64
 import io
 import json

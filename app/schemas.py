@@ -1079,7 +1079,8 @@ class ConsultantCreate(BaseModel):
     @field_validator("username")
     @classmethod
     def clean_username(cls, value):
-        return _text_required(value, "아이디")
+        import os
+        return value if os.environ.get("GLHAC_EDITION") == "preassess" else _text_required(value, "아이디")
 
 
 class ConsultantProfileReq(BaseModel):
