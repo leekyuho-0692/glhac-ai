@@ -434,9 +434,19 @@ def _send_immediate(snapshots, bind):
                     log.warning("staff changes: no email org=%s user=%s", snapshot["org_id"], recipient["user_id"])
                     continue
                 title, body = render({**snapshot, "fallback": recipient["fallback"]}, recipient["lang"])
+                markup = "<pre>" + escape(body) + "</pre>"
+                if os.environ.get("GLHAC_EDITION") != "preassess":
+                    try:
+                        from types import SimpleNamespace
+                        from .notice_mail import render_mail
+                        markup, _ = render_mail(SimpleNamespace(
+                            title=title, body=body, case_id=snapshot.get("case_id"), created_at=now(),
+                            event_type=EVENT, payload={"lang": recipient["lang"], "params": snapshot}))
+                    except Exception:
+                        log.warning("직원 변경 알림 HTML 생성 실패: 기존 형식으로 발송")
                 error = None
                 try:
-                    mail_delivery.send(address, title, body, "<pre>" + escape(body) + "</pre>")
+                    mail_delivery.send(address, title, body, markup)
                 except Exception as exc:
                     error = type(exc).__name__
                     log.exception("staff changes: deletion email failed org=%s", snapshot["org_id"])

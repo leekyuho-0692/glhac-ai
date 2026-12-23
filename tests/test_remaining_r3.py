@@ -230,7 +230,7 @@ def _capture(monkeypatch):
     seen = []
 
     def make(ch):
-        def fn(contacts, text, notification=None):
+        def fn(contacts, text, notification=None, **mail_options):
             seen.append((ch, dict(contacts)))
             if not contacts.get("phone" if ch == "sms" else "email"):
                 return {"channel": ch, "ok": False, "reason": "no_contact"}

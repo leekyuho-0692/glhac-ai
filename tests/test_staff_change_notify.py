@@ -269,7 +269,8 @@ def test_long_values_with_equal_prefix_are_not_mistaken_for_reversion(db, clock)
 def test_debounce_one_email_retry_and_no_duplicates(db, clock, monkeypatch):
     calls = []
 
-    def delivery(contacts, text, notification):
+    def delivery(contacts, text, notification, **mail_options):
+        assert "<!doctype html>" in mail_options["html"]
         calls.append((contacts, text))
         return {"channel": "email", "ok": len(calls) > 1, "reason": "temporary"}
 

@@ -122,7 +122,9 @@ def test_applicant_notice_reaches_company_email_with_consent(tmp_path, monkeypat
     seen = []
 
     def fake(ch):
-        def _f(contacts, text, n=None):
+        def _f(contacts, text, n=None, **mail_options):
+            if ch == "email":
+                assert "<!doctype html>" in mail_options["html"]
             seen.append((ch, contacts.get("email")))
             return {"channel": ch, "ok": True}
         return _f

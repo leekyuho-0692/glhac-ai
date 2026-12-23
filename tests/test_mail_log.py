@@ -111,7 +111,7 @@ def test_notification_email_logged_from_worker(env, monkeypatch, error, notifica
                   channels=["inapp", "email"], role="applicant")
         db.commit()
         monkeypatch.setitem(nt.PROVIDERS, "email",
-                            lambda contacts, text, n=None: {"channel": "email", "ok": error is None, "reason": error})
+                            lambda contacts, text, n=None, **mail_options: {"channel": "email", "ok": error is None, "reason": error})
         m.drain_notifications(db)
         row = db.query(models.MailLog).one()
         assert row.kind == "notification" and row.status == ("failed" if error else "sent") and row.case_id == "c-ml"

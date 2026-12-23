@@ -117,9 +117,9 @@ def test_notification_skips_preserve_status_and_stop_retrying(client, monkeypatc
     calls = []
     dispatch = notify.dispatch
 
-    def track_dispatch(notification, contacts=None, channels=None):
+    def track_dispatch(notification, contacts=None, channels=None, **mail_options):
         calls.extend(channels)
-        return dispatch(notification, contacts=contacts, channels=channels)
+        return dispatch(notification, contacts=contacts, channels=channels, **mail_options)
 
     monkeypatch.setattr(notify, "dispatch", track_dispatch)
     with SessionLocal() as db:

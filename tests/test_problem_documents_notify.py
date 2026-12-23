@@ -343,7 +343,11 @@ def test_drain_uses_real_contact_routing_and_fake_smtp_and_mail_log(db, case, mo
     stats = m.drain_notifications(db)
     expected = {"applicant": "company", "auditor": "auditor", "operator": "operator"}[recipient] + "@example.test"
     assert len(sent) == 1 and sent[0][0] == [expected]
-    body = sent[0][1].get_payload(decode=True).decode("utf-8")
+    assert sent[0][1].get_content_type() == "multipart/alternative"
+    parts = {part.get_content_type(): part for part in sent[0][1].walk() if not part.is_multipart()}
+    assert set(parts) == {"text/plain", "text/html"}
+    body = parts["text/plain"].get_payload(decode=True).decode("utf-8")
+    assert "<!doctype html>" in parts["text/html"].get_payload(decode=True).decode("utf-8")
     if recipient == "applicant":
         assert "PDF dilindungi" in body
     else:
@@ -389,7 +393,7 @@ def test_case_closed_after_queuing_does_not_send_email(db, case, monkeypatch):
     m._notify_problem_documents(db, case)
     case.status = next(iter(m.sm.TERMINAL_STATES))
     db.commit()
-    monkeypatch.setitem(nt.PROVIDERS, "email", lambda *args: pytest.fail("closed case email"))
+    monkeypatch.setitem(nt.PROVIDERS, "email", lambda *args, **mail_options: pytest.fail("closed case email"))
     m.drain_notifications(db)
     assert notices(db)[0].status == "skipped"
     assert db.query(models.MailLog).count() == 0

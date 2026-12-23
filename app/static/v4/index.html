@@ -607,6 +607,8 @@ const I18N = {
 
 /* uiv4 translations: KO / EN / ID. Values are UI text, never company data. */
 const UIV4_I18N = {
+  "preassess.result_mail_note": ["기록하면 수신에 동의한 고객에게 결과 메일이 발송되며, 아래 메모도 함께 전달됩니다.", "Recording this result sends an email to customers who consented to notifications, including the memo below.", "Mencatat hasil ini akan mengirim email kepada pelanggan yang menyetujui pemberitahuan, beserta catatan di bawah ini."],
+  "preassess.result_mail_sent": ["고객에게 결과 메일이 발송됩니다(수신 동의 시)", "A result email will be sent to the customer (if they consented to notifications)", "Email hasil akan dikirim kepada pelanggan (jika menyetujui pemberitahuan)"],
   "material.tier.none": ["면제", "Exempt", "Dikecualikan"],
   "material.tier.source_documents": ["출처 서류", "Source documents", "Dokumen asal bahan"],
   "material.tier.certificate": ["할랄인증서", "Halal certificate", "Sertifikat halal"],
@@ -2391,7 +2393,7 @@ VIEWS['adm-pre'] = () => AUTH.role==='admin' ? _renderPreView(true)
 App.selPre = async function(id){ S.selPre=id; if(!(RS.pre||{})[id]) await loadPre(id); render(); };
 App.preReview = async function(cid, verdict){
   if(verdict==='supplement'){
-    openModal('보완 필요로 기록', `<p>이 케이스를 <b>보완 필요(supplement)</b>로 기록합니다. 사유(선택).</p><div class="field"><label for="pr-note">메모</label><textarea class="in" id="pr-note"></textarea></div>`,
+    openModal('보완 필요로 기록', `<p>이 케이스를 <b>보완 필요(supplement)</b>로 기록합니다. 사유(선택).</p><p>${esc(t('preassess.result_mail_note'))}</p><div class="field"><label for="pr-note">메모</label><textarea class="in" id="pr-note"></textarea></div>`,
       `<button class="btn" onclick="App.closeModal()">취소</button><button class="btn btn-primary" onclick="App.preDoReview('${cid}','supplement')">기록</button>`);
     return;
   }
@@ -2406,7 +2408,7 @@ App.preDoReview = async function(cid, verdict){
   const j = await r.json().catch(()=>({}));
   if(j.pending){ closeModal(); delete RS.pre[cid]; await loadPre(cid); await loadAud(); render(); return toast('서브 오디터 확인 대기 — 승인 후 판정이 실행됩니다.'); }
   closeModal(); delete RS.pre[cid]; await loadPre(cid); await loadAud(); render();
-  toast(verdict==='ready'?(j.transitioned_to?'사전심사 검토 완료 — 컨설턴트 검토 단계로 넘어갑니다.':'사전심사 검토 완료로 기록했습니다.'):'보완 필요로 기록했습니다.');
+  toast(verdict==='ready'?((j.transitioned_to?'사전심사 검토 완료 — 컨설턴트 검토 단계로 넘어갑니다.':'사전심사 검토 완료로 기록했습니다.')+' '+t('preassess.result_mail_sent')):'보완 필요로 기록했습니다.');
 };
 App.preDocReq = function(cid){
   openModal('보완 서류 요청', `<p>요청할 서류를 한 줄에 하나씩 적어 주세요.</p><div class="field"><label for="dr-items">요청 서류</label><textarea class="in" id="dr-items" placeholder="원료 공급업체 할랄 인증서&#10;제조공정도"></textarea></div><div class="field"><label for="dr-msg">메시지(선택)</label><textarea class="in" id="dr-msg"></textarea></div><div class="inline-msg" id="dr-emsg"></div>`,

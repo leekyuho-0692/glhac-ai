@@ -39,7 +39,7 @@ def test_delivery_api_preserves_status_reason_and_attempts(api, monkeypatch, lan
         })
     if scenario == 'partial_failure':
         results['whatsapp'] = {'channel': 'whatsapp', 'ok': False, 'reason': 'twilio_error:timeout'}
-    monkeypatch.setattr(notify, 'dispatch', lambda n, contacts=None, channels=None:
+    monkeypatch.setattr(notify, 'dispatch', lambda n, contacts=None, channels=None, **mail_options:
                         [results[channel] for channel in channels])
     with SessionLocal() as db:
         db.query(models.Notification).delete(synchronize_session=False)

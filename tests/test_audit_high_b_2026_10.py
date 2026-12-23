@@ -83,7 +83,7 @@ def test_b1_all_channels_no_credentials_skipped(monkeypatch):
 
     # notify.dispatch를 monkeypatch: 모든 채널이 no_credentials 실패
     original_dispatch = _nt.dispatch
-    def mock_dispatch(n, contacts=None, channels=None):
+    def mock_dispatch(n, contacts=None, channels=None, **mail_options):
         # 모든 채널이 no_credentials로 실패
         return [{"channel": ch, "ok": False, "reason": "no_credentials"} for ch in (channels or ["inapp"])]
 

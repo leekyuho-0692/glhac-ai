@@ -204,7 +204,7 @@ def test_threaded_retries_have_one_result(api, operation):
 def test_notification_partial_only_retries_failed_channel(api, monkeypatch):
     cid, _, _ = invoice()
     calls = []
-    def dispatch(n, contacts=None, channels=None):
+    def dispatch(n, contacts=None, channels=None, **mail_options):
         if n.event_type != "d3":
             return [{"channel": ch, "ok": True} for ch in channels]
         calls.append(channels)
@@ -388,7 +388,7 @@ def test_auditor_limit_counts_active_assignments_only(api, kind):
 def test_notification_failure_or_skip_and_retry_budget(api, monkeypatch, reason, expected_status, attempts, dispatch_count):
     cid, _, _ = invoice()
     calls = []
-    def dispatch(n, contacts=None, channels=None):
+    def dispatch(n, contacts=None, channels=None, **mail_options):
         if n.event_type == "d3.fail":
             calls.append(channels)
             if reason == "no_result":
@@ -422,7 +422,7 @@ def test_notification_failure_or_skip_and_retry_budget(api, monkeypatch, reason,
 def test_notification_only_attempted_channels_fail(api, monkeypatch, sms_reason, sms_status, sms_attempts):
     cid, _, _ = invoice()
     calls = []
-    def dispatch(n, contacts=None, channels=None):
+    def dispatch(n, contacts=None, channels=None, **mail_options):
         if n.event_type != "d3.failed":
             return [{"channel": ch, "ok": True} for ch in channels]
         calls.extend(channels)
@@ -453,7 +453,7 @@ def test_notification_only_attempted_channels_fail(api, monkeypatch, sms_reason,
 def test_notification_no_consent_skips_user_channels(api, monkeypatch, channels, expected_status, expected_calls):
     cid, _, _ = invoice()
     calls = []
-    def dispatch(n, contacts=None, channels=None):
+    def dispatch(n, contacts=None, channels=None, **mail_options):
         if n.event_type == "d3.consent":
             calls.extend(channels)
         return [{"channel": ch, "ok": True} for ch in channels]
@@ -481,11 +481,11 @@ def test_notification_unimplemented_channel_is_skipped(api, monkeypatch, channel
     cid, _, _ = invoice()
     calls = []
     original_dispatch = notify.dispatch
-    def dispatch(n, contacts=None, channels=None):
+    def dispatch(n, contacts=None, channels=None, **mail_options):
         if n.event_type != "d3.unimplemented":
             return [{"channel": ch, "ok": True} for ch in channels]
         calls.extend(channels)
-        return original_dispatch(n, contacts=contacts, channels=channels)
+        return original_dispatch(n, contacts=contacts, channels=channels, **mail_options)
     monkeypatch.setattr(notify, "dispatch", dispatch)
     with SessionLocal() as db:
         n = models.Notification(case_id=cid, event_type="d3.unimplemented", channels=channels, status="unsent")
@@ -503,7 +503,7 @@ def test_notification_unimplemented_channel_is_skipped(api, monkeypatch, channel
 def test_notification_concurrent_drains_claim_once(api, monkeypatch):
     cid, _, _ = invoice()
     calls = []
-    def dispatch(n, contacts=None, channels=None):
+    def dispatch(n, contacts=None, channels=None, **mail_options):
         if n.event_type == "d3.concurrent":
             calls.append(channels)
         return [{"channel": ch, "ok": True} for ch in channels]
@@ -677,7 +677,7 @@ def test_verification_does_not_report_concurrent_append_as_deletion(api):
 def test_channel_exception_preserves_previous_channel_success(api, monkeypatch):
     cid, _, _ = invoice()
     calls = []
-    def dispatch(n, contacts=None, channels=None):
+    def dispatch(n, contacts=None, channels=None, **mail_options):
         if n.event_type == "d3.exception":
             calls.extend(channels)
             if channels == ["email"]:

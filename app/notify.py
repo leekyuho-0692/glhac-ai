@@ -112,7 +112,7 @@ def _send_kakao(contacts, text, notification=None):
         return {"channel": "kakao", "ok": False, "reason": "send_error"}
 
 
-def _send_email(contacts, text, notification=None):
+def _send_email(contacts, text, notification=None, *, html=None, attachments=()):
     """SMTP 발송(§10.2). GLHAC_SMTP_HOST 미설정 시 no_credentials."""
     to = contacts.get("email")
     host = os.environ.get("GLHAC_SMTP_HOST")
@@ -128,8 +128,24 @@ def _send_email(contacts, text, notification=None):
     import smtplib
     from email.mime.text import MIMEText
     try:
-        subj = (notification.title if notification and notification.title else text)[:120]
+        subj = " ".join((notification.title if notification and notification.title else text).splitlines())[:120]
         msg = MIMEText(text, _charset="utf-8")
+        if html is not None:
+            from email.mime.multipart import MIMEMultipart
+            alternative = MIMEMultipart("alternative")
+            alternative.attach(msg)
+            alternative.attach(MIMEText(html, "html", "utf-8"))
+            msg = alternative
+        if attachments:
+            from email.mime.multipart import MIMEMultipart
+            from email.mime.application import MIMEApplication
+            mixed = MIMEMultipart("mixed")
+            mixed.attach(msg)
+            for attachment in attachments:
+                part = MIMEApplication(attachment["data"], _subtype="pdf")
+                part.add_header("Content-Disposition", "attachment", filename=attachment["filename"])
+                mixed.attach(part)
+            msg = mixed
         msg["Subject"] = "[GL-HAC] " + subj
         msg["From"] = frm
         msg["To"] = to
@@ -232,7 +248,7 @@ def message_text(notification):
     return (notification.title or "") + (": " + notification.body if notification.body else "")
 
 
-def dispatch(notification, contacts=None, channels=None):
+def dispatch(notification, contacts=None, channels=None, *, html=None, attachments=()):
     """channels 순회 발송. contacts={phone,email,webhook}. inapp은 DB 저장으로 항상 성공."""
     contacts = contacts or {}
     results = []
@@ -243,7 +259,10 @@ def dispatch(notification, contacts=None, channels=None):
             continue
         fn = PROVIDERS.get(ch)
         if fn:
-            results.append(fn(contacts, text, notification))
+            if ch == "email" and (html is not None or attachments):
+                results.append(fn(contacts, text, notification, html=html, attachments=attachments))
+            else:
+                results.append(fn(contacts, text, notification))
         else:
             results.append({"channel": ch, "ok": False, "reason": "not_implemented"})
     return results

@@ -98,11 +98,38 @@ def _do_preassess_review(db, c, actor, body):
     sm.record_event(db, c, c.status, c.status, "preassess.review", actor["role"], actor["uid"],
                     {"sections": sections, "verdict": verdict, "note": (body.get("note") or "").strip()})
     advanced = False
+    client_notice = None
     if edition_review:
         pe.record_finalization(db, c, actor, body)
     elif verdict == "reject":   # SRS PRE-10: 불가 → 사유 통지, 보완 후 재신청(새 사전심사 건)
         for _r in ("client", "consultant"):
-            _m._notify(db, c, "preassess.reject", "AI 사전심사 결과 — 불가", body="사유: " + (body.get("note") or ""), role=_r)
+            notice = _m._notify(db, c, "preassess.reject", "AI 사전심사 결과 — 불가", body="사유: " + (body.get("note") or ""), role=_r)
+            if _r == "client":
+                client_notice = notice
+    if not pe.enabled():
+        from copy import deepcopy
+        from datetime import timezone
+        # 실제 확정 지점에서 스냅샷을 남긴다. 재시도는 현재 케이스·판정을 다시 읽지 않는다.
+        reviewed_at = datetime.now(timezone.utc)
+        lang = _m._problem_documents_language(db, c, "applicant")
+        params = {"verdict": verdict, "sections": deepcopy(sections), "note": (body.get("note") or "").strip(),
+                  "reviewed_at": reviewed_at.isoformat(), "company": c.company_name,
+                  "document_no": "PA-" + reviewed_at.astimezone(timezone(timedelta(hours=9))).strftime("%Y%m%d-%H%M%S") + "-" + c.case_id[:8]}
+        requests = _m._preassess_doc_requests(db, c.case_id)
+        resubmit = _m._preassess_resubmit_latest(db, c.case_id)
+        if requests and (not resubmit or requests[-1]["at"] > resubmit["at"]):
+            from ..notice_mail import request_items
+            request = requests[-1]
+            message = request.get("message")
+            params["doc_request"] = {"items": request_items(request.get("items")),
+                                     "message": message if isinstance(message, str) else ""}
+        if client_notice is None:
+            client_notice = _m._notify(db, c, "preassess.result", role="client", channels=["inapp", "email"])
+        else:
+            client_notice.channels = list(dict.fromkeys([*(client_notice.channels or ["inapp"]), "email"]))
+        client_notice.payload = {"key": "preassess.result", "params": params, "lang": lang}
+        # 보낸 글자 본문도 판정 시점의 수신 언어로 고정한다.
+        client_notice.title, client_notice.body = _m.notify_text(client_notice, lang)
     if verdict == "ready" and not edition_review:
         advanced = _m._auto_advance(db, c, "consultant_review", actor, "preassess.review.auto")
     db.commit()

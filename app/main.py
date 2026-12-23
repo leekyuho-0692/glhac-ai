@@ -1644,6 +1644,11 @@ def _case_dict(c):
 # 사람이 직접 쓴 본문(보완 사유·코멘트)은 번역하지 않는다. 남의 글을 기계가 바꿔 쓰면
 # 심사 기록이 원문과 달라진다.
 NOTIFY_MSG = {
+    "preassess.result": {
+        "ko": ("사전심사 결과 — {verdict_label}", "{company} 사전심사 결과: {verdict_label}\n{opinion_line}사전심사 결과이며 최종 할랄 인증 결정이 아닙니다"),
+        "en": ("Pre-assessment result — {verdict_label}", "Pre-assessment result for {company}: {verdict_label}\n{opinion_line}This is a pre-assessment result, not a final halal certification decision."),
+        "id": ("Hasil prapenilaian — {verdict_label}", "Hasil prapenilaian untuk {company}: {verdict_label}\n{opinion_line}Ini adalah hasil prapenilaian, bukan keputusan akhir sertifikasi halal."),
+    },
     "application.submitted": {
         "ko": ("신청서 작성완료 제출", "{company} 신청서가 제출되었습니다. 경로판정(자기선언/정규) 확정 대기."),
         "en": ("Application submitted", "{company} has submitted its application. Awaiting pathway decision (self-declare / regular)."),
@@ -1972,6 +1977,12 @@ def notify_text(n, lang="ko"):
                     return title, body
         return n.title, n.body
     params = (pl or {}).get("params") or {}
+    if (pl or {}).get("key") == "preassess.result":
+        from .notice_mail import COPY
+        note = params.get("note")
+        opinion_line = COPY[lang]["opinion"] + ": " + note + "\n" if isinstance(note, str) and note.strip() else ""
+        params = {**params, "verdict_label": COPY[lang].get(params.get("verdict"), COPY[lang]["missing"]),
+                  "opinion_line": opinion_line, "company": params.get("company") or COPY[lang]["missing"]}
     try:
         title = tmpl[0].format(**params)
     except (KeyError, IndexError, ValueError):
@@ -2678,7 +2689,16 @@ def drain_notifications(db, batch=50, max_attempts=3):
         results = []
         for ch in channels:
             try:
-                results.extend(_nt.dispatch(n, contacts=contacts, channels=[ch]))
+                mail_options = {}
+                if ch == "email" and os.environ.get("GLHAC_EDITION") != "preassess":
+                    try:
+                        from .notice_mail import render_mail
+                        case = db.get(models.CaseApplication, n.case_id) if n.case_id else None
+                        markup, attachments = render_mail(n, company=case.company_name if case else "")
+                        mail_options = {"html": markup, "attachments": attachments}
+                    except Exception:
+                        logging.getLogger("glhac.notify").warning("알림 HTML 생성 실패: 글자 메일로 발송")
+                results.extend(_nt.dispatch(n, contacts=contacts, channels=[ch], **mail_options))
             except Exception as exc:  # noqa: BLE001
                 # 뒤 채널의 예외가 앞 채널의 성공 기록을 지우면 안 된다.
                 results.append({"channel": ch, "ok": False, "reason": str(exc)})
