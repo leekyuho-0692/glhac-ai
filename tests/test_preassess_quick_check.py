@@ -14,6 +14,7 @@ from io import BytesIO
 from pathlib import Path
 
 import anyio
+import fitz
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -2000,7 +2001,22 @@ def test_background_mail_status_escaping_and_existing_document_copy(client, monk
     body = client.post("/pe/quick-check", json=payload(company=company, lang=lang)).json()
     assert body["mail_status"] == "queued"
     args, kwargs = sent[0]
-    assert kwargs == {"subject_prefix": ""}
+    with SessionLocal() as db:
+        record = db.get(models.PreassessQuickCheck, body["id"])
+        local, _ = pe._report_time(record.created_at.isoformat())
+        document_no = f"QC-{local:%Y%m%d}-{record.id[:8].upper()}"
+    assert set(kwargs) == {"subject_prefix", "attachments"} and kwargs["subject_prefix"] == ""
+    assert len(kwargs["attachments"]) == 1
+    attachment = kwargs["attachments"][0]
+    assert set(attachment) == {"filename", "content_type", "data"}
+    assert attachment["filename"] == document_no + ".pdf"
+    assert attachment["content_type"] == "application/pdf"
+    with fitz.open(stream=attachment["data"], filetype="pdf") as pdf:
+        pdf_text = "".join("".join(page.get_text() for page in pdf).split())
+        assert pdf.metadata["subject"] == document_no
+        assert "DRAFT" not in pdf_text
+        for row in body["result"]["rows"]:
+            assert "".join(row["input_name"].split()) in pdf_text
     assert args[0] == payload()["email"]
     assert escape(company) in args[3] and company not in args[3]
     tr = pe._dictionary()[lang]
@@ -2014,6 +2030,143 @@ def test_background_mail_status_escaping_and_existing_document_copy(client, monk
     assert response.json() == {"mail_status": "failed" if fails else "sent"}
     with SessionLocal() as db:
         assert db.get(models.PreassessQuickCheck, body["id"]).mail_status == response.json()["mail_status"]
+
+
+@pytest.mark.parametrize("lang", ["ko", "en", "id"])
+@pytest.mark.parametrize("recommendation,tone", [("ready", "green"), ("supplement", "orange"), (None, "neutral")])
+def test_quick_mail_design_and_all_input_escaping(monkeypatch, lang, recommendation, tone):
+    from app import preassess_mail as mail
+    from test_preassess_mail import MailHTML
+
+    unsafe = '<script>alert("value")</script>&'
+    result = qc.analyze("소금")
+    result["recommendation_key"] = "preassessment_" + recommendation if recommendation else None
+    result["rows"][0].update(input_name=unsafe, preassessment_verdict=recommendation,
+                              basis=[{"key": "qc_basis_risk", "name": unsafe}])
+    record = models.PreassessQuickCheck(id="1234abcd" + "0" * 24, created_at=datetime(2026, 12, 23, 16, 2),
+        company=unsafe, email=unsafe, phone=unsafe, product=unsafe, category="other", category_other=unsafe,
+        ingredients_raw=unsafe, result=result, lang=lang)
+    monkeypatch.setenv("GLHAC_PE_ORG_NAME", unsafe)
+    monkeypatch.setenv("GLHAC_PE_TZ", "Asia/Seoul")
+    tr = pe._dictionary()[lang]
+    title, plain, markup = qc.render_mail(record, tr)
+    assert title == tr["qc_result_title"]
+    assert unsafe in plain and unsafe not in markup
+    assert markup.count(escape(unsafe)) >= 10
+    assert '2026-12-24 01:02 (UTC+9)' in plain and '2026-12-24 01:02 (UTC+9)' in markup
+    assert "QC-20261224-1234ABCD" in plain and "QC-20261224-1234ABCD" in markup
+    assert "max-width:640px" in markup and "<!--[if mso]>" in markup and "#153b5b" in markup
+    bg, fg = mail._PALETTES[tone]
+    assert f"padding:16px;background-color:{bg};color:{fg};" in markup
+    verdict = tr["qc_mail_verdict_" + recommendation] if recommendation else "—"
+    assert mail._badge(verdict, tone) in markup
+    table = re.search(r"<thead>(.*?)</thead><tbody>(.*?)</tbody>", markup)
+    assert len(re.findall(r"<th ", table[1])) == 5
+    assert len(re.findall(r"<td ", table[2])) == 5
+    for key in ("qc_input_name", "qc_judgment", "material_evidence_tier", "intake_mail_required", "qc_basis",
+                "qc_request_summary", "qc_disclaimer", "qc_mail_automated", "preassessment_evidence_hint"):
+        assert escape(tr[key]) in markup and tr[key] in plain
+    parsed = MailHTML(markup)
+    assert parsed.tags[0] == ("html", {"lang": lang})
+    assert not {"script", "style", "link", "img", "iframe", "form"}.intersection(t for t, _ in parsed.tags)
+    assert all(not k.lower().startswith("on") for _, attrs in parsed.tags for k in attrs)
+    monkeypatch.setenv("GLHAC_PE_ORG_NAME", " ")
+    assert "Halal Pre-Assessment" in qc.render_mail(record, tr)[2]
+
+
+@pytest.mark.parametrize("lang", ["ko", "en", "id"])
+@pytest.mark.parametrize("pdf_fails", [False, True])
+def test_quick_mail_full_pdf_bounded_html_and_failure_fallback(client, monkeypatch, caplog, lang, pdf_fails):
+    from app import preassess_reviewer_mail as reports
+
+    monkeypatch.setenv("GLHAC_PE_TZ", "Asia/Seoul")
+    names = [f"Ingredient-{i:03d}" for i in range(100)]
+    raw = "\n".join(names) + "\n" + "원문 확인 " * 200 + "RAW-END"
+    result = qc.analyze("소금")
+    result["rows"] = [{**result["rows"][0], "input_name": name} for name in names]
+    result["counts"].update(total=100, none=100)
+    request_id = "1234abcd" + hashlib.sha256(f"{lang}-{pdf_fails}".encode()).hexdigest()[:24]
+    with SessionLocal() as db:
+        db.add(models.PreassessQuickCheck(id=request_id, created_at=datetime(2026, 12, 23, 16, 2),
+            company='Company <script>&', email="private@example.com", phone="010-1234-5678", product="Product",
+            category="food", category_other="", ingredients_raw=raw, result=result, lang=lang,
+            client_ip_hash="test", mail_status="queued"))
+        db.commit()
+    active_sessions, rendered, sent = [], [], []
+
+    @contextmanager
+    def session_factory():
+        with SessionLocal() as db:
+            active_sessions.append(db)
+            try:
+                yield db
+            finally:
+                active_sessions.pop()
+
+    render_pdf = reports.render_pdf
+    def pdf(markup, **kwargs):
+        assert not active_sessions
+        assert kwargs == {"title": pe._dictionary()[lang]["qc_result_title"],
+            "document_no": "QC-20261224-1234ABCD", "digest": hashlib.sha256(markup.encode()).hexdigest(), "draft": False}
+        assert all(name in markup for name in names) and "RAW-END" in markup
+        rendered.append((markup, kwargs))
+        if pdf_fails:
+            raise RuntimeError("private@example.com 010-1234-5678")
+        return render_pdf(markup, **kwargs)
+
+    def send(*args, **kwargs):
+        assert not active_sessions
+        with SessionLocal() as db:
+            assert db.get(models.PreassessQuickCheck, request_id).mail_status == "sending"
+        sent.append((args, kwargs))
+
+    monkeypatch.setattr(reports, "render_pdf", pdf)
+    monkeypatch.setattr(qc.mail_delivery, "send", send)
+    qc.deliver(request_id, session_factory, pe._dictionary())
+    assert len(rendered) == len(sent) == 1
+    args, kwargs = sent[0]
+    assert args[0] == "private@example.com"
+    assert kwargs["subject_prefix"] == ""
+    plain, markup = args[2:4]
+    assert raw in plain and all(name in plain for name in names)
+    table = re.search(r"<thead>(.*?)</thead><tbody>(.*?)</tbody>", markup)
+    limit = 100 if pdf_fails else 30
+    assert len(re.findall(r"<th ", table[1])) == 5
+    assert table[2].count("<tr>") == limit and table[2].count("<td ") == 5 * limit
+    for index, name in enumerate(names):
+        assert (name in table[2]) == (index < limit)
+    tr = pe._dictionary()[lang]
+    if pdf_fails:
+        assert kwargs["attachments"] == []
+        assert "width:20%;" in markup and "width:83pt;" in rendered[0][0]
+        assert escape(raw).replace("\n", "<br>") in markup and "PDF" not in markup
+        assert tr["qc_mail_full_pdf"] not in markup
+        records = [r for r in caplog.records if r.name == qc.__name__]
+        assert [r.getMessage() for r in records] == ["QUICK_CHECK_PDF_FAILED id=" + request_id]
+        assert all(r.exc_info is None for r in records)
+        assert "private@example.com" not in caplog.text and "010-1234-5678" not in caplog.text
+    else:
+        assert len(markup.encode()) < 102 * 1024
+        assert escape(tr["intake_mail_more"].format(count=70)) in markup
+        assert escape(tr["qc_mail_full_pdf"]) in markup and "RAW-END" not in markup
+        assert escape(raw[:qc.MAIL_INGREDIENT_LIMIT] + "…").replace("\n", "<br>") in markup
+        assert len(kwargs["attachments"]) == 1
+        attachment = kwargs["attachments"][0]
+        assert attachment == {"filename": "QC-20261224-1234ABCD.pdf", "content_type": "application/pdf",
+                              "data": attachment["data"]}
+        with fitz.open(stream=attachment["data"], filetype="pdf") as document:
+            pdf_text = "".join("".join(page.get_text(clip=fitz.Rect(0, 0, page.rect.width, page.rect.height - 36))
+                                      for page in document).split())
+            assert all(name in pdf_text for name in names)
+            assert "".join(raw.split()) in pdf_text
+            assert "DRAFT" not in pdf_text
+            assert document.metadata["keywords"] == "sha256:" + rendered[0][1]["digest"]
+        # Same content yields the same document bytes and identity.
+        assert attachment["data"] == render_pdf(rendered[0][0], **rendered[0][1])
+    with SessionLocal() as db:
+        assert db.get(models.PreassessQuickCheck, request_id).mail_status == "sent"
+    qc.deliver(request_id, session_factory, pe._dictionary())
+    assert len(rendered) == len(sent) == 1
 
 
 def test_mail_is_enqueued_not_sent_in_request_handler(client, monkeypatch):

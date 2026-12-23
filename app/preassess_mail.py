@@ -213,21 +213,35 @@ def _badge(label, tone="neutral"):
     return f'<span style="display:inline-block;padding:3px 7px;background-color:{bg};color:{fg};border-radius:4px;font-size:12px;font-weight:700;">{_e(label)}</span>'
 
 
-def _table(headers, rows, *, status=False):
-    heading = "".join(f'<th scope="col" style="{_CELL}background-color:#edf2f7;color:#334155;font-size:12px;">{_e(h)}</th>' for h in headers)
+def _table(headers, rows, *, status=False, status_column=None, column_widths=None):
+    # Email uses percentages; Story needs absolute CSS lengths to respect ratios.
+    # Keep widths on headers so body content does not overwrite Story's sizing.
+    widths = [""] * len(headers) if column_widths is None else [
+        f"width:{_e(width)};" for width in column_widths]
+    if len(widths) != len(headers):
+        raise ValueError("column_widths must match headers")
+    heading = "".join(f'<th scope="col" style="{width}{_CELL}background-color:#edf2f7;color:#334155;font-size:12px;">{_e(h)}</th>'
+                      for h, width in zip(headers, widths))
     body = []
     for row in rows:
-        cells = [_e(cell) for cell in (row[:3] if status else row)]
+        cells = [_e(cell) for cell in (row[:3] if status else row[:-1] if status_column is not None else row)]
         if status:
             cells[2] = _badge(row[2], row[3])
+        elif status_column is not None:
+            cells[status_column] = _badge(row[status_column], row[-1])
         body.append("<tr>" + "".join(f'<td style="{_CELL}">{cell}</td>' for cell in cells) + "</tr>")
     return ('<table width="100%" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;table-layout:fixed;font-size:13px;color:#1f2937;background-color:#ffffff;">'
             + "<thead><tr>" + heading + "</tr></thead><tbody>" + "".join(body) + "</tbody></table>")
 
 
-def _paragraph(value, *, muted=False):
+def _paragraph(value, *, muted=False, preserve_lines=False):
     color = "#475569" if muted else "#1f2937"
-    return f'<p style="margin:10px 0;line-height:1.65;color:{color};">{_e(value)}</p>' if value else ""
+    content = _e(value)
+    wrap = ""
+    if preserve_lines:
+        content = content.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br>")
+        wrap = "overflow-wrap:anywhere;word-break:break-word;"  # 띄어쓰기 없는 긴 원문이 화면을 넘지 않게
+    return f'<p style="margin:10px 0;line-height:1.65;color:{color};{wrap}">{content}</p>' if value else ""
 
 
 def _section(title, content):
@@ -235,18 +249,27 @@ def _section(title, content):
             f'<h2 style="margin:0 0 12px;font-size:18px;line-height:1.4;color:#172b4d;">{_e(title)}</h2>{content}</td></tr>')
 
 
+def _summary(label, hint, metrics, *, tone, detail="", pdf_metrics=False):
+    bg, fg = _PALETTES[tone]
+    metric_width = "width:25%;" if pdf_metrics else ""
+    metrics = "".join(f'<td width="25%" style="{metric_width}padding:12px 4px;text-align:center;vertical-align:top;background-color:#f1f5f9;color:#334155;font-size:11px;">'
+                      f'<strong style="display:block;font-size:22px;line-height:1.4;color:#172b4d;">{_e(count)}</strong>{_e(label)}</td>'
+                      for label, count in metrics)
+    metrics_role = "" if pdf_metrics else ' role="presentation"'
+    return (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">'
+               f'<tr><td style="padding:16px;background-color:{bg};color:{fg};">'
+               f'<strong style="font-size:18px;">{_e(label)}</strong>'
+               f'<p style="margin:8px 0 0;line-height:1.6;">{_e(hint)}</p>'
+               + (f'<p style="margin:8px 0 0;font-weight:700;">{_e(detail)}</p>' if detail else "")
+               + '</td></tr></table>'
+               f'<table{metrics_role} width="100%" cellpadding="0" cellspacing="0" style="margin-top:8px;border-collapse:collapse;table-layout:fixed;"><tr>{metrics}</tr></table>')
+
+
 def render_html(view):
     tr = view["tr"]
-    bg, fg = _PALETTES["green" if view["ok"] else "orange"]
-    metrics = "".join(f'<td width="25%" style="padding:12px 4px;text-align:center;vertical-align:top;background-color:#f1f5f9;color:#334155;font-size:11px;">'
-                      f'<strong style="display:block;font-size:22px;line-height:1.4;color:#172b4d;">{count}</strong>{_e(label)}</td>'
-                      for label, count in view["metrics"])
-    summary = (f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">'
-               f'<tr><td style="padding:16px;background-color:{bg};color:{fg};">'
-               f'<strong style="font-size:18px;">{_e(tr["intake_mail_complete" if view["ok"] else "intake_mail_supplement"])}</strong>'
-               f'<p style="margin:8px 0 0;line-height:1.6;">{_e(tr["intake_received" if view["ok"] else "intake_supplement"])}</p>'
-               f'<p style="margin:8px 0 0;font-weight:700;">{_e(view["action_count"])}</p></td></tr></table>'
-               f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:8px;border-collapse:collapse;table-layout:fixed;"><tr>{metrics}</tr></table>')
+    summary = _summary(tr["intake_mail_complete" if view["ok"] else "intake_mail_supplement"],
+                       tr["intake_received" if view["ok"] else "intake_supplement"], view["metrics"],
+                       tone="green" if view["ok"] else "orange", detail=view["action_count"])
     sections = [_section(tr["intake_mail_summary"], summary)]
     if view["actions"]:
         rows = []
@@ -285,20 +308,26 @@ def render_html(view):
                     f'<td bgcolor="#153b5b" style="padding:12px 18px;background-color:#153b5b;border-radius:5px;">'
                     f'<a href="{_e(view["url"])}" style="display:inline-block;color:#ffffff;text-decoration:underline;font-weight:700;">{_e(tr["intake_mail_portal"])}</a></td></tr></table>')
     sections.append(_section(tr["intake_mail_next"], content))
+    return _frame(view, sections, title=tr["intake_mail_title"], disclaimer=tr["intake_mail_disclaimer"])
+
+
+def _frame(view, sections, *, title, disclaimer, automated=None):
+    """Shared inline-only mail shell; content sections are already escaped HTML."""
     return (f'<!doctype html><html lang="{_e(view["lang"])}"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width, initial-scale=1.0">'
-            f'<title>{_e(tr["intake_mail_title"])}</title></head>'
+            f'<title>{_e(title)}</title></head>'
             f'<body style="margin:0;padding:0;background-color:#e9eef3;color:#1f2937;font-family:{_FONT};font-size:14px;line-height:1.6;">'
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" bgcolor="#e9eef3" style="width:100%;border-collapse:collapse;background-color:#e9eef3;"><tr><td align="center" style="padding:20px 8px;">'
             '<!--[if mso]><table role="presentation" width="640" cellpadding="0" cellspacing="0"><tr><td><![endif]-->'
             '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" align="center" bgcolor="#ffffff" style="width:100%;max-width:640px;border-collapse:collapse;background-color:#ffffff;">'
             '<tr><td bgcolor="#153b5b" style="padding:26px 20px;background-color:#153b5b;color:#ffffff;overflow-wrap:anywhere;word-break:break-word;">'
             f'<p style="margin:0 0 8px;color:#dbeafe;font-size:13px;">{_e(view["agency"])}</p>'
-            f'<h1 style="margin:0 0 14px;font-size:24px;line-height:1.4;color:#ffffff;">{_e(tr["intake_mail_title"])}</h1>'
+            f'<h1 style="margin:0 0 14px;font-size:24px;line-height:1.4;color:#ffffff;">{_e(title)}</h1>'
             f'<p style="margin:0;color:#ffffff;">{_e(view["case"])}</p>'
             f'<p style="margin:4px 0 0;color:#e2e8f0;font-size:12px;">{_e(view["time"])}</p>'
             + (f'<p style="margin:8px 0 0;color:#ffffff;">{_e(view["company"])}</p>' if view["company"] else "")
             + "</td></tr>" + "".join(sections)
             + '<tr><td style="padding:20px;background-color:#f1f5f9;color:#475569;font-size:12px;">'
-            + _paragraph(tr["intake_mail_disclaimer"], muted=True) + _paragraph(tr["intake_mail_automated"], muted=True)
+            + _paragraph(disclaimer, muted=True) + _paragraph(
+                view["tr"]["intake_mail_automated"] if automated is None else automated, muted=True)
             + '</td></tr></table><!--[if mso]></td></tr></table><![endif]--></td></tr></table></body></html>')

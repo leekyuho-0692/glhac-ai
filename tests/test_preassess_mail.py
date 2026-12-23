@@ -1,5 +1,6 @@
 """Receipt mail rendering: public fields, all languages, bounded lists and MIME."""
 import copy
+import hashlib
 from html import escape
 from html.parser import HTMLParser
 
@@ -7,6 +8,40 @@ import pytest
 
 from app import main as _m, mail_delivery
 from app.routers import preassess_edition as pe
+
+
+@pytest.mark.parametrize("lang,intake_hashes,reviewer_hashes", [
+    ("ko", ("bf9dd5037623d72c9afe260d0456764324fc293336041ca947646fd761e991b2",
+            "04b384f0735b2ed7484f509fef0fa927b30974b5da10995ea6e367aa6f53ba4d",
+            "e10d8edb3421e7220b68a70603ef0758e26d37e30ae2612c8c1f9ed5364ba683"),
+           ("ee24e6f1e90d757f7fd4d8b0e52289d28b2c14469d88a7965366af1c6f16d285",
+            "9c5c15bd4124968a48f179fc44c93f0e7f4413fa35b0f4e6138b0e4fd0937d31",
+            "226c36c5a564bf4675435dc718f694e6f11fcd8f9a3a912d9c535cd6c33a1091")),
+    ("en", ("8bfe4cf6b591974b42761018b59d3c908cf431f9e9243fafd9c1984696737ca6",
+            "b295126718b1fbb29a5b2bcc96f6fb0f4c9116e061e87b098a7ef7c8e6f4d509",
+            "9c49ac4aff0088ca0384ef5a87f083a9d405cf770a215cf7e12b614243d7aac3"),
+           ("aae497319399a72327e7ee1a7b6debc83060d077783e2f02747e54dfaaf38d40",
+            "5070cfffa285820ed0a00d7dfda42bfff0994d55e53f0f8cd56ee0b969f8de1d",
+            "fb83d3e3c4e3f27d340446bc1234408bdf66711e71c3d9c9b28cd9cb31e4e2b4")),
+    ("id", ("648829121ad2e83b499509af22ff274b254fb95f159cbada32b3bf433cee6084",
+            "910e92228afe35dd7bd8a00cb9acfe6cdd9806535a730fb695b307db86e93cc5",
+            "6571e59e0b7fd852acf01029442088b6d0ceb4569c4623172634580fdac2fae8"),
+           ("cc4d6f89cc31dbae7467bf48cbe6f2ea90d42e2fe91fb5aa07accd097ff0273c",
+            "392c69e29abc7d071bc9220bbcc52de58309abba6d5b0c93c3c0f2fece54e91c",
+            "a4b78febf2fa1454d16c1aa571fd5bbe35209c4e4aa6fe98a9f2cf45b7dcd4e5")),
+])
+def test_existing_intake_and_reviewer_mail_bytes_unchanged(monkeypatch, lang, intake_hashes, reviewer_hashes):
+    """Subject/text/HTML hashes captured before extracting the shared shell."""
+    from app import preassess_reviewer_mail as reports
+    from test_preassess_reviewer_pdf import report_fixture
+
+    monkeypatch.setenv("GLHAC_PE_ORG_NAME", "Snapshot Agency")
+    monkeypatch.setenv("GLHAC_PE_PUBLIC_URL", "https://example.test/pre/")
+    monkeypatch.setenv("GLHAC_PE_TZ", "Asia/Seoul")
+    intake = pe._intake_mail("CASE-1", receipt(lang), checked_at="2026-12-12T01:02:00Z")
+    reviewer = reports.render("SAMPLE-001", "한빛식품 주식회사", report_fixture(lang), lang, at="2026-12-12T01:00:00Z")
+    for rendered, expected in ((intake, intake_hashes), (reviewer, reviewer_hashes)):
+        assert tuple(hashlib.sha256(value.encode()).hexdigest() for value in rendered) == expected
 
 
 def receipt(lang="ko"):
@@ -233,3 +268,10 @@ def test_hash_includes_both_rendered_alternatives():
 def test_email_translation_keys_have_language_parity():
     keys = [{key for key in pe._dictionary()[lang] if key.startswith("intake_mail_")} for lang in ("ko", "en", "id")]
     assert keys[0] == keys[1] == keys[2]
+
+
+def test_unbroken_original_text_can_wrap_without_changing_other_paragraphs():
+    from app import preassess_mail as mail
+    wrapped = mail._paragraph("Water,Glycerin,Niacinamide", preserve_lines=True)
+    assert "overflow-wrap:anywhere;word-break:break-word;" in wrapped
+    assert "overflow-wrap" not in mail._paragraph("Water,Glycerin,Niacinamide")

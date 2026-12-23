@@ -1,8 +1,9 @@
 """Public intake adapter for the existing material classifier and mail transport."""
 import hashlib
 import hmac
+import logging
+import os
 import re
-from html import escape
 from types import SimpleNamespace
 from typing import Literal
 
@@ -13,6 +14,9 @@ from . import auth, mail_delivery, material_tiers, models, preassess_materials, 
 from .mail_features import EmailRequest
 
 
+log = logging.getLogger(__name__)
+MAIL_ROW_LIMIT = 30
+MAIL_INGREDIENT_LIMIT = 1000
 CATEGORIES = ("food", "cosmetics", "pharmaceuticals", "livestock", "supplements", "other")
 DOCUMENT_KEYS = {"none": "material_evidence_none", "source_documents": "intake_mail_source_document",
                  "certificate": "intake_mail_halal_document"}
@@ -879,9 +883,25 @@ def mail_token(request_id):
     return hmac.new(auth.SECRET, ("pe.quick-check-mail:" + request_id).encode(), hashlib.sha256).hexdigest()
 
 
-def render_mail(record, tr):
+def _document_no(record):
+    from .routers.preassess_edition import _report_time
+
+    local, _ = _report_time(record.created_at.isoformat())
+    return f"QC-{local:%Y%m%d}-{record.id[:8].upper()}"
+
+
+def render_mail(record, tr, *, pdf_attached=False, for_pdf=False):
+    from . import preassess_mail as mail
+    from .routers.preassess_edition import _report_time
+
     def translated(key, **values):
         return tr[key].format(**values)
+
+    def column_widths(*percentages):
+        # Story does not resolve percentage cell widths. Its A4 mail table has
+        # about 480pt available, including 13pt padding/border per column.
+        content_width = 480 - 13 * len(percentages)
+        return [f"{p * content_width / 100:g}pt" if for_pdf else f"{p}%" for p in percentages]
     category = tr["qc_category_" + record.category]
     if record.category == "other":
         category += " (" + record.category_other + ")"
@@ -896,15 +916,39 @@ def render_mail(record, tr):
     title, disclaimer = tr["qc_result_title"], tr["qc_disclaimer"]
     conclusion = tr[record.result["recommendation_key"]] if record.result.get("recommendation_key") else ""
     hint = tr["preassessment_evidence_hint"]
-    text = "\n".join([title, conclusion, hint, counts, *[" | ".join(row) for row in [headers, *rows]],
-                      tr["qc_request_summary"], *[f"{key}: {value}" for key, value in summary], disclaimer])
-    table = "<table><thead><tr>" + "".join("<th>" + escape(v) + "</th>" for v in headers) + "</tr></thead><tbody>"
-    table += "".join("<tr>" + "".join("<td>" + escape(v) + "</td>" for v in row) + "</tr>" for row in rows)
-    markup = ("<!doctype html><html><body><h1>" + escape(title) + "</h1><p>" + escape(conclusion)
-              + "</p><p>" + escape(hint) + "</p><p>" + escape(counts) + "</p>"
-              + table + "</tbody></table><h2>" + escape(tr["qc_request_summary"]) + "</h2><dl>"
-              + "".join("<dt>" + escape(key) + "</dt><dd>" + escape(value) + "</dd>" for key, value in summary)
-              + "</dl><p>" + escape(disclaimer) + "</p></body></html>")
+    view = {"tr": tr, "lang": record.lang, "company": record.company,
+            "agency": (os.getenv("GLHAC_PE_ORG_NAME") or "").strip() or "Halal Pre-Assessment",
+            "case": tr["document_no"] + ": " + _document_no(record),
+            "time": tr["qc_mail_analyzed_at"].format(time=_report_time(record.created_at.isoformat())[1])}
+    text = "\n".join([view["agency"], title, record.company, view["case"], view["time"],
+                      conclusion, hint, counts, *[" | ".join(row) for row in [headers, *rows]],
+                      tr["qc_request_summary"], *[f"{key}: {value}" for key, value in summary],
+                      disclaimer, tr["qc_mail_automated"]])
+    tones = {"ready": "green", "supplement": "orange"}
+    metrics = [(tr["qc_ingredients" if key == "total" else "qc_tier_" + key], value)
+               for key, value in record.result["counts"].items()]
+    sections = [mail._section(tr["qc_mail_summary"], mail._summary(conclusion, hint, metrics, pdf_metrics=True,
+        tone={"preassessment_" + key: tone for key, tone in tones.items()}.get(
+            record.result.get("recommendation_key"), "neutral")))]
+    shown = rows[:MAIL_ROW_LIMIT] if pdf_attached else rows
+    html_rows = [[row[0], tr["qc_mail_verdict_" + source["preassessment_verdict"]]
+                 if source.get("preassessment_verdict") else "—", *row[2:],
+                 tones.get(source.get("preassessment_verdict"), "neutral")]
+                for row, source in zip(shown, record.result["rows"])]
+    table = mail._table(headers, html_rows, status_column=1, column_widths=column_widths(20, 18, 15, 20, 27))
+    if len(shown) < len(rows):
+        table += mail._paragraph(tr["intake_mail_more"].format(count=len(rows) - len(shown)), muted=True)
+    if pdf_attached:
+        table += mail._paragraph(tr["qc_mail_full_pdf"], muted=True)
+        if len(record.ingredients_raw) > MAIL_INGREDIENT_LIMIT:
+            summary[-1] = (tr["qc_ingredients"], record.ingredients_raw[:MAIL_INGREDIENT_LIMIT] + "…")
+    sections.append(mail._section(tr["qc_mail_assessment"], table))
+    # A PDF table cell cannot span pages. Keep the unbounded source in a
+    # flowing paragraph so even a multi-page ingredient list remains complete.
+    sections.append(mail._section(tr["qc_request_summary"],
+        mail._table([tr["intake_mail_category"], tr["intake_mail_detail"]], summary[:-1], column_widths=column_widths(30, 70))
+        + mail._paragraph(summary[-1][0]) + mail._paragraph(summary[-1][1], preserve_lines=True)))
+    markup = mail._frame(view, sections, title=title, disclaimer=disclaimer, automated=tr["qc_mail_automated"])
     return title, text, markup
 
 
@@ -915,11 +959,30 @@ def deliver(request_id, session_factory, dictionary):
         if not record or record.mail_status != "queued":
             return
         record.mail_status = "sending"
-        recipient = record.email
-        subject, text, markup = render_mail(record, dictionary[record.lang])
+        # Snapshot loaded fields before commit expires the ORM instance. Rendering
+        # and PDF generation must not keep a database session open.
+        snapshot = SimpleNamespace(**{key: getattr(record, key) for key in (
+            "id", "created_at", "company", "email", "phone", "product", "category",
+            "category_other", "ingredients_raw", "result", "lang")})
         db.commit()
     try:
-        mail_delivery.send(recipient, subject, text, markup, subject_prefix="")
+        tr = dictionary[snapshot.lang]
+        subject, text, markup = render_mail(snapshot, tr)
+        attachments = []
+        try:
+            from .preassess_reviewer_mail import render_pdf
+
+            document_no = _document_no(snapshot)
+            pdf_markup = render_mail(snapshot, tr, for_pdf=True)[2]
+            pdf = render_pdf(pdf_markup, title=subject, document_no=document_no,
+                             digest=hashlib.sha256(pdf_markup.encode("utf-8")).hexdigest(), draft=False)
+            attachments = [{"filename": document_no + ".pdf", "content_type": "application/pdf", "data": pdf}]
+        except Exception:
+            # Exception messages may contain contact details; log only the ID.
+            log.warning("QUICK_CHECK_PDF_FAILED id=%s", request_id)
+        if attachments:
+            subject, text, markup = render_mail(snapshot, tr, pdf_attached=True)
+        mail_delivery.send(snapshot.email, subject, text, markup, subject_prefix="", attachments=attachments)
         status = "sent"
     except HTTPException as exc:
         status = "not_configured" if isinstance(exc.detail, dict) and exc.detail.get("code") == "EMAIL_UNAVAILABLE" else "failed"

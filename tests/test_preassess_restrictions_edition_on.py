@@ -7,6 +7,7 @@ def _merge_edition_mode(monkeypatch):
     monkeypatch.setenv("GLHAC_EDITION", "preassess")
 
 from types import SimpleNamespace
+from datetime import datetime
 
 import fitz
 import pytest
@@ -78,8 +79,8 @@ def test_mail_reports_explain_conclusion_separately_from_evidence(case, lang, ra
     for body in preassess_reviewer_mail.render(c.case_id, c.company_name, draft, lang, at="2026-12-16T00:00:00Z"):
         assert tr["preassessment_" + expected] in body
     result = qc.analyze(raw)
-    record = SimpleNamespace(**{k: v for k, v in payload(ingredients=raw).items() if k != "ingredients"},
-                             ingredients_raw=raw, result=result)
+    record = SimpleNamespace(**{k: v for k, v in payload(ingredients=raw, lang=lang).items() if k != "ingredients"},
+                             id="1234abcd", created_at=datetime(2026, 12, 23), ingredients_raw=raw, result=result)
     _, text, markup = qc.render_mail(record, tr)
     for body in (text, markup):
         assert tr["preassessment_" + expected] in body
