@@ -171,7 +171,8 @@ def test_04_form_guidance_is_excluded_at_numbered_row_boundary():
     assert not any(note in intake._parse_ingredient_markers(parsed)[1] for note in INSTRUCTIONS)
 
 
-def test_04_legacy_guidance_and_suspects_are_retained_with_reasons(case):
+def test_04_legacy_guidance_and_suspects_are_retained_with_reasons(case, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     values = INSTRUCTIONS + ["Korea", "-", "", None]
     doc = document(case, "Form 3-10.xlsx", kind="material_list", fields={"_material_pending": [{"value": v} for v in values]})
     before = copy.deepcopy(doc.fields)
@@ -272,6 +273,7 @@ def test_09_only_halal_measurements_drive_draft_warnings(case):
 
 
 def test_10_multisheet_reads_form3_and_preserves_form5_and_operating_boundaries(monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     monkeypatch.setattr(intake.ai_local, "provider", lambda: "none")
     form5 = [["Form.5 List of materials used"], ["No", "Nama Bahan\n재료명", None, "Produsen", "Negara"],
              [None, "KOR", "ENG"], [1, "정제수", "Water", "Supplier", "Korea"], [2, "OLIGO-HA", "OLIGO-HA", "Supplier", "Korea"]]

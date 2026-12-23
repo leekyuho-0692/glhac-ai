@@ -60,7 +60,8 @@ def origin_module(path, name):
     ("Form.5", ["No", "Nama Bahan", "Produsen", "Negara", "비고"]),
     ("Ingredients", ["번호", "원료명", "INS No.", "용도", "비고"])])
 @pytest.mark.parametrize("note", ["※ 할랄인증서 추후 제출", "* 비고: 동물성", "※ 증빙서류 첨부"])
-def test_01_name_cell_only_controls_guidance_exclusion(case, title, header, note):
+def test_01_name_cell_only_controls_guidance_exclusion(case, title, header, note, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     raw = workbook({title: [header, [1, "정제수"],
         [2, "돼지젤라틴 (Pork Gelatin)", "Supplier", "Korea", note],
         [3, "※ 작성 시 참고사항: Pork 사용 여부 확인"]]})
@@ -111,7 +112,8 @@ def test_02_old_hit_resolves_only_with_complete_negative_declaration(case, trunc
     assert result["negative_declarations"][0]["evidence"]
 
 
-def test_03_form3_is_product_list_and_all_sheets_remain_screened(case):
+def test_03_form3_is_product_list_and_all_sheets_remain_screened(case, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     sheets = {"Form.3 Product List": [["No", "Product Name"], [1, "Sample Product"]]}
     single = intake.parse_file("Form.3.xlsx", workbook(sheets))
     assert "[전성분표]" not in single
@@ -125,7 +127,8 @@ def test_03_form3_is_product_list_and_all_sheets_remain_screened(case):
     assert intake.classify("combined.xlsx", text)["fields"]["_tail_screening"]["haram_hits"]
 
 
-def test_03_standalone_form3_preserves_bilingual_product_aliases(case):
+def test_03_standalone_form3_preserves_bilingual_product_aliases(case, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     text = intake.parse_file("Form.3.xlsx", workbook({"Form.3": [["No", "Product Name", None],
         [None, "KOR", "ENG"], [1, "제품 하나", "Product One"], [2, "제품 둘", "Product Two"]]}))
     result = intake.parse_typed_text("product_list", "Form.3.xlsx", str(text))
@@ -134,7 +137,8 @@ def test_03_standalone_form3_preserves_bilingual_product_aliases(case):
     assert result["doc_type"] == "product_list" and "[전성분표]" not in text
 
 
-def test_03_form_docx_preserves_paragraphs_in_reading_order(case):
+def test_03_form_docx_preserves_paragraphs_in_reading_order(case, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     doc = docx.Document(); doc.add_paragraph("Cover")
     doc.add_table(rows=1, cols=1).cell(0, 0).text = "(Form.1) Client Intake Form\nClient Name\nPerson"
     doc.add_paragraph("공정 보조제로 돈지(Lard) 사용")
@@ -183,7 +187,8 @@ def test_04_registered_assessment_cannot_be_downgraded(case, result, known):
     assert project(case)["rows"][0]["needs_confirmation"]
 
 
-def test_04_distinct_sheet_rows_do_not_merge_and_blank_names_disappear(case):
+def test_04_distinct_sheet_rows_do_not_merge_and_blank_names_disappear(case, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     raw = workbook({"Form.5": [["No", "Nama Bahan", None, "Produsen", "Negara"], [None, "KOR", "ENG"],
         [1, "향료", "Lard"], [2, "향료", "Water"], [3, "-", "N/A"], [4, "none", "해당없음"]]})
     text = intake.parse_file("Form.5.xlsx", raw)

@@ -556,8 +556,14 @@ def test_b4_main_off_matches_1c99df6_bpjph_missing_expiry(monkeypatch):
     result = {'doc_type': 'halal_certificate', 'confidence': .9, 'fields': fields}
     before = old_intake._parsed_result(copy.deepcopy(result), text)['fields']
     after = intake._parsed_result(copy.deepcopy(result), text)['fields']
-    assert before['_missing_fields'] == ['expiry_date'] and not after.get('_missing_fields')
+    assert before['_missing_fields'] == ['expiry_date']
+    assert after == before
     monkeypatch.setenv('GLHAC_EDITION', 'preassess')
+    supplemented = intake._parsed_result(copy.deepcopy(result), text)['fields']
+    assert supplemented['cert_no'] == fields['cert_no']
+    assert supplemented['issuer'] == fields['issuer']
+    assert '_missing_fields' not in supplemented
+    assert 'expiry_date' not in supplemented
     assert 'expiry_unknown' not in cert_verify.certificate_evidence_issues(source)
 
 

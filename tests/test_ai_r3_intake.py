@@ -256,13 +256,20 @@ def test_actual_one_line_ocr_fields(text):
     ('Certificate No: ID123\nIssuer: BPJPH', 2, []),
     ('Issuer: BPJPH\nValid until: 2027-01-01', 2, ['cert_no'])])
 @pytest.mark.usefixtures("rule_only_intake")
-def test_certificate_confidence_requires_two_evidence_fields(body, count, missing_fields):
+@pytest.mark.parametrize('edition', ['', 'preassess'])
+def test_certificate_confidence_requires_two_evidence_fields(body, count, missing_fields, monkeypatch, edition):
+    monkeypatch.setenv('GLHAC_EDITION', edition)
+    extracted_missing = missing_fields
+    if not edition and 'Valid until:' not in body:
+        # 1c99df6 requires expiry_date between cert_no and issuer in main mode.
+        extracted_missing = [key for key in ('cert_no', 'expiry_date', 'issuer')
+                             if key == 'expiry_date' or key in missing_fields]
     result = intake.classify('Halal Certificate.txt', body)
     assert (result['confidence'] == .9) == (count >= 2)
     if count < 2:
         assert result['confidence'] < .5
-    if missing_fields:
-        assert result['fields']['_missing_fields'] == missing_fields
+    if extracted_missing:
+        assert result['fields']['_missing_fields'] == extracted_missing
     else:
         assert '_missing_fields' not in result['fields']
     doc = models.DocumentAsset(filename='Halal Certificate.txt', doc_type='halal_certificate', text_full=body,

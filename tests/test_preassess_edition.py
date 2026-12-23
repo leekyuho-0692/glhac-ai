@@ -1030,7 +1030,8 @@ KOREAN_REGISTRATION_FIELDS = {"company_name": "주식회사질경이", "nib": "2
 
 
 @pytest.mark.parametrize("title", ["사업자등록증명", "사업자등록증", "사 업 자 등 록 증"])
-def test_korean_registration_after_notice_is_confirmed_from_body(title):
+def test_korean_registration_after_notice_is_confirmed_from_body(title, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     text = KOREAN_REGISTRATION.replace("사업자등록증명", title)
     assert m.intake.refine_doctype_reason("", None, text)[0] == "nib_business_license"
     assert m.intake.autofill_value_in_text("company_name", "주식회사질경이", text)

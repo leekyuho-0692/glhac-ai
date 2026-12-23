@@ -283,3 +283,28 @@ node --test tests/preassess_edition.test.cjs
 ```
 
 읽기 제한/자동확정 계약은 유지한다. 40쪽 OCR/LLM 및 20만 자 상한을 늘리지 않고, 상한 이후 이미 읽는 native text를 보조 근거로 사용한다. 텍스트가 없는 상한 이후 이미지나 문맥 수집 상한 때문에 근거를 확보하지 못한 신호는 담당자 확인으로 남는다. 새 문맥 메타데이터와 회전 보정은 **재파싱 시 생성**되므로 운영의 기존 분석 결과에 반영하려면 배포 후 해당 문서 재처리가 필요하다. 이번 작업은 운영 배포나 재처리를 실행하지 않았다.
+
+## Q3 메인 판독 격리 — 2026-12-23
+
+대상 `feat/halal-material-tiers`, 시작 HEAD `d3eabfe`, OFF 기준 `1c99df6`.
+커밋·push·stash·배포 없이 작업했다. cli-v2는 설계 포트의 DNS 연결 실패로 REJECT(trace `e4e3bd6e`)되어, 사용자 AGENTS의 실패 시 fallback을 적용했다.
+
+`app/intake.py`의 공용 함수에 전용판 조건을 추가했다. OFF는 DOCX의 문단 전체→표 전체 순서, 기존 XLSX 원재료표 본문/행 해석, 기존 분류와 명시 유형 추출, 인증서 만료일 추출·누락 메타를 유지한다. Form.1·2 구조 추출, Form.3~10 시트 해석, 제품명/원문 시트 추가, 새 사업자등록증 제목 보강, 재파싱의 저장 OCR 메타 주입은 ON에서만 적용한다. 추가 엑셀 셀은 OFF 본문에 넣지 않고 위험 검사에만 전달한다. 새 `application_form` 어휘도 OFF 분류 프롬프트/응답 허용 목록에서 제외했다.
+
+Q3-b 시뮬란트, Q3-c DNA 대조군, 제조보고서 회전 OCR·메일 머리글 재OCR, HACCP 제목, 과거 인증서 취소 참조, SDS 문맥/표 증거 처리는 HEAD에 이미 가드가 있어 그대로 유지했다. OFF에서 새 모듈이 호출되면 실패하도록 하는 회귀도 추가했다. `screening.py`, `material_tiers.py`, `cert_verify.py`, `preassess_materials.py`의 판정 규칙은 수정하지 않았다.
+
+| 비교 | 문서 수 | 본문·분류·추출 필드·측정/메타 차이 | 필터 없는 전체 JSON 차이 |
+|---|---:|---:|---:|
+| OFF 수정 전 HEAD vs 기준 | 105 | 95건 / 800필드 | 96건 / 847필드 |
+| OFF 후보 vs 기준 | 105 | **0건 / 0필드** | **9건 / 49필드** — 위험 검사만 |
+| ON 후보 vs HEAD | 105 | **0건 / 0필드** | **0건 / 0필드** |
+
+지정 실자료의 모든 PDF/PNG 69건, 합성 서류 34건, 저장소 fixture 2건을 각각 별도 프로세스·임시 SQLite로 실행했다. `parse_file → classify → parse_typed_text` 및 3개 명시 유형과 직접 측정 추출 결과를 저장했다. AI는 비활성화하고 사진/스캔에는 동일한 로컬 Tesseract 어댑터·이미지별 캐시를 사용했다. 회전 스캔 2건은 ON에서 모두 90도 보정·coa_msds, OFF에서는 기준과 같은 본문·other를 확인했다. 실제 운영 OCR/모델 응답을 재현했다고 주장하지 않는다.
+
+OFF 전체 JSON의 남은 9건은 `_tail_screening`에만 있다. 7건은 별도 이식된 screening의 키워드·부정 선언·Probability 문맥 처리이며, 2건은 허용된 엑셀 추가 셀 위험 검사다. 해당 키만 제외한 판독 차이는 0이고, 원본 차이 JSON에는 9건을 모두 남겼다. 파일별 원인·유지 이유는 아래 보고서의 표에 기록했다.
+
+합성 회귀 `tests/test_main_isolation_q3.py`는 기준 코드에서 고정한 전체 응답 section 스냅샷과 호출 경계 검사를 포함하며, 실서류·scratch·git history에 의존하지 않는다. 최종 일반 conftest 실행은 **42 passed**다. Form.1·2 기존 모듈은 OFF에서 9건이 새 격리 요구와 충돌하지만 ON을 명시하면 **89 passed**다. 기존 테스트는 수정 허용 범위 밖이라 변경하지 않았다.
+
+기존 Python `tests/` 전체는 **21,295 passed / 169 failed**(21,464건, 1,723.17초)다. 이 중 **128건은 원본 HEAD에도 같은 실패**(전역 로그 비활성화에 따른 caplog 단언 125건, Paddle OCR 환경 3건), **41건은 기존 OFF 테스트 기대값과 이번 기준 동일성 요구의 충돌**이다. 기존 전체 수집 이후 추가한 Q3 최종 42건과 마지막 저장 메타 가드에 영향 있는 기존 ON 2건은 별도로 모두 통과했다. Node는 **728 passed / 9 failed**이며 원본 HEAD에서도 같은 9건이 실패한다. 기존 테스트 수정은 허용 범위 밖이므로 그대로 두었다. 전체 실패 0 조건은 미충족이며 실패 목록·원본 대조·원인별 수치는 아래 보고서에 남겼다.
+
+전체 보고서·재현 도구·원본 대조 JSON·테스트 로그: `/private/tmp/claude-501/s/884919035641/scratchpad/q3/` (`report.md`, `compare.py`, `manifest.json`, `off-diff.json`, `on-diff.json`, `q3-final.log`, `pytest.log`, `node.log`).

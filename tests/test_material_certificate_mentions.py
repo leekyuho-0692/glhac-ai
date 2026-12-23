@@ -100,7 +100,8 @@ def test_certificate_csv_detection_is_per_blank_line_block(reverse, separator):
 
 
 @pytest.mark.parametrize("header", ["No. Sertifikat Halal", "Sertifikat Halal"])
-def test_xlsx_preserves_certificate_mentions_in_metadata_and_original_text(origin_intake, header):
+def test_xlsx_preserves_certificate_mentions_in_metadata_and_original_text(origin_intake, header, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     raw = _xlsx({"Daftar Bahan": [["No", "Nama Bahan", "Produsen", "Negara", header],
                                 [1, "Perisa Vanila", "PT Supplier", "Indonesia", "LPPOM-0012"]]})
     parsed = intake.parse_file("materials.xlsx", raw)
@@ -136,7 +137,9 @@ def test_xlsx_mentions_keep_sheet_boundaries_and_skip_ambiguous_columns():
 
 @pytest.mark.parametrize("fixture", ["indonesian", "matrix", "form5", "scenario"])
 @pytest.mark.parametrize("format", ["xlsx", "csv", "pipe", "tab", "space"])
-def test_existing_table_fixtures_match_origin_main(origin_intake, fixture, format):
+@pytest.mark.parametrize("edition", ["", "preassess"])
+def test_existing_table_fixtures_match_origin_main(origin_intake, fixture, format, monkeypatch, edition):
+    monkeypatch.setenv("GLHAC_EDITION", edition)
     if fixture == "form5":
         import openpyxl
         wb = openpyxl.load_workbook(io.BytesIO(_form5(45)))
@@ -163,7 +166,7 @@ def test_existing_table_fixtures_match_origin_main(origin_intake, fixture, forma
         result = module.parse_typed_text("material_list", filename, text)
         results.append((str(text), module.aggregate_fields([{**result, "text_full": text}])))
     actual_text, expected_text = results[0][0], results[1][0]
-    if format == "xlsx" and "[전성분표]" in expected_text:
+    if edition == "preassess" and format == "xlsx" and "[전성분표]" in expected_text:
         # The structured prefix is unchanged; raw cells now remain available to screening.
         assert actual_text.split("[원문 시트]", 1)[0].rstrip() == expected_text.rstrip()
         assert "[원문 시트]" in actual_text

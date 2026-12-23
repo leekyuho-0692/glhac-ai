@@ -1379,7 +1379,8 @@ def _parsed_result(result, text):
     """분류·유형별 추출의 모든 반환 경로에 동일한 파싱 상태를 붙인다."""
     fields = dict(result.get("fields") or {})
     doc_type = result.get("doc_type")
-    if doc_type == "coa_msds" and os.environ.get("GLHAC_EDITION") == "preassess":
+    edition = os.environ.get("GLHAC_EDITION") == "preassess"
+    if doc_type == "coa_msds" and edition:
         from .manufacturing_report import parse as parse_report
         if report := parse_report(text):
             fields["_manufacturing_report"] = report
@@ -1397,15 +1398,17 @@ def _parsed_result(result, text):
     if (doc_type in ("halal_certificate", "quality_cert") and (text or "").strip()
             and not getattr(text, "parse_fields", {}).get("_ocr_error")):
         evidence = _deterministic_fields(doc_type, text or "")
-        if doc_type == "halal_certificate" and os.environ.get("GLHAC_EDITION") == "preassess":
+        if doc_type == "halal_certificate" and edition:
             _supplement_halal_fields(fields, text)
         elif "_field_meta" not in fields:
             fields.update(evidence)
-        if doc_type == "halal_certificate":
+        if doc_type == "halal_certificate" and edition:
             _reject_wrong_expiry(fields, text)
-        required = ("cert_no", "issuer") if doc_type == "halal_certificate" else ("cert_no", "expiry_date")
-        missing = [key for key in required if not isinstance(fields.get(key), str) or not fields[key].strip()]
+        required = ("cert_no", "expiry_date")
         if doc_type == "halal_certificate":
+            required = ("cert_no", "issuer") if edition else ("cert_no", "expiry_date", "issuer")
+        missing = [key for key in required if not isinstance(fields.get(key), str) or not fields[key].strip()]
+        if doc_type == "halal_certificate" and edition:
             fields.pop("_missing_fields", None)
         if missing:
             fields["_missing_fields"] = missing
@@ -1630,15 +1633,18 @@ def _id_material_rows(rows, seen=None):
             values = []
             for group in name_groups:
                 value = next((str(row2[j]).strip() for j in group
-                              if j < len(row2) and not _blank_material_name(row2[j])
-                              and not _is_form_instruction(row2[j])), "")
+                              if j < len(row2) and row2[j] is not None and str(row2[j]).strip()
+                              and (os.environ.get("GLHAC_EDITION") != "preassess" or
+                                   (not _blank_material_name(row2[j]) and not _is_form_instruction(row2[j])))), "")
                 if value:
                     values.append(value)
             if seen is not None:
                 seen.setdefault("other_columns", []).extend(
                     str(cell).strip() for j, cell in enumerate(row2)
                     if j not in span and cell is not None
-                    and not _blank_material_name(cell) and not _is_form_instruction(cell)
+                    and str(cell).strip()
+                    and (os.environ.get("GLHAC_EDITION") != "preassess" or
+                         (not _blank_material_name(cell) and not _is_form_instruction(cell)))
                     and not str(cell).strip().isdigit())
             if no_col is not None:
                 seq = row2[no_col] if no_col < len(row2) else None
@@ -1721,7 +1727,8 @@ def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None, sheet
             for j in name_cols:
                 if j < len(row) and row[j]:
                     v = str(row[j]).strip()
-                    if not _blank_material_name(v) and not _is_form_instruction(v):
+                    if v and (os.environ.get("GLHAC_EDITION") != "preassess" or
+                              (not _blank_material_name(v) and not _is_form_instruction(v))):
                         if (_ING_SKIP_RE.match(v)
                                 or _norm_key(v) in _MATERIAL_CATEGORIES | _MATERIAL_HEADERS):
                             if pending is not None:
@@ -1740,6 +1747,8 @@ def _xlsx_ingredient_table(wb, pending=None, *, certificate_mentions=None, sheet
 
 def _xlsx_form_sheet(title, rows):
     """Read each GLHAC sheet using its title, first header line and numbered rows."""
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        return None
     titles = [title, *[str(c) for row in rows[:6] for c in row if c]]
     number = next((int(m[1]) for value in titles
                    if (m := re.match(r"^\s*(?:GL[ -]?HAC\s+)?Form\s*[. -]?\s*(10|[3-9])\b", value, re.I))), None)
@@ -1832,6 +1841,16 @@ def _bounded_office_text(parts, limit):
 
 
 def _docx_parts(document):
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        # Main's established reading order is all paragraphs, then all tables.
+        for paragraph in document.paragraphs:
+            if paragraph.text.strip():
+                yield paragraph.text
+        for table in document.tables:
+            for row in table.rows:
+                yield " | ".join(" ".join(p.text for p in cell.paragraphs).strip()
+                                 for cell in row.cells)
+        return
     from .application_form import is_application_form
     from docx.table import Table
     from docx.text.paragraph import Paragraph
@@ -2094,10 +2113,24 @@ def parse_file(name, data, dpi=None, ocr_sink=None):
                              + product_labels
                              + (["[원재료 확인대기]"] + [item["value"] for item in pending] if pending else [])
                              + ["[원재료목록]"] + mats)
-                    # 원문 시트(표에서 제외된 안내·비고 행, 공급사 인증번호 등)는 본문에 보존한다.
-                    # 메인의 측정값 추출은 _measurement_fields 에서 원문 시트 앞까지만 본다.
-                    parsed = _bounded_office_text(chain(parts, ["[원문 시트]"], _xlsx_parts(wb, "")),
+                    # Extra source sheets are edition text; main keeps the original
+                    # body and uses extra cells only for supplementary risk checks.
+                    source_parts = chain(parts, ["[원문 시트]"], _xlsx_parts(wb, "")) if edition else parts
+                    parsed = _bounded_office_text(source_parts,
                                                   min(60000, OFFICE_MAX_TEXT_CHARS))
+                    if not edition:
+                        context = {}
+                        excluded = list(parsed.parse_fields.get("_measurement_excluded") or [])
+                        char_offset, line_offset = len(parsed) + 1, parsed.count("\n") + 1
+                        for part in _xlsx_parts(wb, ""):
+                            scan_text = part + "\n"
+                            _scan_tail(parsed.parse_fields, scan_text, risks_only=True,
+                                       context=context, measurement_excluded=excluded,
+                                       char_offset=char_offset, line_offset=line_offset)
+                            char_offset += len(scan_text)
+                            line_offset += scan_text.count("\n")
+                        if excluded:
+                            parsed.parse_fields["_measurement_excluded"] = excluded
                     if pending:
                         parsed.parse_fields["_material_pending"] = list({item["value"]: item for item in pending}.values())
                 else:
@@ -2337,7 +2370,7 @@ def refine_doctype_reason(name, llm_type, text=None):
     if certificate_invalid_marker(name, text):
         return "other", "CERT_NOT_VALID"
     from .application_form import is_application_form
-    if is_application_form(text):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and is_application_form(text):
         return "application_form", "GLHAC Form.1·2 제목"
     if _request_document(name, text):
         return "other", _NAME_RULES[0][2]
@@ -2351,7 +2384,7 @@ def refine_doctype_reason(name, llm_type, text=None):
             ev = evidence_key_of(base)
             return dt, (why + " · 증빙 " + ev) if ev else why
     dt = doc_type_of(base)
-    if dt:
+    if dt and (dt != "application_form" or os.environ.get("GLHAC_EDITION") == "preassess"):
         key = lookup(base, axis="DOC")
         ev = evidence_key_of(base)
         return dt, "도메인사전 %s%s" % (key, ("·증빙 " + ev) if ev else "")
@@ -2362,12 +2395,12 @@ def refine_doctype_reason(name, llm_type, text=None):
         if re.fullmatch(r"(?:material\s+)?safety\s+data\s+sheet(?:\s*\(MSDS\))?", title, re.I):
             return "coa_msds", "제목줄 '%s' → MSDS" % title[:40]
         dt = doc_type_of(title)
-        if dt:
+        if dt and (dt != "application_form" or os.environ.get("GLHAC_EDITION") == "preassess"):
             key = lookup(title, axis="DOC")
             ev = evidence_key_of(title)
             return dt, "제목줄 '%s' → 도메인사전 %s%s" % (
                 title[:40], key, ("·증빙 " + ev) if ev else "")
-    if _korean_business_registration(text):
+    if os.environ.get("GLHAC_EDITION") == "preassess" and _korean_business_registration(text):
         return "nib_business_license", "국세청 사업자등록증 제목·등록번호·신청인 항목"
     return llm_type, None
 
@@ -2536,9 +2569,12 @@ def _parse_ingredient_markers(text):
     prods = [m.strip() for m in re.findall(r'\[제품/시트:\s*([^\]]+)\]', text) if m.strip()]
     mats = []
     if "[원재료목록]" in text:
-        body = text.split("[원재료목록]", 1)[1].split("[원문 시트]", 1)[0]
+        body = text.split("[원재료목록]", 1)[1]
+        if os.environ.get("GLHAC_EDITION") == "preassess":
+            body = body.split("[원문 시트]", 1)[0]
         mats = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.startswith("[")
-                and not _is_form_instruction(ln) and not _blank_material_name(ln)]
+                and (os.environ.get("GLHAC_EDITION") != "preassess" or
+                     (not _is_form_instruction(ln) and not _blank_material_name(ln)))]
     return list(dict.fromkeys(prods)), list(dict.fromkeys(mats))
 
 
@@ -3413,9 +3449,6 @@ def _measurement_fields(fields, text, *, doc_type="coa_msds", filename=""):
     fields.pop("measurements", None)
     fields.pop("measurements_meta", None)
     meta = {}
-    # 메인: 위험 스크리닝용으로 덧붙인 엑셀 원문 시트는 측정값 추출 대상이 아니다
-    # (1c99df6 에는 없던 본문 — 배합비 % 를 측정값으로 읽지 않게).
-    text = (text or "").split("\n[원문 시트]", 1)[0]
     measurements = extract_measurements(text, meta)
     if measurements:
         fields["measurements"] = measurements
@@ -3579,7 +3612,7 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
     """지원하는 유형의 명시적 필드만 읽는다. None은 파서 없음, {}는 근거 없음."""
     fields = {}
     edition = os.environ.get("GLHAC_EDITION") == "preassess"
-    if doc_type == "application_form":
+    if edition and doc_type == "application_form":
         from .application_form import parse_fields
         return parse_fields(text)
     if doc_type in ("halal_certificate", "quality_cert"):
@@ -3646,7 +3679,7 @@ def _deterministic_fields(doc_type, text, *, explicit_only=False):
                 fields["cert_no"] = number[1].upper()
             if _BPJPH_ISSUER.search(text):
                 fields["issuer"] = "BPJPH"
-        if (doc_type == "halal_certificate" and fields.get("expiry_date") and
+        if (edition and doc_type == "halal_certificate" and fields.get("expiry_date") and
                 not _field_value_grounded("expiry_date", fields["expiry_date"], text, doc_type=doc_type)):
             fields.pop("expiry_date")
         if doc_type == "quality_cert":
@@ -4029,9 +4062,13 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
     """AI가 필드 전체를 결정하고 규칙은 대조만 한다. 실패할 때만 규칙을 사용한다."""
     provider = ai_local.provider() if allow_ai else "none"
     rule_type, why = refine_doctype_reason(filename, None, text)
+    edition = os.environ.get("GLHAC_EDITION") == "preassess"
+    if not edition and doc_type == "application_form":
+        doc_type = None
     selected = doc_type or rule_type or "other"
-    system = _CLASSIFY_SYS + _EXTRACTION_RULES
-    if doc_type in _FIELD_SPEC:
+    allowed_types = DOC_TYPES if edition else [dt for dt in DOC_TYPES if dt != "application_form"]
+    system = (_CLASSIFY_SYS if edition else _CLASSIFY_SYS.replace("application_form, ", "")) + _EXTRACTION_RULES
+    if doc_type in _FIELD_SPEC and (edition or doc_type != "application_form"):
         desc, fmt = _FIELD_SPEC[doc_type]
         system += " 선택된 유형: " + doc_type + ". 필드 스펙: " + desc + " " + fmt
     if stage == "signup":
@@ -4061,14 +4098,14 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
                 failure = str(response.get("error")) if isinstance(response, dict) else "BAD_RESPONSE"
                 break
             candidate, bad = _normalise_fields(response.get("fields", response))
-            if bad or (stage == "classify" and response.get("doc_type") not in DOC_TYPES):
+            if bad or (stage == "classify" and response.get("doc_type") not in allowed_types):
                 failure = "BAD_RESPONSE"
                 break
             if provider == "openai":
                 gpt_read_spans.extend(chunks.spans[number])
             current_type = response.get("doc_type")
             current_conf = _confidence(response.get("confidence", .85))
-            if current_type in DOC_TYPES and (detected is None or current_conf > confidence):
+            if current_type in allowed_types and (detected is None or current_conf > confidence):
                 detected, confidence = current_type, current_conf
             chunk_evidence = response.get("evidence") if isinstance(response.get("evidence"), dict) else {}
             for key, value in candidate.items():
@@ -4133,6 +4170,8 @@ def _extract_ai_document(filename, text, doc_type=None, stage="parse", rules=Non
 
 
 def _form_or_photo(name, text):
+    if os.environ.get("GLHAC_EDITION") != "preassess":
+        return None
     from .application_form import is_application_form
     from .manufacturing_report import parse as parse_report
     report = parse_report(text) if os.environ.get("GLHAC_EDITION") == "preassess" else None
@@ -4251,7 +4290,9 @@ def _classify_text(name, text):
         return _structural_material_result(ing)
     metadata = {}
     limit = input_limit(ai_local.provider(), "classify")
-    r = ai_local.llm_json(_CLASSIFY_SYS, "파일명: %s\n본문 발췌:\n%s" % (
+    edition = os.environ.get("GLHAC_EDITION") == "preassess"
+    system = _CLASSIFY_SYS if edition else _CLASSIFY_SYS.replace("application_form, ", "")
+    r = ai_local.llm_json(system, "파일명: %s\n본문 발췌:\n%s" % (
         name, _llm_excerpt(text, limit, metadata)))
     unavailable = isinstance(r, dict) and r.get("error") == "LLM_UNAVAILABLE"
     if not isinstance(r, dict) or "doc_type" not in r or r.get("error"):
@@ -4270,7 +4311,7 @@ def _classify_text(name, text):
         r["doc_type"] = "other"
         r["llm_error"] = "BAD_RESPONSE"
     r["doc_type"] = _refine_doctype(name, r.get("doc_type"), text)  # 파일명·제목줄 교정
-    if r.get("doc_type") not in DOC_TYPES:
+    if r.get("doc_type") not in DOC_TYPES or (not edition and r.get("doc_type") == "application_form"):
         r["doc_type"] = "other"
     r["confidence"] = (0.0 if r.get("llm_error") else
                        (0.9 if unavailable and dt_by_name else _confidence(r.get("confidence", 0.0))))
@@ -4464,9 +4505,6 @@ def _field_value_grounded(key, value, text, *, doc_type=None):
         return True
     if key.endswith("_date"):
         from datetime import datetime
-        if doc_type == "halal_certificate" and key == "expiry_date" and os.environ.get("GLHAC_EDITION") != "preassess":
-            if bpjph_no_expiry_format(text) or _expiry_role_conflict(value, text):
-                return False
         if doc_type == "halal_certificate" and key == "expiry_date" and os.environ.get("GLHAC_EDITION") == "preassess":
             wanted = _certificate_date(value)
             if not wanted:
@@ -4773,6 +4811,10 @@ def parse_typed_text(doc_type, filename, text, *, fields=None):
     if os.environ.get("GLHAC_EDITION") == "preassess" and native:
         text = _ParsedText(text or "", {**getattr(text, "parse_fields", {}),
                                       **native})
+    if os.environ.get("GLHAC_EDITION") != "preassess" and (fields or {}).get("_tail_screening"):
+        metadata = dict(getattr(text, "parse_fields", {}))
+        _merge_tail_scan(metadata, fields["_tail_screening"])
+        text = _ParsedText(text or "", metadata)
     if (fields or {}).get("_ocr_error"):
         text = _ParsedText(text or "", {**getattr(text, "parse_fields", {}), "_ocr_error": fields["_ocr_error"]})
     special = _form_or_photo(filename, text)
@@ -4823,6 +4865,8 @@ def _parse_typed_text(doc_type, filename, text):
                 "field_sources": {key: "structural" for key in deterministic},
                 "text_len": len(text), "excerpt": text[:300], "text": text}
     spec = _FIELD_SPEC.get(doc_type)
+    if doc_type == "application_form" and os.environ.get("GLHAC_EDITION") != "preassess":
+        spec = None  # This type did not exist in main's reading vocabulary.
     if not spec:
         cl = classify(filename, text)
         cl["text_len"] = len(text)
@@ -5061,7 +5105,7 @@ def _material_suspicion(value, *, non_name_column=False):
     suspect = None
     if value is None or name.lower() in ("", "-", "--", "—", "–", "n/a", "null", "none"):
         suspect = "empty"
-    elif _is_form_instruction(name):
+    elif os.environ.get("GLHAC_EDITION") == "preassess" and _is_form_instruction(name):
         suspect = "form_instruction"
     elif re.fullmatch(r"(?:ID[\s-]*\d[\w./-]*|(?:LPPOM|MUI|BPJPH)[\s-]*\d[\w./-]*)", name, re.I):
         suspect = "certificate"
@@ -5160,7 +5204,7 @@ def _material_certificate_row_mentions(rows):
 def _material_table_names(text, pending=None):
     """텍스트 표도 기존 이름 열 파서를 사용한다. 알려진 이웃 헤더 2개가 있어야 한다."""
     ing = _parse_ingredient_markers(text)
-    if ing is not None:
+    if os.environ.get("GLHAC_EDITION") == "preassess" and ing is not None:
         # Raw sheets are retained for risk screening, not a second lossy table parse.
         return ing[1], [], True
     rows = _material_text_rows(text)

@@ -47,7 +47,8 @@ def ai_calls(monkeypatch):
 
 
 @pytest.mark.parametrize("typed", [False, True])
-def test_form12_titles_and_fields_are_deterministic(ai_calls, typed):
+def test_form12_titles_and_fields_are_deterministic(ai_calls, typed, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     result = (intake.parse_typed_text("application_form", "fORM 1 -2.docx", FORM_TEXT) if typed
               else intake.classify("fORM 1 -2.docx", FORM_TEXT))
     assert result["doc_type"] == "application_form"
@@ -67,7 +68,8 @@ def test_form12_titles_and_fields_are_deterministic(ai_calls, typed):
     assert not ai_calls
 
 
-def test_form12_docx_merged_cells_are_not_repeated(ai_calls):
+def test_form12_docx_merged_cells_are_not_repeated(ai_calls, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     document = docx.Document()
     document.add_paragraph("GLHAC")
     title = document.add_table(rows=1, cols=3)
@@ -84,7 +86,8 @@ def test_form12_docx_merged_cells_are_not_repeated(ai_calls):
 
 @pytest.mark.parametrize("text", ["(Form.2) Facility Data Form 시설 데이터 양식\nManufacturer Name\nExample Co",
     "(Form.1) Client Intake Form 고객 접수 양식\nClient Name\nExample Person"])
-def test_form_titles_are_recognized_individually(text):
+def test_form_titles_are_recognized_individually(text, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     assert intake.refine_doctype_reason("scan.docx", None, text)[0] == "application_form"
 
 
@@ -150,7 +153,8 @@ def test_form_numeric_fields_reject_instructions_and_invalid_quantities(key, val
 
 
 @pytest.mark.parametrize("employee_count", ["39", "1,200", "50명", "50 orang"])
-def test_form_verification_rechecks_labelled_strings_without_numeric_coercion(ai_calls, employee_count):
+def test_form_verification_rechecks_labelled_strings_without_numeric_coercion(ai_calls, employee_count, monkeypatch):
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
     text = FORM_TEXT.replace("총 직원 수\n39", "총 직원 수\n" + employee_count)
     fields = intake.classify("fORM 1 -2.docx", text)["fields"]
     assert fields["employee_count"] == employee_count

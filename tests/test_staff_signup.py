@@ -11,15 +11,26 @@ import os
 import sys
 import tempfile
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 os.environ.setdefault("GLHAC_DB_URL", "sqlite:///" + tempfile.mktemp(suffix=".db"))
 os.environ.setdefault("GLHAC_DEV", "1")
 os.environ.setdefault("GLHAC_SECRET", "test-" + "x" * 36)
-logging.disable(logging.CRITICAL)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
+
+
+@pytest.fixture(scope="module", autouse=True)
+def quiet_signup_logs():
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(previous)
 
 
 def _admin(c):

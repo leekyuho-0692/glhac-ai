@@ -338,9 +338,8 @@ def test_main_extraction_storage_and_verdict_match_reference(case, monkeypatch, 
         assert stored[0] == stored[1], text
 
 
-def test_main_only_the_three_named_bug_fixes_differ(monkeypatch, baseline):
-    # 범위 축소(사용자 결정 2026-12-11): 메인 측정값 판독은 1c99df6 과 동일.
-    # 시뮬란트·DNA 대조군 마스킹은 전용판 전용이다. 메인 예외는 만료일 역할(③)뿐.
+def test_main_matches_reference_and_three_fixes_are_edition_only(monkeypatch, baseline):
+    # Q3: 메인 판독은 날짜 역할까지 1c99df6과 동일하며 보강은 전용판에만 적용한다.
     monkeypatch.delenv("GLHAC_EDITION", raising=False)
     controls = "Target | Result | Positive control\nPorcine DNA | Not detected | Detected"
     for text in ["Arsenic\n3 % Acetic acid", "Lead | 10 % Ethanol simulant",
@@ -359,13 +358,25 @@ def test_main_only_the_three_named_bug_fixes_differ(monkeypatch, baseline):
         assert intake.extract_measurements(ordinary) == baseline.extract_measurements(ordinary)
     role = "Expiry Date: Issue Date: 2024-01-01"
     assert baseline._field_value_grounded("expiry_date", "2024-01-01", role)
-    assert not intake._field_value_grounded("expiry_date", "2024-01-01", role, doc_type="halal_certificate")
     bpjph = "BPJPH\nCertificate Number: ID01234567890123456\nDiterbitkan: 2024-01-01"
-    assert not intake._field_value_grounded("expiry_date", "2024-01-01", bpjph, doc_type="halal_certificate")
+    for text in (role, bpjph):
+        assert intake._field_value_grounded("expiry_date", "2024-01-01", text, doc_type="halal_certificate") == baseline._field_value_grounded("expiry_date", "2024-01-01", text)
     # Date-format recovery and unrelated grounding changes are edition-only.
     for text in ["Expiry Date: 28-Sep-2026", "Expiry Date: 2021-08-31", "Lead: ND (Detection limit: 0.01 ppm)"]:
         assert intake._deterministic_fields("halal_certificate", text) == baseline._deterministic_fields("halal_certificate", text)
     assert intake._field_value_grounded("expiry_date", "2026-09-28", "Expiry Date: 28-Sep-2026", doc_type="halal_certificate") == baseline._field_value_grounded("expiry_date", "2026-09-28", "Expiry Date: 28-Sep-2026")
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    # ON grounding accepts the mixed expiry label; the return boundary rejects
+    # its conflicting issue-date role before exposing the extracted fields.
+    assert intake._field_value_grounded("expiry_date", "2024-01-01", role, doc_type="halal_certificate")
+    assert not intake._field_value_grounded("expiry_date", "2024-01-01", bpjph, doc_type="halal_certificate")
+    for text in (role, bpjph):
+        specialized = intake._parsed_result({"doc_type": "halal_certificate",
+            "fields": {"expiry_date": "2024-01-01"}}, text)
+        assert "expiry_date" not in specialized["fields"]
+        rejected = specialized["fields"]["_field_meta"]["expiry_date"]
+        assert rejected["accepted"] is False
+        assert rejected["previous"]["value"] == "2024-01-01"
 
 
 def test_certificate_supplement_does_not_change_main_ai_or_rule_paths(monkeypatch, baseline):
@@ -377,14 +388,13 @@ def test_certificate_supplement_does_not_change_main_ai_or_rule_paths(monkeypatc
             monkeypatch.delenv("GLHAC_EDITION", raising=False)
             expected = baseline.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)
             actual = intake.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)
-            if expected["fields"].get("_missing_fields"):
-                expected["fields"]["_missing_fields"] = [key for key in expected["fields"]["_missing_fields"] if key != "expiry_date"]
-                if not expected["fields"]["_missing_fields"]:
-                    expected["fields"].pop("_missing_fields")
             assert actual["fields"] == expected["fields"], (provider, label)
             monkeypatch.setenv("GLHAC_EDITION", "preassess")
             supplemented = intake.parse_typed_text("halal_certificate", "Halal Certificate.txt", text)
             assert supplemented["fields"]["cert_no"] == "HC123"
+            assert supplemented["fields"]["issuer"] == "BPJPH"
+            assert supplemented["fields"]["expiry_date"] == "2027-01-01"
+            assert "_missing_fields" not in supplemented["fields"]
 
 
 @pytest.mark.parametrize("sample,control,expected", [("Not detected", "Detected", 0), ("Detected", "Not detected", 1),
@@ -484,14 +494,19 @@ def test_combined_species_result_stays_visible_without_confirming_pork(monkeypat
 
 @pytest.mark.parametrize("edition", ["", "preassess"])
 @pytest.mark.parametrize("has_meta", [False, True])
-def test_wrong_role_and_bpjph_ai_expiry_rejected_at_return_boundary(monkeypatch, edition, has_meta):
+def test_wrong_role_and_bpjph_ai_expiry_rejected_at_return_boundary(monkeypatch, baseline, edition, has_meta):
     monkeypatch.setenv("GLHAC_EDITION", edition)
     for text in ["Expiry Date: Issue Date: 2024-01-01",
                  "BPJPH\nCertificate Number: ID01234567890123456\nDiterbitkan: 2024-01-01"]:
         fields = {"expiry_date": "2024-01-01"}
         if has_meta:
             fields["_field_meta"] = {"expiry_date": {"source": "ai"}}
-        result = intake._parsed_result({"doc_type": "halal_certificate", "fields": fields}, text)
+        source = {"doc_type": "halal_certificate", "fields": fields}
+        result = intake._parsed_result(deepcopy(source), text)
+        if not edition:
+            assert result == baseline._parsed_result(deepcopy(source), text)
+            assert result["fields"]["expiry_date"] == "2024-01-01"
+            continue
         assert not result["fields"].get("expiry_date")
         meta = result["fields"]["_field_meta"]["expiry_date"]
         assert meta["accepted"] is False and meta["previous"]["value"] == "2024-01-01"
@@ -567,11 +582,13 @@ def test_manufacturing_classification_and_explicit_parse_match_main_reference(mo
             assert intake.classify(name, text) == baseline.classify(name, text)
             for doc_type in ("halal_certificate", "coa_msds", "supplier_declaration"):
                 expected = baseline.parse_typed_text(doc_type, name, text)
-                if doc_type == "halal_certificate" and expected["fields"].get("_missing_fields"):
-                    expected["fields"]["_missing_fields"] = [key for key in expected["fields"]["_missing_fields"] if key != "expiry_date"]
-                    if not expected["fields"]["_missing_fields"]:
-                        expected["fields"].pop("_missing_fields")
                 assert intake.parse_typed_text(doc_type, name, text) == expected
+                with monkeypatch.context() as edition_patch:
+                    edition_patch.setenv("GLHAC_EDITION", "preassess")
+                    specialized = intake.parse_typed_text(doc_type, name, text)
+                    assert specialized["doc_type"] == "coa_msds"
+                    assert specialized["fields"]["_manufacturing_report"] == parse(text)
+                    assert specialized["fields"]["material_names"] == ["정제수", "에탄올"]
 
 
 @pytest.mark.parametrize("text,clean,key,value", [
@@ -731,9 +748,27 @@ def test_simple_standard_table_is_strong(monkeypatch):
 def test_main_xlsx_raw_sheet_and_simulant_are_reference(monkeypatch, baseline, text):
     monkeypatch.delenv("GLHAC_EDITION", raising=False)
     assert intake.extract_measurements(text) == baseline.extract_measurements(text)
-    fields = {}
-    intake._measurement_fields(fields, "[원재료목록]\n정제수\n[원문 시트]\n에탄올 | 30 %")
-    assert "measurements" not in fields
+    raw_sheet = "[원재료목록]\n정제수\n[원문 시트]\n에탄올 | 30 %"
+    fields, expected = {}, {}
+    intake._measurement_fields(fields, raw_sheet)
+    baseline._measurement_fields(expected, raw_sheet)
+    assert fields == expected
+    assert fields["measurements"] == {"ethanol_pct": 30.0}
+    monkeypatch.setenv("GLHAC_EDITION", "preassess")
+    specialized = {}
+    intake._measurement_fields(specialized, raw_sheet)
+    # HEAD ON retains the value as a review candidate, with source metadata.
+    observation = {
+        "value": 30.0, "unit": "%", "source_unit": "%", "line": 4,
+        "evidence": "에탄올 | 30 %", "in_source": True, "origin": "plain_text",
+        "state": "needs_review", "filename": "", "reason": "plain_text_only",
+        "reason_text": "구조화 결과 셀 없음 — 원문 확인 필요", "previous_verdict": "fail",
+    }
+    metadata = {key: value for key, value in observation.items() if key != "value"}
+    assert specialized == {
+        "measurements": {"ethanol_pct": 30.0},
+        "measurements_meta": {"ethanol_pct": {**metadata, "observations": [observation]}},
+    }
 
 
 @pytest.mark.parametrize("grid", [
