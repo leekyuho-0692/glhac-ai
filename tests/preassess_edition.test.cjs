@@ -240,7 +240,8 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 
 const quickFileKeys = ['drop', 'limits', 'limit', 'queued', 'reading', 'review', 'truncated',
   'type', 'too_large', 'invalid', 'no_text', 'busy', 'rate_limited', 'error', 'risk_outside', 'risk_note',
-  'too_many_pages', 'timeout', 'remove', 'remove_name', 'read_as', 'ingredients_read', 'no_ingredients'];
+  'too_many_pages', 'timeout', 'remove', 'remove_name', 'read_as', 'ingredients_read', 'no_ingredients',
+  'review_sentences', 'review_sentences_hint'];
 const extractURL = '/pe/quick-check/extract';
 const extractResponse = (ingredients_text = '돼지, 에탄올', changes = {}) => ({status: 200,
   body: JSON.stringify({ok: true, ingredients_text, risk_text: '', mode: 'section', truncated: false,
@@ -324,14 +325,50 @@ for (const lang of ['ko', 'en', 'id']) {
   });
 
   test(`quick-check preserves unlabelled risk lines and full outside-risk text in ${lang}`, async () => {
-    const app = await appHarness(null, lang);
-    await uploadQuickText(app, '', {mode: 'full_no_label', risk_text: '상호: 돼지국밥 상사',
-      kind: 'nib_business_license', kind_key: 'qc_kind_nib_business_license', company_name: '돼지국밥 상사'});
-    assert.deepEqual(chipNames(app), ['상호: 돼지국밥 상사']);
-    assert.ok(app.get('qc-chips').textContent.includes(dict[lang].qc_file_risk_note));
-    await uploadQuickText(app, '돼지고기 75%\n원재료명: 소맥분', {mode: 'full_risk_outside'});
-    assert.deepEqual(chipNames(app), ['상호: 돼지국밥 상사', '돼지고기 75%', '원재료명: 소맥분']);
-    assert.ok(fileStates(app)[1].textContent.includes(dict[lang].qc_file_risk_outside));
+    const app = await appHarness(null, lang), tr = dict[lang];
+    const lines = ['The product has NOT been tested on animals', 'No animal ingredients <statement>'];
+    await uploadQuickText(app, '', {mode: 'full_no_label', risk_text: lines.join('\r\n') + '\n', truncated: true}, 'statement.pdf');
+    assert.deepEqual(chipNames(app), []);
+    const row = app.get('qc-files').children[0];
+    const review = row.children.find(node => node.className === 'qc-file-review');
+    assert.ok(review.textContent.includes(tr.qc_file_review_sentences));
+    assert.ok(review.textContent.includes(tr.qc_file_review_sentences_hint));
+    assert.deepEqual(review.children.at(-1).children.map(node => node.textContent), lines);
+    assert.equal(review.attributes['aria-labelledby'], review.children[0].id);
+    assert.ok(fileStates(app)[0].textContent.includes(tr.qc_file_risk_read.replace('{count}', '2')));
+    assert.ok(!fileStates(app)[0].textContent.includes(tr.qc_file_ingredients_read.replace('{count}', '2')));
+    assert.ok(app.get('qc-chips').textContent.includes(tr.qc_chips_count.replace('{count}', '0')));
+    // Fill every other required field: review sentences alone cannot enable a request.
+    for (const [key, value] of Object.entries({company: 'Company', email: 'contact@example.com',
+      phone: '010-1234-5678', product: 'Product'})) app.get('qc-' + key).value = value;
+    app.all().find(node => node.type === 'radio' && node.value === 'food').checked = true;
+    app.get('qc-consent').checked = true;
+    const form = app.all().find(node => node.tagName === 'form');
+    await form.fire('input'); await form.fire('submit');
+    assert.equal(app.calls.some(call => call.url === '/pe/quick-check'), false);
+    assert.equal(app.all().find(node => node.type === 'submit').hidden, true);
+    const saved = JSON.parse(app.storage.get('halal-pre-draft'));
+    assert.deepEqual(saved.reviewFiles[0].reviewLines, lines);
+    assert.equal(saved.reviewFiles[0].count, 0);
+    assert.ok(!JSON.stringify(saved).includes('cGRm'));
+    assert.equal(saved.email, undefined); assert.equal(saved.phone, undefined);
+    const restored = await appHarness(null, lang, 20, {storage: [['halal-pre-draft', JSON.stringify(saved)]]});
+    assert.deepEqual(chipNames(restored), []);
+    assert.equal(restored.get('qc-files').children[0].textContent, row.textContent);
+    assert.ok(fileStates(restored)[0].textContent.includes(tr.qc_file_truncated));
+    assert.equal(restored.calls.some(call => call.url === extractURL), false);
+    await restored.get('qc-files').children[0].children.find(node => node.tagName === 'button').fire('click');
+    assert.equal(restored.get('qc-files').children.length, 0);
+    assert.equal(JSON.parse(restored.storage.get('halal-pre-draft')).reviewFiles, undefined);
+    await row.children.find(node => node.tagName === 'button').fire('click');
+    assert.equal(app.get('qc-files').children.length, 0);
+    await uploadQuickText(app, '돼지고기 75%\n원재료명: 소맥분', {mode: 'full_risk_outside', risk_text: '에탄올'});
+    assert.deepEqual(chipNames(app), ['돼지고기 75%', '원재료명: 소맥분', '에탄올']);
+    assert.ok(fileStates(app)[0].textContent.includes(tr.qc_file_risk_outside));
+    assert.equal(app.all().some(node => node.className === 'qc-file-review'), false);
+    await form.fire('submit');
+    assert.equal(app.calls.find(call => call.url === '/pe/quick-check').body.ingredients,
+      '돼지고기 75%\n원재료명: 소맥분\n에탄올');
   });
 
   test(`quick-check retains malformed OCR and truncation notices in ${lang}`, async () => {
@@ -2272,6 +2309,18 @@ async function fillQuickCheck(app, ingredients, changes = {}) {
   app.get('qc-consent').checked = true;
   return app.all().find(node => node.tagName === 'form');
 }
+
+test('mixed-width round bracket chips pass request validation and nested duplicate normalization', async () => {
+  const app = await appHarness(null, 'ko');
+  const ingredients = 'Chloride (Cl）\n铁（Fe)\nblend（sauce(water, salt）); blend(sauce（water,salt))';
+  const form = await fillQuickCheck(app, ingredients);
+  const expected = ['Chloride (Cl）', '铁（Fe)', 'blend（sauce(water, salt）)'];
+  assert.deepEqual(chipNames(app), expected);
+  assert.ok(app.all().filter(node => node.className === 'qc-chip').every(node => node.attributes['aria-invalid'] === 'false'));
+  assert.ok(!app.get('main').textContent.includes(dict.ko.qc_error_parentheses));
+  await form.fire('submit');
+  assert.equal(app.calls.find(call => call.url === '/pe/quick-check').body.ingredients, expected.join('\n'));
+});
 
 for (const lang of ['ko', 'en', 'id']) {
   for (const [ingredient, verdict] of [['젤라틴', 'ready'], ['베이컨', 'supplement']]) {

@@ -637,7 +637,7 @@ _RE_HIGH2 = re.compile("|".join(re.escape(t) for t in _HIGH2_WORDS + _HIGH2_KORE
 # The 301/1360 audit includes phosphate spellings fosfat/posfat and the OCR forms
 # "Metaf osfat" / "Bulfate". Never mask a whole token or the original HIGH1 input.
 _RE_HIGH2_NONRISK = re.compile(r"sulfat|sulphat|fosfat|posfat|metaf\s+osfat|bulfate|cowberry")
-_RE_MED = re.compile(r"enzyme|microbial|fermentation|flavo[u]?r|glycerin|glycerol|emulsifier|mono|diglyceride|e471|ethanol|alcohol|solvent|oleic|stearic|polysorbate|lecithin|colou?r|carmine|cochineal|코치닐|카민")
+_RE_MED = re.compile(r"enzyme|microbial|fermentation|flavo[u]?r|glycerin|glycerol|emulsifier|mono|diglyceride|e471|ethanol|alcohol|solvent|oleic|stearic|polysorbate|lecithin|colou?r(?!less)|carmine|cochineal|코치닐|카민")
 
 
 _CAS_NUMBER = re.compile(r"(?<![\w.-])([1-9][0-9]{1,6}-[0-9]{2}-[0-9])(?![\w-]|\.[0-9])")

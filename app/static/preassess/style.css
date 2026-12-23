@@ -152,6 +152,10 @@
 .qc .qc-file-row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto;align-items:center;gap:12px;border-bottom:1px solid var(--line);padding:8px 0}
 .qc .qc-file-name,.qc .qc-file-state{min-width:0;overflow-wrap:anywhere;white-space:pre-line;font-size:14px}
 .qc .qc-file-state{color:var(--mute)}
+.qc .qc-file-review{grid-column:1/-1;min-width:0;padding:12px;border:1px solid var(--line);overflow-wrap:anywhere}
+.qc .qc-file-review h3{margin:0 0 8px;font-size:15px}
+.qc .qc-file-review .hint{margin:0 0 8px}
+.qc .qc-file-review-lines{margin:0;padding-left:20px;font-size:14px;line-height:1.6}
 .qc .qc-file-state.error,.qc .qc-chip-risk{color:var(--err)}
 .qc .qc-remove{min-height:44px;min-width:44px;padding:4px 8px;color:var(--err);background:transparent;white-space:normal}
 .qc .qc-remove:hover:not(:disabled),.qc .qc-remove:active:not(:disabled){background:var(--sel);border-color:var(--err)}

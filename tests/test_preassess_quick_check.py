@@ -500,11 +500,17 @@ def test_ingredient_product_rejects_label_words_anywhere(extract_parser, word, d
 @pytest.mark.parametrize("value", [
     "시험용 만두:", "：시험용 만두", "시험용 만두|", "|시험용 만두", "시험용 만두｜추가",
     "시험용 만두(", "시험용 만두)", "시험용 만두（", "시험용 만두）", "시험용 만두[",
-    "시험용 만두{", "시험용 만두([)]", "시험용 만두(국산）",
+    "시험용 만두{", "시험용 만두([)]", "시험용 만두(국산]",
 ])
 @pytest.mark.parametrize("delimiter", [":", "|"])
 def test_ingredient_product_rejects_punctuation_before_cleanup(extract_parser, value, delimiter):
     assert qc.document_fields(f"제품명 {delimiter} {value}\n원재료명: 소맥분")["product_name"] is None
+
+
+@pytest.mark.parametrize("value", ["시험용 만두(국산）", "시험용 만두（국산)"])
+@pytest.mark.parametrize("delimiter", [":", "|"])
+def test_ingredient_product_accepts_mixed_round_brackets(extract_parser, value, delimiter):
+    assert qc.document_fields(f"제품명 {delimiter} {value}\n원재료명: 소맥분")["product_name"] == value
 
 
 @pytest.mark.parametrize("text", [
@@ -723,6 +729,7 @@ _DOCUMENT_BOUNDARY_GROUPS = [
     "복합조미료(정제수 간장 돼지)", "（서울특별시 강남구 테헤란로 123）",
     "[서울특별시 강남구 테헤란로 123]", "{서울특별시 강남구 테헤란로 123}",
     "복합조미료(정제수 간장[대두 돼지])",
+    "복합조미료(정제수 간장 돼지）", "복합조미료（정제수 간장 돼지)",
     *("(" + "가 " * ((size - 3) // 2) + "나" * (size - 2 - 2 * ((size - 3) // 2)) + ")"
       for size in (200, 201, 250, 300)),
 ]
@@ -1688,6 +1695,59 @@ def test_parentheses_children_semicolons_nested_and_duplicates():
     assert qc.analyze("혼합물(정제수, 젤라틴)")["rows"][0]["tier"] == "certificate"
 
 
+@pytest.mark.parametrize("raw,name,child", [
+    ("Chloride (Cl）", "Chloride", "Cl"), ("铁（Fe)", "铁", "Fe"),
+])
+def test_mixed_width_round_brackets_split_and_analyze(client, raw, name, child):
+    parsed = qc.split_ingredients(raw)
+    assert parsed[0]["input_name"] == raw
+    assert parsed[0]["name"] == name and parsed[0]["children"] == [child]
+    assert qc.analyze(raw)["rows"][0]["input_name"] == raw
+    response = client.post("/pe/quick-check", json=payload(ingredients=raw))
+    assert response.status_code == 200, response.text
+
+
+def test_coa_mixed_brackets_and_recovery_preserve_groups():
+    # Transcribed from COA_L-Arginine(250903676H); no local PDF dependency in CI.
+    coa = "Chloride (Cl），% max 0.05 ＜0.05\n铁（Fe),% ≤ 0.003 ＜0.003\nHeavy metals（Pb）,% max 0.0015"
+    assert qc.split_ingredients(coa)
+    assert qc.analyze(coa)["rows"]
+    assert qc.document_ingredients(coa)["mode"] == "full_no_label"
+    for line in coa.splitlines():
+        assert qc._document_line_parts(line) == [line]
+    # Force recovery with a broken outer fragment; mixed inner groups stay intact.
+    assert qc._document_line_parts("broken], blend（water, salt), blend(water, salt）") == [
+        "broken]", "blend（water, salt)", "blend(water, salt）"]
+    # A mixed closing bracket must also release ingredient-section label scanning.
+    assert qc.ingredient_section("원재료명: 혼합물（물, 소금)\n보관방법: 서늘한 곳")[0] == "혼합물（물, 소금)"
+
+
+def test_mixed_nested_brackets_deduplicate_without_changing_display():
+    raw = "blend（sauce(water, salt）); blend(sauce（water,salt)); blend(sauce(water,salt))"
+    rows = qc.split_ingredients(raw)
+    assert len(rows) == 1 and rows[0]["input_name"] == raw.split(';')[0]
+
+
+@pytest.mark.parametrize("name,risk", [
+    ("Colorless", "low"), ("Colourless", "low"), ("COLORLESS", "low"),
+    ("Color", "medium"), ("Colorant", "medium"), ("Colour", "medium"),
+    ("Colourant", "medium"), ("food color", "medium"), ("Colorless alcohol", "medium"),
+])
+def test_colorless_does_not_weaken_color_or_other_risk_detection(name, risk):
+    from app.screening import analyze_text_risk
+
+    assert analyze_text_risk(name) == risk
+    assert qc.document_ingredients(name)["risk_text"] == ("" if risk == "low" else name)
+
+
+@pytest.mark.parametrize("text", [
+    "The product has NOT been tested on animals", "contains no animal products and/or ethyl alcohol",
+])
+def test_unlabelled_negative_animal_statements_remain_visible_in_contract(text):
+    assert qc.document_ingredients(text) == {
+        "ingredients_text": "", "risk_text": text, "mode": "full_no_label", "truncated": False}
+
+
 @pytest.mark.parametrize("lang", ["ko", "en", "id"])
 def test_anonymous_three_tiers_persistence_and_ip_hash(client, lang):
     ip = "203.0.113.92"
@@ -2003,6 +2063,7 @@ def test_frontend_and_server_share_split_results_and_errors():
         "1,3-Butylene Glycol, 1,3-Butanediol; 1,2-헥산다이올", "Poly(ethylene terephthalate)",
         "혼합제제(L-(+)-주석산, 정제수)", "식물성유지(팜유(말레이시아산) 100%)", "(소금)",
         "((소금))", "정제수（물,소금）", "혼합물 (소스(대두, 젤라틴); 정제염)", "혼합물(1,3-BG, 소금)",
+        "Chloride (Cl）\n铁（Fe)", "blend（sauce(water, salt）); blend(sauce（water,salt))",
         "소금, 소금", "소금, (소금)", "소금)대두(", "간장(대두]", "간장(대두", "()", " , ; \n",
         "소금" + " " * 299, ",".join(f"item-{i}" for i in range(201)), "😀" * 300]
     script = """

@@ -231,7 +231,7 @@
       for (let index = 0; index < raw.length; index++) {
         const char = raw[index];
         if (pairs[char]) stack.push(pairs[char]);
-        else if (closers.includes(char) && stack.pop() !== char) throw new Error('qc_error_parentheses');
+        else if (closers.includes(char) && stack.pop()?.replace('）', ')') !== char.replace('）', ')')) throw new Error('qc_error_parentheses');
         const numericComma = char === ',' && /[0-9]/.test(raw[index - 1] || '') && /[0-9]/.test(raw[index + 1] || '');
         if (separators.includes(char) && !stack.length && !numericComma) {
           parts.push(raw.slice(start, index)); start = index + 1;
@@ -275,7 +275,8 @@
         if (!inputName) continue;
         if ([...part].length > 300) throw new Error('qc_error_item_length');
         const {name, children} = ingredientParts(inputName);
-        const key = JSON.stringify([name, ...children].map(n => n.toLowerCase().replace(/\s*([(),;\[\]{}（）])\s*/g, '$1')));
+        const key = JSON.stringify([name, ...children].map(n => n.toLowerCase().replace(/（/g, '(').replace(/）/g, ')')
+          .replace(/\s*([(),;\[\]{}])\s*/g, '$1')));
         if (seen.has(key)) continue;
         seen.add(key); rows.push({input_name: inputName, name, original_names: [], children});
       }
@@ -489,12 +490,20 @@
       setError('ingredients', ingredientError().message);
       otherBox.hidden = category() !== 'other'; other.required = !otherBox.hidden;
     }
+    function storedDraft() {
+      // Keep review sentences and their file attribution, never file contents or contacts.
+      const reviewFiles = draft.files.filter(item => item.reviewLines?.length).map(item => ({
+        id: item.id, name: item.name, reviewLines: item.reviewLines, count: item.count,
+        kindKey: item.kindKey, notices: item.notices
+      }));
+      return {company: draft.company || '', product: draft.product || '', chips: draft.chips,
+        ...(reviewFiles.length ? {reviewFiles} : {})};
+    }
     function save() {
       for (const name of ['company', 'email', 'phone', 'product', 'category_other']) draft[name] = fields[name].value;
       draft.category = category();
       state.quickConsent = consent.checked;
-      try {localStorage.setItem(key, JSON.stringify({company: draft.company, product: draft.product,
-        chips: draft.chips}));} catch (_) { /* Storage may be unavailable. */ }
+      try {localStorage.setItem(key, JSON.stringify(storedDraft()));} catch (_) { /* Storage may be unavailable. */ }
     }
     function renderFiles() {
       fileList.replaceChildren();
@@ -517,7 +526,17 @@
           renderFiles(); update(); save();
         }, 'sec qc-remove', state.submitting);
         remove.setAttribute('aria-label', qcText('qc_file_remove_name', {name: item.name}));
-        row.append(name, status, remove); fileList.append(row);
+        row.append(name, status, remove);
+        if (item.reviewLines?.length) {
+          const review = el('section', null, 'qc-file-review');
+          const heading = el('h3', t('qc_file_review_sentences'));
+          heading.id = 'qc-file-review-' + item.id; review.setAttribute('aria-labelledby', heading.id);
+          const list = el('ul', null, 'qc-file-review-lines');
+          for (const line of item.reviewLines) list.append(el('li', line));
+          review.append(heading, el('p', t('qc_file_review_sentences_hint'), 'hint'), list);
+          row.append(review);
+        }
+        fileList.append(row);
       }
     }
     function addChips(text, item, outside) {
@@ -532,7 +551,7 @@
           const char = line[index];
           if (pairs[char]) stack.push([index, pairs[char]]);
           else if (Object.values(pairs).includes(char)) {
-            if (stack.length && stack.at(-1)[1] === char) spans.push([stack.pop()[0], index]);
+            if (stack.length && stack.at(-1)[1].replace('）', ')') === char.replace('）', ')')) spans.push([stack.pop()[0], index]);
             else stack.length = 0;
           }
         }
@@ -556,7 +575,7 @@
             const char = chars[index];
             if (pairs[char]) groupStack.push([index, pairs[char]]);
             else if (Object.values(pairs).includes(char)) {
-              if (groupStack.length && groupStack.at(-1)[1] === char) {
+              if (groupStack.length && groupStack.at(-1)[1].replace('）', ')') === char.replace('）', ')')) {
                 const [start] = groupStack.pop();
                 if (index + 1 - start <= 300) groups.set(start, index + 1);
               } else groupStack.length = 0;
@@ -636,11 +655,13 @@
             }
             item.notices = [];
             const ingredientKeys = addChips(response.ingredients_text, item, response.mode === 'full_risk_outside');
-            const riskKeys = addChips(response.risk_text, item, true);
+            item.reviewLines = response.mode === 'full_no_label'
+              ? (response.risk_text || '').split(/\r\n|\n|\r/).map(line => line.trim()).filter(Boolean) : [];
+            const riskKeys = response.mode === 'full_no_label' ? new Set() : addChips(response.risk_text, item, true);
             item.count = ingredientKeys.size;
-            item.riskCount = [...riskKeys].filter(key => !ingredientKeys.has(key)).length;
+            item.riskCount = item.reviewLines.length || [...riskKeys].filter(key => !ingredientKeys.has(key)).length;
             if (response.mode === 'full_risk_outside') item.notices.push('qc_file_risk_outside');
-            else if (response.risk_text) item.notices.push('qc_file_risk_note');
+            else if (response.risk_text && response.mode !== 'full_no_label') item.notices.push('qc_file_risk_note');
             if (response.truncated) item.notices.push('qc_file_truncated');
             item.notices = [...new Set(item.notices)];
             item.kindKey = response.kind_key; item.status = 'done';
@@ -758,9 +779,18 @@
           .map(chip => ({value: chip.value, sources: (Array.isArray(chip.sources) ? chip.sources : [])
             .filter(source => typeof source?.name === 'string').map(source => ({id: String(source.id || ''),
               name: source.name, outside: source.outside === true}))}));
+        if (Array.isArray(stored?.reviewFiles)) draft.files = stored.reviewFiles
+          .filter(item => typeof item?.name === 'string' && Array.isArray(item.reviewLines))
+          .map(item => {
+            const reviewLines = item.reviewLines.filter(line => typeof line === 'string' && line.trim());
+            return {id: typeof item.id === 'string' && item.id ? item.id : crypto.randomUUID(), name: item.name,
+              reviewLines, riskCount: reviewLines.length, status: 'done',
+              count: Number.isInteger(item.count) && item.count > 0 ? item.count : 0,
+              kindKey: typeof item.kindKey === 'string' ? item.kindKey : 'qc_kind_other',
+              notices: Array.isArray(item.notices) ? item.notices.filter(key => key === 'qc_file_truncated') : []};
+          }).filter(item => item.reviewLines.length);
         // Purge contact details and legacy textarea data from older drafts.
-        if (localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({company: draft.company || '',
-          product: draft.product || '', chips: draft.chips}));
+        if (localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(storedDraft()));
       }
     } catch (_) { /* Ignore malformed drafts. */ }
     draft.loaded = true;

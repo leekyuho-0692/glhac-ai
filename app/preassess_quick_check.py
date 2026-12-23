@@ -90,7 +90,7 @@ def _top_level_ingredient_labels(text, markers=()):
             yield labels[offset]
         if char in _BRACKETS:
             stack.append(_BRACKETS[char])
-        elif stack and char == stack[-1]:
+        elif stack and _bracket_matches(stack[-1], char):
             stack.pop()
 
 
@@ -443,7 +443,7 @@ def _document_line_parts(line):
         if char in _BRACKETS:
             stack.append((index, _BRACKETS[char]))
         elif char in _BRACKETS.values():
-            if stack and stack[-1][1] == char:
+            if stack and _bracket_matches(stack[-1][1], char):
                 spans.append((stack.pop()[0], index))
             else:
                 stack.clear()
@@ -473,7 +473,7 @@ def _document_line_parts(line):
             if char in _BRACKETS:
                 group_stack.append((index, _BRACKETS[char]))
             elif char in _BRACKETS.values():
-                if group_stack and group_stack[-1][1] == char:
+                if group_stack and _bracket_matches(group_stack[-1][1], char):
                     start, _ = group_stack.pop()
                     if index + 1 - start <= 300:
                         groups[start] = index + 1
@@ -573,6 +573,11 @@ def document_ingredients(text):
 
 
 _BRACKETS = {"(": ")", "（": "）", "[": "]", "{": "}"}
+_ROUND_BRACKET_NORMALIZATION = str.maketrans("（）", "()")
+
+
+def _bracket_matches(expected, actual):
+    return expected.translate(_ROUND_BRACKET_NORMALIZATION) == actual.translate(_ROUND_BRACKET_NORMALIZATION)
 
 
 def _split_top_level(raw, separators):
@@ -582,7 +587,7 @@ def _split_top_level(raw, separators):
         if char in _BRACKETS:
             stack.append(_BRACKETS[char])
         elif char in _BRACKETS.values():
-            if not stack or stack.pop() != char:
+            if not stack or not _bracket_matches(stack.pop(), char):
                 raise ValueError("qc_error_parentheses")
         numeric_comma = (char == "," and index > 0 and index + 1 < len(raw)
                          and raw[index - 1] in "0123456789" and raw[index + 1] in "0123456789")
@@ -634,7 +639,8 @@ def split_ingredients(raw):
         if len(part) > 300:
             raise ValueError("qc_error_item_length")
         name, children = _ingredient_parts(value)
-        key = tuple(re.sub(r"\s*([(),;\[\]{}（）])\s*", r"\1", n.lower()) for n in [name, *children])
+        key = tuple(re.sub(r"\s*([(),;\[\]{}])\s*", r"\1", n.lower().translate(_ROUND_BRACKET_NORMALIZATION))
+                    for n in [name, *children])
         if key not in seen:
             seen.add(key)
             result.append({"input_name": value, "name": name, "original_names": [], "children": children})
