@@ -556,8 +556,12 @@ def _document_marked_ingredients(text):
     return "\n".join(dict.fromkeys(materials)), "\n".join(outside)
 
 
-def document_ingredients(text):
-    """Use Office material markers; unlabelled spans contribute only risk lines."""
+def document_ingredients(text, *, labeler=None):
+    """Use material sections first, optionally label otherwise unlabelled lines."""
+    from . import intake
+    from .preassess_line_labels import _validated_labels
+
+    ai_truncated = False
     marked = _document_marked_ingredients(text)
     if marked is not None:
         selected, outside = marked
@@ -567,9 +571,36 @@ def document_ingredients(text):
         selected, mode = ingredient_section(text)
         risk_text = ""
         if mode == "full_no_label":
-            selected, risk_text = "", _document_risk_lines(text)
+            selected, outside = "", text
+            if labeler is not None:
+                intake._check_archive_work()
+                lines = [line for line in text.splitlines() if line.strip()]
+                try:
+                    labels = _validated_labels(labeler(text), range(1, min(len(lines), 400) + 1))
+                except Exception:
+                    labels = None
+                intake._check_archive_work()
+                if labels:
+                    ingredients, remaining, size = [], [], 0
+                    for n, line in enumerate(lines, 1):
+                        intake._check_archive_work()
+                        value = line.strip().strip('/,;· \t\r\n')
+                        added = len(value) + bool(ingredients)
+                        if labels.get(n) == "ingredient" and value and size + added <= 20000:
+                            ingredients.append(value)
+                            size += added
+                        else:
+                            remaining.append(line)
+                            if labels.get(n) == "ingredient" and value and size + added > 20000:
+                                ai_truncated = True
+                    if ingredients:
+                        selected, outside = "\n".join(ingredients), "\n".join(remaining)
+                        mode = "ai_labeled"
+                    else:
+                        ai_truncated = False
+            risk_text = _document_risk_lines(outside)
     return {"ingredients_text": selected[:20000], "risk_text": risk_text[:20000], "mode": mode,
-            "truncated": len(selected) > 20000 or len(risk_text) > 20000}
+            "truncated": ai_truncated or len(selected) > 20000 or len(risk_text) > 20000}
 
 
 _BRACKETS = {"(": ")", "（": "）", "[": "]", "{": "}"}

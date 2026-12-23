@@ -26,12 +26,143 @@ from test_preassess_edition import actors
 
 @pytest.fixture(autouse=True)
 def isolated_quick_check(monkeypatch):
+    monkeypatch.delenv("GLHAC_QC_LINE_LABELS", raising=False)
     monkeypatch.setenv("GLHAC_EDITION", "preassess")
     monkeypatch.setenv("GLHAC_RATE_LIMIT_PER_MIN", "0")
     monkeypatch.delenv("GLHAC_SMTP_HOST", raising=False)
     monkeypatch.setattr(mail_features, "_hits", {})
     monkeypatch.setattr(m, "_RL_WRITE_HITS", {})
     monkeypatch.setattr(m, "_PUBLIC_OCR_HITS", {})
+
+
+def test_document_ai_labels_use_only_original_lines():
+    text = ("INCI Name\n\n /Water; \nGlycerin\n1,2-Hexanediol\nBeta-Glucan\n"
+            "Brassica Oleracea Italica (Broccoli) Extract /\nAppearance: clear")
+    result = qc.document_ingredients(text, labeler=lambda _: {
+        1: "meta", **{n: "ingredient" for n in range(2, 7)}, 7: "spec"})
+    assert result["mode"] == "ai_labeled"
+    assert result["ingredients_text"] == ("Water\nGlycerin\n1,2-Hexanediol\nBeta-Glucan\n"
+        "Brassica Oleracea Italica (Broccoli) Extract")
+
+
+@pytest.mark.parametrize("role", ["statement", "spec", "meta", "other", "ingredient"])
+def test_document_ai_labels_never_remove_risk(role):
+    text = "Water\ncontains pork gelatin\n에탄올"
+    baseline = qc.document_ingredients(text)
+    result = qc.document_ingredients(text, labeler=lambda _: {1: "ingredient", 2: role})
+    assert result["mode"] == "ai_labeled"
+    if role == "ingredient":
+        assert result["ingredients_text"] == "Water\ncontains pork gelatin"
+        assert result["risk_text"] == "에탄올"
+        rows = qc.analyze(result["ingredients_text"])["rows"]
+        assert any(row.get("restrictions") or any(b["key"] == "qc_basis_risk"
+                   for b in row.get("basis", [])) for row in rows)
+    else:
+        assert result["ingredients_text"] == "Water"
+        assert result["risk_text"] == baseline["risk_text"]
+
+
+@pytest.mark.parametrize("result", [None, {}, "bad JSON", {999: "ingredient"}, {True: "ingredient"},
+    {1: "unknown"}, {"labels": [{"n": 1, "role": "ingredient"}]}])
+def test_document_invalid_labeler_matches_baseline(result):
+    text = "Water\ncontains pork gelatin"
+    assert qc.document_ingredients(text, labeler=lambda _: result) == qc.document_ingredients(text)
+
+
+@pytest.mark.parametrize("text,labels", [
+    ("사업자등록증\n등록번호: 123-45-67890\n상호: 한빛식품", {1: "meta", 2: "meta", 3: "meta"}),
+    ("Water\ncontains pork gelatin", {2: "statement"}),
+    ("///\ncontains pork gelatin", {1: "ingredient", 2: "statement"}),
+])
+def test_document_ai_labels_without_ingredients_match_baseline(text, labels):
+    baseline = qc.document_ingredients(text)
+    assert baseline["mode"] == "full_no_label"
+    assert baseline["ingredients_text"] == ""
+    assert qc.document_ingredients(text, labeler=lambda _: labels) == baseline
+
+
+def test_document_ai_empty_ingredient_at_size_limit_is_not_truncated():
+    ingredient = "a" * 20000
+    result = qc.document_ingredients(ingredient + "\n///", labeler=lambda _: {
+        1: "ingredient", 2: "ingredient"})
+    assert result == {"ingredients_text": ingredient, "risk_text": qc._document_risk_lines("///"),
+                      "mode": "ai_labeled", "truncated": False}
+
+
+def test_document_labeler_exception_matches_baseline():
+    def fail(text):
+        raise TimeoutError("private diagnostic")
+    text = "Water\ncontains pork gelatin"
+    assert qc.document_ingredients(text, labeler=fail) == qc.document_ingredients(text)
+
+
+@pytest.mark.parametrize("text", ["Ingredients: Water", "Ingredients: Water\nStorage: contains pork gelatin",
+    "[원재료목록]\n정제수\n[제품목록]\n제품명 | 제품"])
+def test_document_sections_do_not_call_labeler(text):
+    baseline = qc.document_ingredients(text)
+    assert baseline["mode"] in {"section", "full_risk_outside"}
+    assert qc.document_ingredients(text, labeler=lambda _: pytest.fail("Section called GPT")) == baseline
+
+
+def test_document_unseen_tail_and_oversized_ingredients_keep_risks(monkeypatch):
+    # Isolate the partition from the classifier: every line is a risk here.
+    monkeypatch.setattr(qc, "_document_risk_lines", lambda text: text)
+    lines = ["x" * 299 + "/"] * 100 + ["contains pork gelatin"]
+    result = qc.document_ingredients("\n".join(lines), labeler=lambda _: {n: "ingredient" for n in range(1, 102)})
+    assert len(result["ingredients_text"]) <= 20000
+    assert result["truncated"] is True
+    assert len(result["ingredients_text"].splitlines()) + len(result["risk_text"].splitlines()) == len(lines)
+    assert all(line == "x" * 299 or line == "contains pork gelatin"
+               for line in result["ingredients_text"].splitlines())
+    assert qc.document_ingredients("\n".join(["Water"] * 400 + ["contains pork gelatin"]),
+        labeler=lambda _: {1: "ingredient", 401: "ingredient"})["risk_text"].endswith("contains pork gelatin")
+
+
+@pytest.mark.parametrize("elapsed,expected_timeout", [(0, 25), (40, 15), (50, 5), (51, None)])
+def test_quick_extract_ai_budget(client, extract_parser, monkeypatch, elapsed, expected_timeout):
+    from types import SimpleNamespace
+    from app import preassess_line_labels
+
+    now = [pe.time.monotonic()]
+    monkeypatch.setattr(pe, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    text = "INCI Name\nWater /\ncontains pork gelatin"
+    def parse(*args, **kwargs):
+        now[0] += elapsed
+        return text
+    monkeypatch.setattr(intake, "parse_file", parse)
+    calls = []
+    def labeler(text, *, timeout):
+        calls.append(timeout)
+        return {2: "ingredient", 3: "statement"}
+    monkeypatch.setattr(preassess_line_labels, "label_lines", labeler)
+    response = client.post("/pe/quick-check/extract", json=extract_payload())
+    assert response.status_code == 200
+    assert calls == ([] if expected_timeout is None else [expected_timeout])
+    assert response.json()["risk_text"] == "contains pork gelatin"
+    assert response.json()["mode"] == ("full_no_label" if expected_timeout is None else "ai_labeled")
+    assert response.json()["ingredients_text"] == ("" if expected_timeout is None else "Water")
+
+
+@pytest.mark.parametrize("response", ["broken JSON", '{"labels":[{"n":999,"role":"ingredient"}]}',
+    '{"labels":[{"n":2,"role":"ingredient","text":"invented"},{"n":3,"role":"statement"}]}'])
+def test_quick_extract_mock_gpt_contract(client, extract_parser, monkeypatch, response):
+    text = "INCI Name\nWater /\ncontains pork gelatin"
+    extract_parser["text"] = text
+    baseline = qc.document_ingredients(text)
+    monkeypatch.setenv("GLHAC_QC_LINE_LABELS", "1")
+    monkeypatch.setattr(intake.ai_local, "provider", lambda: "openai")
+    calls = []
+    def chat(*args):
+        calls.append(args)
+        return response
+    monkeypatch.setattr(intake.ai_local, "_openai_chat", chat)
+    result = client.post("/pe/quick-check/extract", json=extract_payload()).json()
+    assert len(calls) == 1
+    if "invented" in response:
+        assert result["mode"] == "ai_labeled" and result["ingredients_text"] == "Water"
+        assert result["risk_text"] == "contains pork gelatin"
+    else:
+        assert {key: result[key] for key in baseline} == baseline
 
 
 @pytest.fixture

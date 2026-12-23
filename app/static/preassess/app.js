@@ -492,7 +492,7 @@
     }
     function storedDraft() {
       // Keep review sentences and their file attribution, never file contents or contacts.
-      const reviewFiles = draft.files.filter(item => item.reviewLines?.length).map(item => ({
+      const reviewFiles = draft.files.filter(item => item.reviewLines?.length || item.notices?.includes('qc_file_ai_labeled')).map(item => ({
         id: item.id, name: item.name, reviewLines: item.reviewLines, count: item.count,
         kindKey: item.kindKey, notices: item.notices
       }));
@@ -518,7 +518,7 @@
           text = parts.join(' · ') || t('qc_file_no_ingredients');
         } else if (item.status === 'error') text = t(item.error);
         const status = el('span', [text, ...(item.notices || []).map(key => t(key))].join('\n'), 'qc-file-state');
-        if (item.status === 'error' || item.notices?.length) status.classList.add('error');
+        if (item.status === 'error' || item.notices?.some(key => key !== 'qc_file_ai_labeled')) status.classList.add('error');
         const remove = button('qc_file_remove', () => {
           draft.files = draft.files.filter(value => value !== item);
           draft.chips = draft.chips.map(chip => ({...chip, sources: chip.sources.filter(source => source.id !== item.id)}))
@@ -655,13 +655,15 @@
             }
             item.notices = [];
             const ingredientKeys = addChips(response.ingredients_text, item, response.mode === 'full_risk_outside');
-            item.reviewLines = response.mode === 'full_no_label'
+            const reviewMode = ['full_no_label', 'ai_labeled'].includes(response.mode);
+            item.reviewLines = reviewMode
               ? (response.risk_text || '').split(/\r\n|\n|\r/).map(line => line.trim()).filter(Boolean) : [];
-            const riskKeys = response.mode === 'full_no_label' ? new Set() : addChips(response.risk_text, item, true);
+            const riskKeys = reviewMode ? new Set() : addChips(response.risk_text, item, true);
             item.count = ingredientKeys.size;
             item.riskCount = item.reviewLines.length || [...riskKeys].filter(key => !ingredientKeys.has(key)).length;
             if (response.mode === 'full_risk_outside') item.notices.push('qc_file_risk_outside');
-            else if (response.risk_text && response.mode !== 'full_no_label') item.notices.push('qc_file_risk_note');
+            else if (response.risk_text && !reviewMode) item.notices.push('qc_file_risk_note');
+            if (response.mode === 'ai_labeled') item.notices.push('qc_file_ai_labeled');
             if (response.truncated) item.notices.push('qc_file_truncated');
             item.notices = [...new Set(item.notices)];
             item.kindKey = response.kind_key; item.status = 'done';
@@ -787,8 +789,9 @@
               reviewLines, riskCount: reviewLines.length, status: 'done',
               count: Number.isInteger(item.count) && item.count > 0 ? item.count : 0,
               kindKey: typeof item.kindKey === 'string' ? item.kindKey : 'qc_kind_other',
-              notices: Array.isArray(item.notices) ? item.notices.filter(key => key === 'qc_file_truncated') : []};
-          }).filter(item => item.reviewLines.length);
+              notices: Array.isArray(item.notices) ? item.notices.filter(key =>
+                ['qc_file_truncated', 'qc_file_ai_labeled', 'qc_file_review'].includes(key)) : []};
+          }).filter(item => item.reviewLines.length || item.notices.includes('qc_file_ai_labeled'));
         // Purge contact details and legacy textarea data from older drafts.
         if (localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(storedDraft()));
       }

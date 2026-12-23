@@ -273,7 +273,18 @@ def extract_quick_check(body: QuickCheckExtractInput, request: Request):
                     parsed = "\n".join(intake._ocr_kept(ocr_lines))
                 if not parsed or not parsed.strip():
                     return {"ok": False, "code": "QC_NO_TEXT"}
-                ingredients = quick_check.document_ingredients(parsed)
+                def labeler(text):
+                    from ..preassess_line_labels import label_lines
+
+                    intake._check_archive_work()
+                    remaining = deadline - time.monotonic()
+                    if remaining < 10:
+                        return None
+                    labels = label_lines(text, timeout=min(25, remaining - 5))
+                    intake._check_archive_work()
+                    return labels
+
+                ingredients = quick_check.document_ingredients(parsed, labeler=labeler)
                 intake._check_archive_work()
                 fields = quick_check.document_fields(parsed, ingredient_mode=ingredients["mode"])
                 intake._check_archive_work()

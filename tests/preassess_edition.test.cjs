@@ -257,6 +257,42 @@ async function uploadQuickText(app, text, changes = {}, filename = 'ingredients.
 }
 
 for (const lang of ['ko', 'en', 'id']) {
+  for (const riskText of ['', 'contains pork gelatin\nNo animal ingredients <statement>']) {
+    test(`quick-check AI labels render and restore chips, review and notice in ${lang}, risks=${!!riskText}`, async () => {
+      const app = await appHarness(null, lang), tr = dict[lang];
+      const names = ['Water', '1,2-Hexanediol', 'Brassica Oleracea Italica (Broccoli) Extract'];
+      await uploadQuickText(app, names.join('\n'), {mode: 'ai_labeled', risk_text: riskText}, 'coa.pdf');
+      assert.deepEqual(chipNames(app), names);
+      assert.ok(tr.qc_file_ai_labeled?.trim());
+      assert.ok(fileStates(app)[0].textContent.includes(tr.qc_file_ai_labeled));
+      assert.equal(fileStates(app)[0].classList.contains('error'), false);
+      assert.ok(!app.get('qc-chips').textContent.includes(tr.qc_file_risk_note));
+      const row = app.get('qc-files').children[0];
+      const review = row.children.find(node => node.className === 'qc-file-review');
+      if (riskText) {
+        assert.ok(review.textContent.includes(tr.qc_file_review_sentences));
+        assert.deepEqual(review.children.at(-1).children.map(node => node.textContent), riskText.split('\n'));
+      } else assert.equal(review, undefined);
+      const saved = JSON.parse(app.storage.get('halal-pre-draft'));
+      assert.deepEqual(saved.reviewFiles[0].reviewLines, riskText ? riskText.split('\n') : []);
+      assert.ok(saved.reviewFiles[0].notices.includes('qc_file_ai_labeled'));
+      assert.equal(saved.email, undefined); assert.equal(saved.phone, undefined);
+      const restored = await appHarness(null, lang, 20, {storage: [['halal-pre-draft', JSON.stringify(saved)]]});
+      assert.deepEqual(chipNames(restored), names);
+      assert.equal(restored.get('qc-files').children[0].textContent, row.textContent);
+      assert.equal(restored.calls.some(call => call.url === extractURL), false);
+      // Shared chips keep their other file source when the restored AI file is removed.
+      await uploadQuickText(restored, 'Water', {}, 'label.pdf');
+      await restored.get('qc-files').children[0].children.find(node => node.tagName === 'button').fire('click');
+      assert.deepEqual(chipNames(restored), ['Water']);
+      assert.equal(restored.all().some(node => node.className === 'qc-file-review'), false);
+      assert.equal(JSON.parse(restored.storage.get('halal-pre-draft')).reviewFiles, undefined);
+      await row.children.find(node => node.tagName === 'button').fire('click');
+      assert.deepEqual(chipNames(app), []);
+      assert.equal(app.get('qc-files').children.length, 0);
+    });
+  }
+
   test(`quick-check has one accessible dropzone, removable chips and translations in ${lang}`, async () => {
     const app = await appHarness(null, lang, 20, {responses: [[extractURL, extractResponse()]]}), tr = dict[lang];
     for (const suffix of quickFileKeys) assert.ok(tr['qc_file_' + suffix]?.trim(), suffix);
