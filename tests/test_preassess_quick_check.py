@@ -106,7 +106,8 @@ def test_document_sections_do_not_call_labeler(text):
 
 def test_document_unseen_tail_and_oversized_ingredients_keep_risks(monkeypatch):
     # Isolate the partition from the classifier: every line is a risk here.
-    monkeypatch.setattr(qc, "_document_risk_lines", lambda text: text)
+    monkeypatch.setattr(qc, "_document_risk_lines", lambda text: "\n".join(
+        line for line in text.splitlines() if line.strip()))
     lines = ["x" * 299 + "/"] * 100 + ["contains pork gelatin"]
     result = qc.document_ingredients("\n".join(lines), labeler=lambda _: {n: "ingredient" for n in range(1, 102)})
     assert len(result["ingredients_text"]) <= 20000
@@ -255,8 +256,8 @@ def test_quick_extract_png_fills_product_and_ingredients_without_saving(client, 
     assert response.status_code == 200
     assert response.json() == extracted("정제수, 돼지젤라틴, 에탄올", product_name="검사제품")
     assert extract_parser["calls"] == [("upload.png", _PNG)]
-    assert len(discarded) == 1 and "제품명" in discarded[0] and "영양정보" in discarded[0]
-    assert not any(word in discarded[0] for word in ("돼지젤라틴", "에탄올"))
+    assert {"제품명: 검사제품", "영양정보: 100kcal"} <= set(discarded)
+    assert not any(word in chunk for chunk in discarded for word in ("돼지젤라틴", "에탄올"))
     with SessionLocal() as db:
         assert db.query(models.PreassessQuickCheck).count() == count
 
@@ -750,7 +751,7 @@ def test_legacy_document_flattened_noncolon_product_labels(title, kind, delimite
 
 
 @pytest.mark.parametrize("row", [{"restrictions": ["pork"]},
-    {"sub_results": [{"basis": [{"key": "qc_basis_risk"}]}]}])
+    {"sub_results": [{"restrictions": ["alcohol"]}]}])
 def test_unlabelled_risk_lines_use_existing_recursive_analyzer(monkeypatch, row):
     monkeypatch.setattr(qc, "analyze", lambda text: {"rows": [row] if text == "위험 줄" else []})
     assert qc.document_ingredients("서류 제목\n위험 줄\n일반 줄") == {
@@ -781,7 +782,7 @@ def test_quick_extract_office_markers_preserve_all_materials_and_outside_risks(
     result = response.json()
     assert response.status_code == 200 and result["ok"]
     assert set(result["ingredients_text"].splitlines()) == {"정제수", "소맥분", "팜유", "글리세린"}
-    assert result["risk_text"].splitlines() == ["1) 판독 오류", "돼지"]
+    assert result["risk_text"].splitlines() == ["돼지"]
     assert calls and result["truncated"] is False
 
 
@@ -837,17 +838,20 @@ def test_long_flat_document_keeps_only_separate_risk_and_broken_fragments(separa
     normal = "일반 안내 " * 100
     text = separator.join([normal, "돼지", "판독 오류(", "정제수"])
     assert len(text) > 600
-    assert qc.document_ingredients(text)["risk_text"].splitlines() == ["돼지", "판독 오류("]
+    assert qc._document_risk_lines(text, chips=True).splitlines() == ["돼지"]
+    assert qc.document_ingredients(text)["risk_text"] == text  # The whole source line, never a cut.
 
 
 def test_oversized_document_item_count_still_checks_individual_risks():
     text = ", ".join(["돼지", *(f"일반안내{i}" for i in range(200))])
-    assert qc.document_ingredients(text)["risk_text"] == "돼지"
+    assert qc._document_risk_lines(text, chips=True) == "돼지"
+    assert qc.document_ingredients(text)["risk_text"] == text
 
 
 def test_flat_ocr_fallback_keeps_balanced_compounds_and_numeric_commas():
     text = "판독 오류(, 간장(대두, 돼지), 1,3-Butylene Glycol, 정제수"
-    assert qc.document_ingredients(text)["risk_text"].splitlines() == ["판독 오류(", "간장(대두, 돼지)"]
+    assert qc._document_risk_lines(text, chips=True).splitlines() == ["간장(대두, 돼지)"]
+    assert qc.document_ingredients(text)["risk_text"] == text
 
 
 _BROKEN_DOCUMENT_LINES = [
@@ -882,10 +886,11 @@ def test_document_empty_group_does_not_trap_risk(client, extract_parser, text, e
     selected, _ = qc.ingredient_section(text)
     parts = qc._document_line_parts(selected)
     assert parts == expected
-    assert qc._document_risk_lines(selected).splitlines() == expected[1:]
+    assert qc._document_risk_lines(selected, chips=True).splitlines() == expected[2:]
+    assert qc._document_risk_lines(selected) == selected
     assert result["ok"]
     assert result["ingredients_text"] == (selected if text.startswith("원재료명:") else "")
-    assert result["risk_text"] == ("" if text.startswith("원재료명:") else "\n".join(expected[1:]))
+    assert result["risk_text"] == ("" if text.startswith("원재료명:") else text)
     with pytest.raises(ValueError, match="qc_error_ingredients"):
         qc.split_ingredients("\n".join(parts))
     response = client.post("/pe/quick-check", json=payload(ingredients="\n".join([parts[0], parts[2]])))
@@ -903,9 +908,11 @@ def test_document_word_chunks_keep_bounded_groups_whole(group, character):
     assert parts == expected
     assert any(group in part for part in parts)
     assert all(len(part) <= 300 and qc.split_ingredients(part) for part in parts)
-    risks = qc.document_ingredients(text)["risk_text"].splitlines()
+    risks = qc._document_risk_lines(text, chips=True).splitlines()
     assert risks[-2:] == ["돼지국밥 상사", "에탄올"]
     assert all(qc.split_ingredients(part) for part in risks)
+    display = qc.document_ingredients(text)["risk_text"]
+    assert display == text
     assert qc._document_line_parts(" ".join([group, "후" * 150])) == (
         [group, "후" * 150] if len(group) + 151 > 300 else [group + " " + "후" * 150])
 
@@ -918,7 +925,8 @@ def test_document_only_oversized_groups_allow_internal_word_cuts():
     assert len(parts) > 3 and parts[-2:] == ["돼지국밥 상사", "에탄올"]
     assert " ".join(parts[:-2]) == group
     assert all(len(part) <= 200 for part in parts)
-    assert qc.document_ingredients(text)["risk_text"].splitlines()[-2:] == parts[-2:]
+    assert qc._document_risk_lines(text, chips=True).splitlines()[-2:] == parts[-2:]
+    assert qc.document_ingredients(text)["risk_text"] == text
 
 
 def test_document_line_recovery_matches_frontend():
@@ -1089,7 +1097,7 @@ def test_ambiguous_inline_document_fields_remain_empty(text):
 @pytest.mark.parametrize("broken", ["긴" * 301, "소금" + " " * 299, "  판독 오류(  "])
 def test_document_risk_lines_keep_errors_separate_from_real_risks(broken):
     text = "1) 판독 오류\n정제수\n돼지\n" + broken + "\n에탄올"
-    assert qc.document_ingredients(text)["risk_text"].splitlines() == ["1) 판독 오류", "돼지", broken, "에탄올"]
+    assert qc.document_ingredients(text)["risk_text"].splitlines() == ["돼지", "에탄올"]
 
 
 @pytest.mark.parametrize("label", ["원재료명 및 함량", "원재료명", "원재료", "전성분", "성분명", "성분",
@@ -1245,21 +1253,23 @@ def test_ingredient_section_end_labels_require_boundary(label):
     assert qc.ingredient_section("원재료: " + text) == (text, "section")
 
 
-@pytest.mark.parametrize("row", [
-    {"restrictions": [{"uid": "restricted"}], "basis": []},
-    {"restrictions": [], "basis": [{"key": "qc_basis_risk"}]},
-    {"restrictions": [], "basis": [], "sub_results": [{"basis": [{"key": "qc_basis_risk"}]}]},
+@pytest.mark.parametrize("row,restricted", [
+    ({"restrictions": [{"uid": "ing.pork"}], "basis": []}, True),
+    ({"sub_results": [{"restrictions": [{"uid": "ing.ethanol"}]}]}, True),
+    ({"restrictions": [], "basis": [{"key": "qc_basis_risk"}]}, False),
+    ({"restrictions": [], "basis": [], "sub_results": [{"basis": [{"key": "qc_basis_risk"}]}]}, False),
 ])
-def test_ingredient_section_uses_all_analyzer_rows_and_all_discarded_spans(monkeypatch, row):
+def test_ingredient_section_uses_all_analyzer_rows_and_all_discarded_spans(monkeypatch, row, restricted):
     text = "앞부분\n원재료: 정제수\n내용량: 사이부분\nIngredients: water\nStorage: 뒷부분"
     checked = []
     def analyze(raw):
         checked.append(raw)
         return {"rows": [{"restrictions": [], "basis": []}, row]}
     monkeypatch.setattr(qc, "analyze", analyze)
-    assert qc.ingredient_section(text) == (text, "full_risk_outside")
-    assert len(checked) == 1 and all(word in checked[0] for word in ("앞부분", "사이부분", "뒷부분"))
-    assert "정제수" not in checked[0] and "water" not in checked[0]
+    assert qc.ingredient_section(text) == ((text, "full_risk_outside") if restricted else ("정제수\nwater", "section"))
+    assert all("\n" not in chunk and len(chunk) <= 2000 for chunk in checked)
+    assert all("정제수" not in chunk and "water" not in chunk for chunk in checked)
+    assert all(any(word in chunk for chunk in checked) for word in ("앞부분", "사이부분", "뒷부분"))
 
 
 def test_ingredient_section_analyzer_failure_keeps_full_text(monkeypatch):
@@ -1267,6 +1277,12 @@ def test_ingredient_section_analyzer_failure_keeps_full_text(monkeypatch):
         raise ValueError("Cannot parse discarded text")
     monkeypatch.setattr(qc, "analyze", unavailable)
     text = "앞부분\n원재료: 정제수\n내용량: 100g"
+    assert qc.ingredient_section(text) == ("정제수", "section")
+    restricted = text + "\nPork (gelatin"
+    assert qc.ingredient_section(restricted) == (restricted, "full_risk_outside")
+    def failed_judgment(*args):
+        raise RuntimeError("Cannot judge discarded text")
+    monkeypatch.setattr(qc.material_tiers, "preassessment_restrictions", failed_judgment)
     assert qc.ingredient_section(text) == (text, "full_risk_outside")
 
 
@@ -1868,15 +1884,16 @@ def test_colorless_does_not_weaken_color_or_other_risk_detection(name, risk):
     from app.screening import analyze_text_risk
 
     assert analyze_text_risk(name) == risk
-    assert qc.document_ingredients(name)["risk_text"] == ("" if risk == "low" else name)
+    assert qc.document_ingredients(name)["risk_text"] == (name if name == "Colorless alcohol" else "")
 
 
-@pytest.mark.parametrize("text", [
-    "The product has NOT been tested on animals", "contains no animal products and/or ethyl alcohol",
+@pytest.mark.parametrize("text,expected", [
+    ("The product has NOT been tested on animals", ""),
+    ("contains no animal products and/or ethyl alcohol", "contains no animal products and/or ethyl alcohol"),
 ])
-def test_unlabelled_negative_animal_statements_remain_visible_in_contract(text):
+def test_unlabelled_negative_animal_statements_remain_visible_in_contract(text, expected):
     assert qc.document_ingredients(text) == {
-        "ingredients_text": "", "risk_text": text, "mode": "full_no_label", "truncated": False}
+        "ingredients_text": "", "risk_text": expected, "mode": "full_no_label", "truncated": False}
 
 
 @pytest.mark.parametrize("lang", ["ko", "en", "id"])
@@ -2337,3 +2354,255 @@ def test_streaming_body_limit_rejects_before_downstream_parses(headers, expected
     assert seen == {"reads": expected_reads, "downstream": 0}
     assert messages[0]["status"] == 413
     assert json.loads(messages[1]["body"])["detail"]["code"] == "REQUEST_TOO_LARGE"
+
+
+_HALAL_WRAPPED = (
+    "We hereby confirm that the supplied botanical product contains no\n"
+    "animal products and/or ethyl alcohol ( *residual extraction solvent or natural). The source\n"
+    "of the botanical material is plant based.")
+
+
+@pytest.fixture
+def seeded_document_restrictions():
+    # Explicitly prove that this regression is not passing against an empty cache.
+    from app import screening
+    with SessionLocal() as db:
+        assert db.query(models.IngredientOntology).count() > 0
+        screening.load_ontology(db)
+    assert qc._document_restricted("pork")
+    assert qc._document_restricted("ethanol")
+
+
+@pytest.mark.parametrize("line", [
+    "contains pork gelatin", "porcine gelatin and lard", "Lard", "돼지 젤라틴이 함유되어 있습니다",
+    "돈지 사용", "Contains ethyl alcohol 5%", "extracted with ethanol", "에탄올로 추출한 원료입니다",
+    "주정 함유", "Mengandung babi", "mengandung alkohol", "wine extract", "may contain pork",
+    "Pork (gelatin",
+])
+def test_document_pork_alcohol_lines_survive(seeded_document_restrictions, line):
+    assert qc._document_risk_lines(line) == line
+    text = "Ingredients: Water\nStorage: cool\n" + line
+    assert qc.ingredient_section(text) == (text, "full_risk_outside")
+
+
+@pytest.mark.parametrize("line", [
+    "NOT been tested on animals", "we do not use Animal-derived raw materials", "fermentation process",
+    "by fermentation technology", "Glycerin", "contains no pork", "알코올 무첨가", "Cetyl Alcohol",
+    "Beef gelatin", "solvent", "colour", "Glycerin (", "판독 오류(", "x" * 301,
+])
+def test_document_other_lines_do_not_survive(seeded_document_restrictions, line):
+    assert qc._document_risk_lines(line) == ""
+    assert qc.ingredient_section("Ingredients: Water\nStorage: cool\n" + line) == ("Water", "section")
+
+
+def test_broken_line_is_judged_as_a_whole_and_shown_uncut(seeded_document_restrictions):
+    for line in ("P. O. R. K. gelatin (broken, ethanol", "P. O. R. K. (broken",
+                 "An extraction statement " + "x" * 301 + " with ethanol ("):
+        assert qc._document_risk_lines(line) == line
+
+
+@pytest.mark.parametrize("text", [
+    "We confirm that the product contains ethanol. We cannot guarantee\nfree from pork in the finished product.",
+    "We hereby confirm that we cannot guarantee\nfree from pork. The product also contains ethanol.",
+    "Ethanol is present. However, we are not\nfree from pork in the finished product.",
+])
+def test_wrapped_negation_next_to_another_restriction_stays_complete(seeded_document_restrictions, text):
+    assert qc.document_ingredients("HALAL DECLARATION\n" + text)["risk_text"] == text.replace("\n", " ")
+
+
+@pytest.mark.parametrize("document,expected", [
+    ("HALAL DECLARATION\n" + _HALAL_WRAPPED, " ".join(_HALAL_WRAPPED.splitlines())),
+    ("ANIMAL TESTING STATEMENT\nThe product has NOT been tested on animals.\n"
+     "We do not use Animal-derived raw materials.", ""),
+    ("MANUFACTURING STATEMENT\nThe material is produced by fermentation technology.\n"
+     "A controlled fermentation process is used.", ""),
+    ("CERTIFICATE OF ANALYSIS\nAppearance: clear\nColour: colourless\n"
+     "Solvent: water\nPurity: 99%", ""),
+    ("PRODUCT SPECIFICATION\nGlycerin\nCetyl Alcohol\nBeef gelatin", ""),
+    ("SUPPLIER DECLARATION\nThe product contains no pork.\n알코올 무첨가", ""),
+])
+def test_six_synthetic_documents_only_show_halal_sentence(seeded_document_restrictions, document, expected):
+    result = qc.document_ingredients(document)
+    assert result["ingredients_text"] == ""
+    assert result["risk_text"] == expected
+    assert len(result["risk_text"].splitlines()) == bool(expected)
+
+
+def test_document_marked_ingredients_are_sentence_boundaries(seeded_document_restrictions):
+    text = "[전성분표]\n[원재료목록]\nWater\n[원문 시트]\n" + _HALAL_WRAPPED
+    result = qc.document_ingredients(text)
+    assert result["ingredients_text"] == "Water"
+    assert result["mode"] == "section"
+    assert result["risk_text"] == _HALAL_WRAPPED.splitlines()[1]
+
+
+def test_office_risk_chip_preserves_positive_source_line(seeded_document_restrictions):
+    line = "pork gelatin or ethyl alcohol in the finished product."
+    text = "[전성분표]\n[원재료목록]\nWater\n[원문 시트]\nWe hereby confirm this product contains no\n" + line
+    result = qc.document_ingredients(text)
+    assert result == {"ingredients_text": "Water", "risk_text": line, "mode": "section", "truncated": False}
+    assert qc.analyze(result["ingredients_text"] + "\n" + result["risk_text"])["recommendation"] == "supplement"
+
+
+@pytest.mark.parametrize("prefix,line,suffix", [
+    ("HALAL QUALITY ASSURANCE STATEMENT", "This product contains pork gelatin.", ""),
+    ("Sodium Lauryl Ether Sulfate\nButylene Glycol Cosmetic Grade", "This product contains ethyl alcohol.", ""),
+    ("We supply a botanical product", "This product contains ethyl alcohol.", "For cosmetic use only."),
+    ("HALAL QUALITY ASSURANCE STATEMENT", "this product contains pork gelatin.", ""),
+    ("Product Quality Certificate", "this product contains pork gelatin.", ""),
+    ("이 제품은 식물성 원료를 사용합니다", "이 제품에는 돼지 젤라틴이 포함됩니다.", "별도 서류를 확인하세요."),
+])
+def test_document_sentence_boundaries_do_not_absorb_neighbors(seeded_document_restrictions, prefix, line, suffix):
+    assert qc._document_risk_lines("\n".join((prefix, line, suffix))) == line
+
+
+@pytest.mark.parametrize("failure", [intake.ArchiveError, intake.IntakeFileTimeout,
+    intake.IntakeTotalTimeout, intake.CancelledError, TimeoutError])
+@pytest.mark.parametrize("stage", ["check", "analyze", "fallback"])
+def test_document_restriction_checks_propagate_work_abort(monkeypatch, failure, stage):
+    def fail(*args, **kwargs):
+        raise failure()
+    if stage == "check":
+        monkeypatch.setattr(intake, "_check_archive_work", fail)
+    elif stage == "analyze":
+        monkeypatch.setattr(qc, "analyze", fail)
+    else:
+        monkeypatch.setattr(qc.material_tiers, "preassessment_restrictions", fail)
+    with pytest.raises(failure):
+        qc._document_risk_lines("Pork (gelatin")
+    with pytest.raises(failure):
+        qc.ingredient_section("Ingredients: Water\nStorage: Pork (gelatin")
+
+
+@pytest.mark.parametrize("line,expression", [
+    ("We use ethanol as an extraction solvent for the botanical extract during manufacturing and after "
+     "vacuum drying the residual solvent level is carefully monitored in each production batch and we "
+     "are not free from alcohol in all finished lots supplied for cosmetic and food manufacturing "
+     "applications worldwide.", "not free from alcohol"),
+    ("The sauce contains wine" + " with natural plant seasoning" * 5 +
+     " and traditional fermented ang ciu used in small quantities during cooking of the base sauce "
+     "for culinary applications and seasoning blends.", "ang ciu"),
+    ("1) pork, " + "aaaa " * 79 + "not free from pork", "not free from pork"),
+])
+@pytest.mark.parametrize("mode", ["full_no_label", "ai_labeled"])
+def test_review_same_uid_fragments_stay_in_one_original_excerpt(
+        seeded_document_restrictions, line, expression, mode):
+    text = "Water\n" + line if mode == "ai_labeled" else line
+    result = qc.document_ingredients(text, labeler=(lambda _: {1: "ingredient"}) if mode == "ai_labeled" else None)
+    assert result["mode"] == mode
+    assert result["risk_text"] == line
+    assert any(expression in item for item in result["risk_text"].splitlines())
+
+
+@pytest.mark.parametrize("padding", range(150, 261))
+@pytest.mark.parametrize("expression", ["not free from pork", "ang ciu", "pork gelatin"])
+@pytest.mark.parametrize("mode", ["full_no_label", "ai_labeled"])
+def test_every_fragment_boundary_keeps_expression_in_one_display_item(
+        seeded_document_restrictions, padding, expression, mode):
+    # Include an earlier hit of the same UID and move every subsequent cut by one character.
+    filler = ("aaaa " * 52)[:padding - 1] + " "
+    line = "1) pork, wine, " + filler + expression + " " + "bbbb " * 70
+    text = "Water\n" + line if mode == "ai_labeled" else line
+    result = qc.document_ingredients(text, labeler=(lambda _: {1: "ingredient"}) if mode == "ai_labeled" else None)
+    assert result["mode"] == mode
+    items = result["risk_text"].splitlines()
+    assert any(expression in item for item in items), (padding, expression, items)
+    assert all(item in line for item in items)
+
+
+@pytest.mark.parametrize("body", [
+    "We hereby confirm that the supplied product is not\nfree from pork in the finished product.",
+    "We hereby confirm that we cannot guarantee\nfree from pork in the finished product.",
+    "This product uses traditional rice wine ang\nciu in manufacturing.",
+    "not\nfree from pork", "cannot guarantee\nfree from pork", "ang\nciu",
+])
+@pytest.mark.parametrize("mode", ["full_no_label", "section", "ai_labeled"])
+def test_review_wrapped_expressions_are_one_item(seeded_document_restrictions, body, mode):
+    prefix = {"full_no_label": "HALAL DECLARATION\n", "ai_labeled": "Water\nHALAL DECLARATION\n",
+              "section": "[전성분표]\n[원재료목록]\nWater\n[원문 시트]\n"}[mode]
+    result = qc.document_ingredients(prefix + body,
+        labeler=(lambda _: {1: "ingredient"}) if mode == "ai_labeled" else None)
+    # The review's rice-wine example already has a positive first line. Chips
+    # keep that line; only display mode restores its prose continuation.
+    expected = body.splitlines()[0] if mode == "section" and "rice wine" in body else body.replace("\n", " ")
+    assert result == {"ingredients_text": "" if mode == "full_no_label" else "Water",
+                      "risk_text": expected, "mode": mode, "truncated": False}
+
+
+def test_review_office_long_rows_keep_only_risky_cells_before_cap(seeded_document_restrictions):
+    text = ("[전성분표]\n[원재료목록]\nWater\n[원문 시트]\n" +
+            "\n".join(f"행{i} | " + "공정설명 " * 65 + "| 에탄올" for i in range(60)) +
+            "\n비고 | 돼지젤라틴")
+    assert qc.document_ingredients(text) == {"ingredients_text": "Water", "mode": "section",
+        "risk_text": "에탄올\n비고 | 돼지젤라틴", "truncated": False}
+
+
+def test_review_office_broken_parenthesis_excludes_harmless_cell(seeded_document_restrictions):
+    text = "[전성분표]\n[원재료목록]\nWater\n[원문 시트]\n공정메모(미완성 | 돼지젤라틴"
+    assert qc.document_ingredients(text) == {"ingredients_text": "Water", "mode": "section",
+        "risk_text": "돼지젤라틴", "truncated": False}
+
+
+@pytest.mark.parametrize("mode", ["full_no_label", "section", "ai_labeled"])
+def test_unique_risks_over_cap_report_truncation(seeded_document_restrictions, mode):
+    prefix = {"full_no_label": "", "section": "[전성분표]\n[원재료목록]\nWater\n[원문 시트]\n",
+              "ai_labeled": "Water\n"}[mode]
+    body = "\n".join(f"{n}) ethanol " + "aaaa " * 44 + "aaaa" for n in range(100))
+    result = qc.document_ingredients(prefix + body,
+        labeler=(lambda _: {1: "ingredient"}) if mode == "ai_labeled" else None)
+    assert result["mode"] == mode
+    assert result["risk_text"] == body[:20000]
+    assert result["truncated"] is True
+
+
+@pytest.mark.parametrize("outside", ["ang\nciu", "not\nfree from pork", "cannot guarantee\nfree from pork"])
+def test_ingredient_outside_checks_adjacent_lines(seeded_document_restrictions, outside):
+    text = "Ingredients: Water\nStorage:\n" + outside
+    assert qc.ingredient_section(text) == (text, "full_risk_outside")
+
+
+@pytest.mark.parametrize("multiline", [True, False], ids=["multiline", "single-line"])
+@pytest.mark.parametrize("budget", [0.1, 20.0], ids=["deadline", "completion"])
+def test_large_parenthesis_documents_bound_work(seeded_document_restrictions, multiline, budget):
+    import threading
+    import time
+
+    text = ("Ingredients: Water\nStorage:\n" + "\n".join(f"item{i} (val{i})" for i in range(10000))
+            if multiline else " ".join(f"item{i}(val{i})" for i in range(10000)))
+    started = time.monotonic()
+    token = intake._ARCHIVE_CONTROL.set((threading.Event(), started + budget))
+    aborted = False
+    try:
+        try:
+            result = qc.document_ingredients(text)
+            assert result["risk_text"] == ""
+            assert result["ingredients_text"] == ("Water" if multiline else "")
+        except intake.ArchiveError:
+            aborted = True
+    finally:
+        intake._ARCHIVE_CONTROL.reset(token)
+    elapsed = time.monotonic() - started
+    print(f"\nparentheses-10000 {'multiline' if multiline else 'single-line'} "
+          f"budget={budget:.1f}s elapsed={elapsed:.3f}s aborted={aborted} "
+          f"deadline_lag={max(0, elapsed - budget):.3f}s")
+    assert elapsed < budget + 1 if aborted else elapsed < 20
+    if budget == 0.1:
+        assert aborted
+
+
+@pytest.mark.parametrize("text,chips,allowed", [
+    ("\n".join(["item one"] * 50), False, 50),  # Abort while checking expressions split by line breaks.
+    ("\n".join(["에탄올 (, 정제수, 카보머"] * 50), True, 50),  # Abort while selecting chip parts.
+])
+def test_every_judgment_stops_at_the_deadline(seeded_document_restrictions, monkeypatch, text, chips, allowed):
+    calls = []
+    def check():
+        calls.append(1)
+        if len(calls) > allowed:
+            raise intake.IntakeTotalTimeout()
+    judged, original = [], qc.analyze
+    monkeypatch.setattr(qc, "analyze", lambda raw: judged.append(raw) or original(raw))
+    monkeypatch.setattr(intake, "_check_archive_work", check)
+    with pytest.raises(intake.IntakeTotalTimeout):
+        qc._document_risk_lines(text, chips=chips)
+    assert len(judged) == allowed

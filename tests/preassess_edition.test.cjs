@@ -362,13 +362,20 @@ for (const lang of ['ko', 'en', 'id']) {
 
   test(`quick-check preserves unlabelled risk lines and full outside-risk text in ${lang}`, async () => {
     const app = await appHarness(null, lang), tr = dict[lang];
-    const lines = ['The product has NOT been tested on animals', 'No animal ingredients <statement>'];
+    const lines = ['The product contains pork gelatin.', 'Extracted with ethyl alcohol <statement>.'];
     await uploadQuickText(app, '', {mode: 'full_no_label', risk_text: lines.join('\r\n') + '\n', truncated: true}, 'statement.pdf');
     assert.deepEqual(chipNames(app), []);
     const row = app.get('qc-files').children[0];
     const review = row.children.find(node => node.className === 'qc-file-review');
     assert.ok(review.textContent.includes(tr.qc_file_review_sentences));
     assert.ok(review.textContent.includes(tr.qc_file_review_sentences_hint));
+    const terms = {ko: ['돼지', '알코올'], en: ['Pork', 'alcohol'], id: ['babi', 'alkohol']}[lang];
+    for (const key of ['qc_file_review_sentences', 'qc_file_review_sentences_hint', 'qc_file_risk_read',
+      'qc_file_risk_note', 'qc_file_risk_outside']) {
+      for (const term of terms) assert.ok(tr[key].toLowerCase().includes(term.toLowerCase()), key);
+    }
+    assert.ok(!/직접 넣|add .*yourself|tambahkan .*langsung/i.test(tr.qc_file_review_sentences_hint));
+    assert.ok(/올려|upload|unggah/i.test(tr.qc_file_review_sentences_hint));
     assert.deepEqual(review.children.at(-1).children.map(node => node.textContent), lines);
     assert.equal(review.attributes['aria-labelledby'], review.children[0].id);
     assert.ok(fileStates(app)[0].textContent.includes(tr.qc_file_risk_read.replace('{count}', '2')));
@@ -573,7 +580,7 @@ test('quick-check deduplicates review notices and counts risk text separately', 
   assert.equal(fileStates(app)[0].textContent.split(dict.ko.qc_file_review).length - 1, 1);
   await uploadQuickText(app, '', {risk_text: '상호: 돼지국밥 상사', kind: 'nib_business_license',
     kind_key: 'qc_kind_nib_business_license', mode: 'full_no_label'});
-  assert.ok(fileStates(app)[1].textContent.includes('확인 필요 글자 1개'));
+  assert.ok(fileStates(app)[1].textContent.includes('돼지·알코올 관련 문장 1개'));
   assert.ok(!fileStates(app)[1].textContent.includes('원재료 1개 읽음'));
 });
 
@@ -2344,6 +2351,37 @@ async function fillQuickCheck(app, ingredients, changes = {}) {
   app.all().find(node => node.type === 'radio' && node.value === 'food').checked = true;
   app.get('qc-consent').checked = true;
   return app.all().find(node => node.tagName === 'form');
+}
+
+test('Office section submits only the restricted original line as a chip', async () => {
+  const app = await appHarness(null, 'ko');
+  const line = 'pork gelatin or ethyl alcohol in the finished product.';
+  const form = await fillQuickCheck(app, 'Water');
+  await uploadQuickText(app, 'Water', {mode: 'section', risk_text: line}, 'office.xlsx');
+  assert.deepEqual(chipNames(app), ['Water', line]);
+  assert.equal(app.all().some(node => node.className === 'qc-file-review'), false);
+  await form.fire('submit');
+  assert.equal(app.calls.find(call => call.url === '/pe/quick-check').body.ingredients, 'Water\n' + line);
+  assert.ok(!app.get('qc-chips').textContent.includes('contains no'));
+});
+
+for (const mode of ['full_no_label', 'ai_labeled']) {
+  for (const [line, expression] of [
+    ['P. O. R. K. gelatin (broken, ethanol', 'P. O. R. K.'],
+    ['1) pork, ' + 'aaaa '.repeat(79) + 'ang ciu', 'ang ciu'],
+    ['ethanol, ' + 'a '.repeat(90) + 'cannot guarantee free from pork ' + 'b '.repeat(59) + 'b', 'cannot guarantee free from pork'],
+    ['1) pork, ' + 'aaaa '.repeat(79) + 'not free from pork', 'not free from pork'],
+    ['pork, ' + 'a '.repeat(98) + 'ang ciu ' + 'b '.repeat(59) + 'b', 'ang ciu'],
+  ]) {
+    test(`${mode} displays the complete recovered boundary expression ${expression} (${line.length})`, async () => {
+      const app = await appHarness(null, 'ko');
+      await uploadQuickText(app, mode === 'ai_labeled' ? 'Water' : '', {mode, risk_text: line}, 'statement.pdf');
+      const review = app.all().find(node => node.className === 'qc-file-review');
+      assert.deepEqual(review.children.at(-1).children.map(node => node.textContent), [line]);
+      assert.ok(review.textContent.includes(expression));
+      assert.deepEqual(chipNames(app), mode === 'ai_labeled' ? ['Water'] : []);
+    });
+  }
 }
 
 test('mixed-width round bracket chips pass request validation and nested duplicate normalization', async () => {

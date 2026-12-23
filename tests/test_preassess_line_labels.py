@@ -93,3 +93,62 @@ def test_request_caps_include_json_escaping_and_system_prompt(monkeypatch, line)
 def test_empty_input_does_not_call_gpt(monkeypatch):
     monkeypatch.setenv("GLHAC_QC_LINE_LABELS", "1")
     assert labels.label_lines("\n\t ", timeout=25) is None
+
+
+@pytest.mark.parametrize("role", ["statement", "meta", "spec", "other"])
+def test_labeled_document_restores_only_adjacent_noningredient_prose(monkeypatch, role):
+    from app import models, preassess_quick_check as qc, screening
+    from app.db import SessionLocal
+
+    with SessionLocal() as db:
+        assert db.query(models.IngredientOntology).count() > 0
+        screening.load_ontology(db)
+    assert qc._document_restricted("pork") and qc._document_restricted("ethanol")
+    monkeypatch.setenv("GLHAC_QC_LINE_LABELS", "1")
+    monkeypatch.setattr(ai_local, "_openai_chat", lambda *args: json.dumps({"labels": [
+        {"n": 1, "role": "ingredient"}, {"n": 2, "role": role}, {"n": 3, "role": role},
+        {"n": 4, "role": "ingredient"}, {"n": 5, "role": role}]}))
+    labeler = lambda text: labels.label_lines(text, timeout=25)
+    text = ("Water\nWe hereby confirm that the botanical product contains no\n"
+            "animal products and/or ethyl alcohol (residual extraction solvent).\n"
+            "Glycerin\nThe product has NOT been tested on animals.")
+    result = qc.document_ingredients(text, labeler=labeler)
+    assert result["mode"] == "ai_labeled"
+    assert result["ingredients_text"] == "Water\nGlycerin"
+    assert result["risk_text"] == (
+        "We hereby confirm that the botanical product contains no animal products and/or "
+        "ethyl alcohol (residual extraction solvent).")
+    # A removed chip line must remain a boundary, even if its text resembles prose.
+    monkeypatch.setattr(ai_local, "_openai_chat", lambda *args: json.dumps({"labels": [
+        {"n": 2, "role": "ingredient"}]}))
+    text = ("We hereby confirm that the product contains\n"
+            "A botanical mixture used for manufacturing\n"
+            "pork gelatin and ethyl alcohol in production.")
+    result = qc.document_ingredients(text, labeler=labeler)
+    assert result["ingredients_text"] == "A botanical mixture used for manufacturing"
+    assert result["risk_text"] == "pork gelatin and ethyl alcohol in production."
+
+
+@pytest.mark.parametrize("role", ["statement", "meta", "spec", "other"])
+@pytest.mark.parametrize("body,expected", [
+    ("We hereby confirm that we cannot guarantee\nfree from pork in the finished product.",
+     "We hereby confirm that we cannot guarantee free from pork in the finished product."),
+    ("This product uses traditional rice wine ang\nciu in manufacturing.",
+     "This product uses traditional rice wine ang ciu in manufacturing."),
+    ("not\nfree from pork", "not free from pork"),
+    ("ang\nciu", "ang ciu"),
+    ("The product has NOT been tested on animals.\nWe do not use Animal-derived raw materials.\n"
+     "The material is made by fermentation technology.\nGlycerin\ncontains no pork\n알코올 무첨가", ""),
+])
+def test_role_labels_preserve_wrapped_hits_and_exclude_non_targets(role, body, expected):
+    from app import models, preassess_quick_check as qc, screening
+    from app.db import SessionLocal
+
+    with SessionLocal() as db:
+        assert db.query(models.IngredientOntology).count() > 0
+        screening.load_ontology(db)
+    text = "Water\nHALAL DECLARATION\n" + body
+    result = qc.document_ingredients(text, labeler=lambda _: {
+        1: "ingredient", **{n: role for n in range(2, len(text.splitlines()) + 1)}})
+    assert result == {"ingredients_text": "Water", "risk_text": expected,
+                      "mode": "ai_labeled", "truncated": False}

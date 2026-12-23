@@ -135,17 +135,8 @@ def ingredient_section(text):
         cursor = end
     discarded.append(text[cursor:])
     outside = "\n".join(discarded).strip()
-    if outside:
-        try:
-            rows = list(analyze(outside)["rows"])
-            while rows:
-                row = rows.pop()
-                if row.get("restrictions") or any(item.get("key") == "qc_basis_risk"
-                                                  for item in row.get("basis", [])):
-                    return full, "full_risk_outside"
-                rows.extend(row.get("sub_results", []))
-        except Exception:
-            return full, "full_risk_outside"
+    if outside and _document_risk_lines(outside):
+        return full, "full_risk_outside"
     return "\n".join(sections), "section"
 
 
@@ -507,29 +498,82 @@ def _document_line_parts(line):
     return parts
 
 
-def _document_risk_lines(text):
-    """An unreadable line and a readable risk line must survive independently."""
+def _document_restricted(text):
+    """Pre-assessment restricts pork and alcohol only; other review terms stay in the main audit."""
     from . import intake
 
-    risks = []
-    parts = (part for line in text.splitlines() if line.strip() for part in _document_line_parts(line))
-    for line in parts:
-        intake._check_archive_work()
-        if not line.strip():
-            continue
+    intake._check_archive_work()  # Every caller stops at the deadline.
+    try:
         try:
-            rows = list(analyze(line)["rows"])
-            while rows:
-                row = rows.pop()
-                if row.get("restrictions") or any(item.get("key") == "qc_basis_risk"
-                                                  for item in row.get("basis", [])):
-                    risks.append(line)
-                    break
-                rows.extend(row.get("sub_results", []))
-        except Exception:
-            # An unreadable/oversized line cannot be silently cleared as safe.
-            risks.append(line)
-    return "\n".join(risks)
+            rows = list(analyze(text)["rows"])
+        except ValueError:
+            # Broken brackets or oversized items: judge the original text itself.
+            return bool(material_tiers.preassessment_restrictions(None, SimpleNamespace(
+                name=text, note="", matched_uid=None, e_number=None)))
+        while rows:
+            row = rows.pop()
+            if row.get("restrictions"):
+                return True
+            rows.extend(row.get("sub_results", []))
+        return False
+    except (intake.ArchiveError, intake.CancelledError, TimeoutError):
+        raise
+    except Exception:
+        # Only an unavailable judgment keeps the text; a parsing failure alone does not.
+        return True
+
+
+def _document_line_restricted(line, parts):
+    """Judge the parts and, when a line had to be cut, overlapping windows of the original."""
+    windows = [] if parts == [line] else [line[start:start + 2000] for start in range(0, len(line), 1800)]
+    return any(text.strip() and _document_restricted(text) for text in (*parts, *windows))
+
+
+def _document_continues(line, following):
+    """The next line starts mid-sentence. Table rows are never continued."""
+    return bool(line and not any(char in line + following for char in "|\t") and re.match(r"[a-z]", following))
+
+
+def _document_wrapped(line, following):
+    """Wrapped prose for display; titles and short items such as "Water" stay separate."""
+    if _document_continues(line, following):
+        return len(line.split()) >= 4 and not line.isupper()
+    return bool(re.match(r"[가-힣]", following) and "|" not in line + following
+                and min(len(line), len(following)) >= 20 and not re.search(r"[.!?。]$", line))
+
+
+def _document_risk_lines(text, *, chips=False):
+    """Pork/alcohol lines only. Review text keeps whole lines with their wrapped neighbours;
+    chips keep the readable restricted parts so unrelated cells are not added as ingredients."""
+    lines = [line.strip() for line in text.splitlines()]
+    parts = [_document_line_parts(line) if line else [] for line in lines]
+    hits = [bool(line) and _document_line_restricted(line, parts[n]) for n, line in enumerate(lines)]
+    # An expression split by the line break itself ("not / free from pork").
+    split = {n for n in range(len(lines) - 1) if not (hits[n] or hits[n + 1])
+             and _document_continues(lines[n], lines[n + 1])
+             and _document_restricted(lines[n][-200:] + " " + lines[n + 1][:200])}
+    risks = []
+    if chips:
+        for n, line in enumerate(lines):
+            if hits[n]:
+                risks.extend([part for part in parts[n] if _document_restricted(part)] or [line])
+            elif n in split:
+                risks.append(line + " " + lines[n + 1])
+        return "\n".join(dict.fromkeys(risks))
+
+    joined = [_document_wrapped(line, following) for line, following in zip(lines, lines[1:])] + [False]
+    shown = {line for n in split for line in (n, n + 1)}
+    for n in (n for n, hit in enumerate(hits) if hit):
+        first, last = n, n + joined[n]
+        while first and n - first < 2 and joined[first - 1]:
+            first -= 1
+        shown.update(range(first, last + 1))
+    for n in sorted(shown):
+        if n - 1 in shown and (joined[n - 1] or n - 1 in split):
+            risks[-1] += " " + lines[n]
+        else:
+            risks.append(lines[n])
+    return "\n".join(dict.fromkeys(risks))
 
 
 def _document_marked_ingredients(text):
@@ -565,8 +609,8 @@ def document_ingredients(text, *, labeler=None):
     marked = _document_marked_ingredients(text)
     if marked is not None:
         selected, outside = marked
-        risk_text = _document_risk_lines(outside)
         mode = "section" if selected else "full_no_label"
+        risk_text = _document_risk_lines(outside, chips=bool(selected))
     else:
         selected, mode = ingredient_section(text)
         risk_text = ""
@@ -589,6 +633,7 @@ def document_ingredients(text, *, labeler=None):
                         if labels.get(n) == "ingredient" and value and size + added <= 20000:
                             ingredients.append(value)
                             size += added
+                            remaining.append("")  # Keep a removed ingredient from joining its neighbours.
                         else:
                             remaining.append(line)
                             if labels.get(n) == "ingredient" and value and size + added > 20000:
