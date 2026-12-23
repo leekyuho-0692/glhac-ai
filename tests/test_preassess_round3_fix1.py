@@ -541,7 +541,7 @@ def test_m1_auto_completion_immediately_attempts_mail_and_keeps_failed_retry(cas
 
 def origin(path):
     module = types.ModuleType('app._fix1_origin'); module.__package__ = 'app'; module.__file__ = intake.__file__
-    exec(compile(subprocess.check_output(['git', 'show', 'origin/main:' + path], text=True), path, 'exec'), module.__dict__)
+    exec(compile(subprocess.check_output(['git', 'show', '1ff98d0:' + path], text=True), '1ff98d0:' + path, 'exec'), module.__dict__)
     return module
 
 

@@ -3,6 +3,7 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
@@ -408,6 +409,30 @@ def smtp(monkeypatch, actors):
     return messages
 
 
+def _pdf_id_bytes(value):
+    """Decode both hex or escaped literal strings in MuPDF's trailer ID array."""
+    string = r"(?:<[0-9a-fA-F\s]*>|\((?:\\[\s\S]|[^\\()])*\))"
+    match = re.fullmatch(r"\[\s*(" + string + r")\s*(" + string + r")\s*\]", value)
+    assert match is not None, "Expected a two-string trailer ID"
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f",
+               "(": "(", ")": ")", "\\": "\\"}
+
+    def unescape(match):
+        escaped = match.group(1)
+        if escaped[0] in "01234567":
+            return chr(int(escaped, 8) & 0xff)
+        return escapes.get(escaped, escaped)
+
+    values = []
+    for token in match.groups():
+        if token.startswith("<"):
+            hex_value = "".join(token[1:-1].split())
+            values.append(bytes.fromhex(hex_value + "0" * (len(hex_value) % 2)))
+        else:
+            values.append(re.sub(r"\\([0-7]{1,3}|[\s\S])", unescape, token[1:-1]).encode("latin1"))
+    return tuple(values)
+
+
 @pytest.mark.parametrize("lang", ["ko", "en", "id"])
 def test_draft_sends_pdf_rendered_from_mail_html(client, actors, smtp, monkeypatch, lang):
     monkeypatch.setenv("GLHAC_PE_DEFAULT_LANG", lang)
@@ -486,7 +511,7 @@ def test_report_hash_is_normalized_for_download_and_attachment(client, actors, s
         with fitz.open(stream=raw, filetype="pdf") as pdf:
             assert pdf.metadata["subject"] == expected_no
             assert pdf.metadata["keywords"] == "sha256:" + digest
-            assert pdf.xref_get_key(-1, "ID")[1].lower() == f"[<{digest[:32]}><{digest[:32]}>]"
+            assert _pdf_id_bytes(pdf.xref_get_key(-1, "ID")[1]) == (bytes.fromhex(digest[:32]),) * 2
     assert events(cid, "pe.reviewer_report")[-1]["status"] == "sent"
 
 
@@ -498,7 +523,26 @@ def test_pdf_renderer_hashes_invalid_digest_before_metadata_and_trailer(digest):
     assert raw == reports.render_pdf("<html><body><p>Report</p></body></html>", **kwargs)
     with fitz.open(stream=raw, filetype="pdf") as pdf:
         assert pdf.metadata["keywords"] == "sha256:" + expected
-        assert pdf.xref_get_key(-1, "ID")[1].lower() == f"[<{expected[:32]}><{expected[:32]}>]"
+        assert _pdf_id_bytes(pdf.xref_get_key(-1, "ID")[1]) == (bytes.fromhex(expected[:32]),) * 2
+
+
+def test_pdf_id_bytes_decodes_named_and_short_octal_escapes():
+    value = r"[(\n\r\t\b\f\(\)\\\1\12\1234)<00 ff>]"
+    assert _pdf_id_bytes(value) == (b"\n\r\t\b\f()\\\x01\x0aS4", b"\x00\xff")
+
+
+@pytest.mark.parametrize("digest,opening", [
+    ("0cfb433cae7e4a3e767bdd523665c7dd" + "0" * 32, "[("),
+    ("0123456789abcdef" * 4, "[<"),
+    ("28295c" + "41" * 13 + "0" * 32, "[("),
+])
+def test_pdf_renderer_trailer_id_preserves_bytes_in_both_notations(digest, opening):
+    raw = reports.render_pdf("<html><body><p>Report</p></body></html>",
+                             title="Report", document_no="PE-20261212-01234567", digest=digest)
+    with fitz.open(stream=raw, filetype="pdf") as pdf:
+        kind, value = pdf.xref_get_key(-1, "ID")
+        assert kind == "array" and value.startswith(opening)
+        assert _pdf_id_bytes(value) == (bytes.fromhex(digest[:32]),) * 2
 
 
 def test_each_draft_once_even_when_tasks_reverse_and_replay(client, actors, smtp, monkeypatch):

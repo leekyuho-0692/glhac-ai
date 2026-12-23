@@ -30,14 +30,14 @@ def db(monkeypatch):
 @pytest.fixture(scope="module")
 def preassessment_classifier():
     source = subprocess.check_output(
-        ["git", "show", "feat/halal-material-tiers:app/preassess_materials.py"],
+        ["git", "show", "4d92cbe:app/preassess_materials.py"],
         cwd=Path(__file__).resolve().parents[1], text=True)
-    # Load the real branch's classifier without importing receipt-only modules.
+    # Load the merged branch classifier at 4d92cbe without importing receipt-only modules.
     classifier = ("import re\nimport unicodedata\nfrom app import intake, screening\n" +
                   source[source.index("_ALIASES ="):source.index("def source_group(")] +
                   source[source.index("_SOURCE_CHECK ="):source.index("def certificate_products(")])
     namespace = {}
-    exec(compile(classifier, "preassessment-reference", "exec"), namespace)
+    exec(compile(classifier, "4d92cbe:app/preassess_materials.py", "exec"), namespace)
     return namespace["classify_row"]
 
 

@@ -302,10 +302,10 @@ def test_10_multisheet_reads_form3_and_preserves_form5_and_operating_boundaries(
 
 
 def origin_module(path, name):
-    source = subprocess.check_output(["git", "show", "origin/main:" + path], cwd=Path(__file__).resolve().parents[1], text=True)
+    source = subprocess.check_output(["git", "show", "1ff98d0:" + path], cwd=Path(__file__).resolve().parents[1], text=True)
     module = types.ModuleType(name); module.__file__ = str(Path(__file__).resolve().parents[1] / path)
     module.__package__ = "app"
-    exec(compile(source, "origin/main:" + path, "exec"), vars(module))
+    exec(compile(source, "1ff98d0:" + path, "exec"), vars(module))
     return module
 
 

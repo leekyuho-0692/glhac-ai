@@ -22,12 +22,12 @@ from test_scenario_review_third import SCENARIO
 def origin_intake():
     """Load the full baseline module, retaining its own function globals."""
     source = subprocess.check_output(
-        ["git", "show", "origin/main:app/intake.py"],
+        ["git", "show", "1ff98d0:app/intake.py"],
         cwd=Path(__file__).resolve().parents[1], text=True)
     module = types.ModuleType("app._intake_origin_main")
     module.__file__ = intake.__file__
     module.__package__ = "app"
-    exec(compile(source, "origin/main:app/intake.py", "exec"), vars(module))
+    exec(compile(source, "1ff98d0:app/intake.py", "exec"), vars(module))
     return module
 
 

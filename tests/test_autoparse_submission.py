@@ -168,7 +168,7 @@ def test_worker_exception_is_terminal_then_authorized_retry_recovers(intake_case
         assert pe._document_data(doc, "ko")["status"] == "recognized"
 
 
-@pytest.mark.parametrize("ref", ["1c99df6", "10b43a8", "origin/main", None], ids=["1c99df6", "10b43a8", "main-off", "feat-on"])
+@pytest.mark.parametrize("ref", ["1c99df6", "10b43a8", "1ff98d0", None], ids=["1c99df6", "10b43a8", "main-off", "feat-on"])
 def test_reference_pipeline_preserves_each_edition(intake_case, monkeypatch, ref):
     case = intake_case
     monkeypatch.setenv("GLHAC_EDITION", "" if ref else "preassess")

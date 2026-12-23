@@ -228,18 +228,18 @@ def test_d02_origin_main_candidate_set_and_confirmation_are_preserved(http, case
     monkeypatch.setattr(m.ai_local, "llm_json", lambda *a, **k: {"material_names": names})
     upload(http, case_id, rows, "pipe")
     materials, pending = stored_candidates(http, case_id)
-    source = subprocess.check_output(["git", "show", "origin/main:app/intake.py"], text=True)
+    source = subprocess.check_output(["git", "show", "1ff98d0:app/intake.py"], text=True)
     original = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == "aggregate_fields")
-    namespace = dict(vars(intake))  # Unchanged dependencies; execute the actual origin/main aggregator.
+    namespace = dict(vars(intake))  # Unchanged dependencies; execute the pre-merge main (1ff98d0) aggregator.
     # The merged module exposes this vocabulary dynamically; use the original
     # assignment together with the original function in this isolated namespace.
     applicant_docs = next(node for node in ast.parse(source).body
                           if isinstance(node, ast.Assign)
                           and any(isinstance(target, ast.Name) and target.id == "_APPLICANT_DOCS"
                                   for target in node.targets))
-    exec(compile(ast.Module(body=[applicant_docs], type_ignores=[]), "origin/main:app/intake.py", "exec"), namespace)
-    exec(compile(ast.Module(body=[original], type_ignores=[]), "origin/main:app/intake.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[applicant_docs], type_ignores=[]), "1ff98d0:app/intake.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[original], type_ignores=[]), "1ff98d0:app/intake.py", "exec"), namespace)
     with SessionLocal() as db:
         doc = db.query(models.DocumentAsset).filter_by(case_id=case_id).one()
         baseline = namespace["aggregate_fields"]([{"doc_type": doc.doc_type, "fields": doc.fields,

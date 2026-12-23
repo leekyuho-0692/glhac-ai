@@ -4,6 +4,7 @@ from copy import deepcopy
 import io
 import itertools
 import json
+import os
 from pathlib import Path
 import random
 import subprocess
@@ -23,8 +24,8 @@ def baseline():
     """Execute only trusted repository code from the requested reference commit."""
     module = ModuleType("app.baseline_intake")
     module.__file__ = str(Path(intake.__file__))
-    source = subprocess.check_output(["git", "show", "origin/main:app/intake.py"], text=True)
-    exec(compile(source, "origin/main:app/intake.py", "exec"), module.__dict__)
+    source = subprocess.check_output(["git", "show", "1ff98d0:app/intake.py"], text=True)
+    exec(compile(source, "1ff98d0:app/intake.py", "exec"), module.__dict__)
     return module
 
 
@@ -179,7 +180,7 @@ def test_2466_table_variants_i1_i2_i3_and_main_parity(monkeypatch, baseline):
         assert actual_meta == expected_meta, number
         count += 1
     assert count == 2466
-    assert time.monotonic() - start < 60
+    assert time.monotonic() - start < 60 * float(os.environ.get("GLHAC_PERF_SCALE", "1"))
 
 
 @pytest.mark.parametrize("key,label,raw,unit", [
@@ -317,11 +318,11 @@ def test_merged_and_multilevel_headers_are_review_and_size_is_bounded(monkeypatc
 def test_main_extraction_storage_and_verdict_match_reference(case, monkeypatch, baseline):
     monkeypatch.delenv("GLHAC_EDITION")
     db, c = case
-    source = subprocess.check_output(["git", "show", "origin/main:app/main.py"], text=True)
+    source = subprocess.check_output(["git", "show", "1ff98d0:app/main.py"], text=True)
     function = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_apply_document_measurements")
     function.decorator_list = []
     namespace = dict(vars(m))
-    exec(compile(ast.Module(body=[function], type_ignores=[]), "origin/main:app/main.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "1ff98d0:app/main.py", "exec"), namespace)
     for text in ["Ethanol: 2.5%", "Lead: 8 ppm", "Lead: ND (Detection limit: 0.01 ppm)",
                  "MSDS\n11. Toxicological information\nEthanol: 95%", "Arsenic: <0.5 ppm",
                  "Lead: max 10 ppm", "Ethanol: 1 - 3 %", "Porcine DNA: Detected",
@@ -636,10 +637,10 @@ def test_main_dna_control_mask_reuses_reference_for_every_remaining_cell(monkeyp
 
 
 def test_applicant_measurement_keys_never_exceed_reference(monkeypatch, baseline):
-    source = subprocess.check_output(["git", "show", "origin/main:app/main.py"], text=True)
+    source = subprocess.check_output(["git", "show", "1ff98d0:app/main.py"], text=True)
     function = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_document_visible_fields")
     namespace = dict(vars(m))
-    exec(compile(ast.Module(body=[function], type_ignores=[]), "origin/main:app/main.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[function], type_ignores=[]), "1ff98d0:app/main.py", "exec"), namespace)
     monkeypatch.setenv("GLHAC_EDITION", "preassess")
     fields = {}
     baseline._measurement_fields(fields, "Test | Result (ppm)\nLead | 8\nCadmium | ND (LOD 0.01)\n"

@@ -99,11 +99,11 @@ def test_form5_materials_match_origin_main_without_duplicate_aliases(monkeypatch
     if english_only:
         for index in (0, 22, 44):
             rows[len(FORM5_HEAD) + index][2] = None
-    source = subprocess.check_output(["git", "show", "origin/main:app/intake.py"], text=True)
+    source = subprocess.check_output(["git", "show", "1ff98d0:app/intake.py"], text=True)
     original = next(node for node in ast.parse(source).body
                     if isinstance(node, ast.FunctionDef) and node.name == "_id_material_rows")
     namespace = dict(vars(intake))
-    exec(compile(ast.Module(body=[original], type_ignores=[]), "origin/main:app/intake.py", "exec"), namespace)
+    exec(compile(ast.Module(body=[original], type_ignores=[]), "1ff98d0:app/intake.py", "exec"), namespace)
     expected = namespace["_id_material_rows"](rows)
     assert len(expected) == 45
     assert expected == [row[2] or row[3] for row in rows[len(FORM5_HEAD):]]
